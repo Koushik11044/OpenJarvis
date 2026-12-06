@@ -8,8 +8,10 @@ from ctypes import wintypes
 import io
 import logging
 from pathlib import Path
+import queue
 import socket
 import subprocess
+import threading
 from typing import Any
 import winreg
 
@@ -116,15 +118,47 @@ def _capture_png_for_ocr(
         return buf.getvalue(), int(mon["left"]), int(mon["top"])
 
 
+_KEEP_AWAKE_QUEUE: queue.Queue[tuple[bool, threading.Event, list[bool]]] | None = None
+_KEEP_AWAKE_LOCK = threading.Lock()
+
+
+def _keep_awake_worker(
+    work_q: queue.Queue[tuple[bool, threading.Event, list[bool]]],
+) -> None:
+    while True:
+        enabled, done_ev, out_box = work_q.get()
+        try:
+            flags = (
+                (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED)
+                if enabled
+                else _ES_CONTINUOUS
+            )
+            res = ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
+            out_box.append(bool(res))
+        except Exception:
+            out_box.append(False)
+        finally:
+            done_ev.set()
+
+
 def set_keep_awake_state(enabled: bool) -> bool:
-    """Prevent or restore Windows sleep & display idle timeout via SetThreadExecutionState."""
-    flags = (
-        (_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED | _ES_DISPLAY_REQUIRED)
-        if enabled
-        else _ES_CONTINUOUS
-    )
-    res = ctypes.windll.kernel32.SetThreadExecutionState(ctypes.c_uint(flags))
-    return bool(res)
+    """Prevent or restore Windows sleep & display idle timeout via a single sticky Win32 thread."""
+    global _KEEP_AWAKE_QUEUE
+    with _KEEP_AWAKE_LOCK:
+        if _KEEP_AWAKE_QUEUE is None:
+            _KEEP_AWAKE_QUEUE = queue.Queue()
+            threading.Thread(
+                target=_keep_awake_worker,
+                args=(_KEEP_AWAKE_QUEUE,),
+                daemon=True,
+                name="jarvis-keep-awake",
+            ).start()
+        work_q = _KEEP_AWAKE_QUEUE
+    done_ev = threading.Event()
+    out_box: list[bool] = []
+    work_q.put((bool(enabled), done_ev, out_box))
+    done_ev.wait(timeout=3.0)
+    return bool(out_box[0]) if out_box else False
 
 
 class _MONITORINFO(ctypes.Structure):

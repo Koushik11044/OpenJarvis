@@ -810,6 +810,258 @@ def test_wave2a_security_hardening_regressions(
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_wave2b_reliability_and_local_engine_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 2B: app.state.config preservation, telemetry gating, local+openrouter, & bug fixes."""
+    import asyncio
+    import inspect
+    import time
+    from PIL import Image
+    from starlette.testclient import TestClient
+
+    from openjarvis.core.config import JarvisConfig as OJConfig
+    from openjarvis.engine._base import EngineConnectionError
+    from openjarvis.engine.dual_gear import DualGearEngine
+    from openjarvis.server.hud_app import create_jarvis_app
+    from openjarvis.voice_desktop.stt import STTProvider
+    from openjarvis.voice_desktop.tts import NeuralTTS
+    from openjarvis.win32_hands import app_hands as ah_mod
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolRegistry
+    from openjarvis.win32_hands.reflex import LocalReflexEngine
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.win32_hands.workspace_recall import register_workspace_recall_tools
+
+    # 1. app.state.config stays OJConfig (/v1/memory/stats works), desktop_config holds JarvisConfig,
+    #    /api/telemetry skips ollama_status on groq unless probe_ollama=true, /api/shutdown works.
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "wave2b-secret")
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-fake")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-fake")
+    store = UnifiedDesktopStore(db_path=tmp_path / "wave2b.db")
+    try:
+        busy_val = store._conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert int(busy_val) == 5000
+
+        cfg = JarvisConfig(llm_provider="groq", groq_api_key="gsk-fake", openrouter_api_key="or-fake")
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        assert isinstance(app.state.config, OJConfig)
+        assert isinstance(app.state.desktop_config, JarvisConfig)
+        assert inspect.iscoroutinefunction(
+            app.state.registry.get("meeting_lecture_scribe").handler
+        )
+
+        ollama_probes = {"count": 0}
+
+        def _fake_ollama_status(*, force: bool = False):
+            ollama_probes["count"] += 1
+            return {"online": False, "models": [], "active_model": "qwen2.5:3b"}
+
+        monkeypatch.setattr(app.state.orchestrator.llm, "ollama_status", _fake_ollama_status)
+        hdrs = {"Authorization": "Bearer wave2b-secret"}
+        with TestClient(app) as client:
+            assert client.get("/v1/memory/stats", headers=hdrs).status_code == 200
+            tel = client.get("/api/telemetry", headers=hdrs).json()
+            assert tel["llm_provider"] == "groq"
+            assert ollama_probes["count"] == 0
+
+            client.get("/api/telemetry?probe_ollama=true", headers=hdrs)
+            assert ollama_probes["count"] == 1
+
+            # /api/runtime preserves local when toggling offline_mode
+            rt_local = client.post("/api/runtime", headers=hdrs, json={"llm_provider": "local"}).json()
+            assert rt_local["offline_mode"] is True
+            rt_off = client.post("/api/runtime", headers=hdrs, json={"offline_mode": True}).json()
+            assert rt_off["llm_provider"] == "local"
+
+            st_get = client.get("/api/settings", headers=hdrs).json()
+            assert "local_llm_base_url" in st_get and st_get["has_openrouter_key"] is True
+
+            sd = client.post("/api/shutdown", headers=hdrs).json()
+            assert sd == {"ok": True, "stopping": False}
+    finally:
+        store.close()
+
+    # 2. DualGearEngine openrouter + empty LOCAL_LLM_BASE_URL actionable error
+    monkeypatch.setenv("LLM_PROVIDER", "local")
+    monkeypatch.delenv("LOCAL_LLM_BASE_URL", raising=False)
+    dg = DualGearEngine()
+    try:
+        with pytest.raises(EngineConnectionError, match="LOCAL_LLM_BASE_URL"):
+            dg.generate([], model="")
+    finally:
+        dg.close()
+
+    monkeypatch.setenv("LLM_PROVIDER", "openrouter")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or-test")
+    dg_or = DualGearEngine()
+    try:
+        assert dg_or._provider_order()[0] == "openrouter"
+    finally:
+        dg_or.close()
+
+    # 3. Non-TTS _stream_and_speak returns (text, True) so handle_user_input won't double-save/emit
+    store2 = UnifiedDesktopStore(db_path=tmp_path / "wave2b_stream.db")
+    try:
+        from openjarvis.agents.guarded_desktop import GuardedDesktopOrchestrator
+
+        bus = EventBus()
+        emitted: list[str] = []
+
+        async def _collect_evt(ev: dict):
+            emitted.append(str(ev.get("type")))
+
+        bus.subscribe(_collect_evt)
+        orch = GuardedDesktopOrchestrator(
+            config=JarvisConfig(llm_provider="groq", groq_api_key="x"),
+            store=store2,
+            registry=ToolRegistry(),
+            bus=bus,
+        )
+
+        async def _fake_stream_text(*_a, **_kw):
+            yield "Hello "
+            yield "Sir."
+
+        monkeypatch.setattr(orch.llm, "stream_text", _fake_stream_text)
+        txt, emitted_done = await orch._stream_direct_reply(
+            system_prompt="sys",
+            conversation=[{"role": "user", "content": "hi"}],
+            channel="hud",
+            should_speak=False,
+        )
+        assert txt == "Hello Sir." and emitted_done is True
+        assert emitted.count("message_done") == 1
+    finally:
+        store2.close()
+
+    # 4. STT respects offline_mode and never mutates it
+    stt_cfg = JarvisConfig(groq_api_key="q", gemini_api_key="g")
+    stt_cfg.runtime.offline_mode = True
+    stt = STTProvider(stt_cfg)
+    cloud_called = {"groq": False}
+
+    async def _fail_groq(*_a, **_kw):
+        cloud_called["groq"] = True
+        return "should not run"
+
+    monkeypatch.setattr(stt, "_transcribe_groq", _fail_groq)
+    monkeypatch.setattr(stt, "_transcribe_faster_whisper", lambda _b: "offline voice")
+    assert await stt.transcribe_wav(b"RIFFdata") == "offline voice"
+    assert cloud_called["groq"] is False and stt_cfg.runtime.offline_mode is True
+
+    # 5. TTS producer sentinel exits cleanly when stopped with full queue
+    tts = NeuralTTS(JarvisConfig(tts_provider="winrt"), EventBus())
+    tts._prefers_winrt = lambda: False  # type: ignore[method-assign]
+
+    async def _slow_mp3(_text: str) -> bytes:
+        return b"ID3"
+
+    monkeypatch.setattr(tts, "_synthesize_mp3", _slow_mp3)
+    tts._play_mp3_blocking = lambda _b, _loop: time.sleep(0.05)  # type: ignore[attr-defined]
+    sq: asyncio.Queue[str | None] = asyncio.Queue()
+    for _ in range(6):
+        sq.put_nowait("Testing non-blocking stop sentinel cleanly.")
+    sq.put_nowait(None)
+    t = asyncio.create_task(tts.speak_stream(sq))
+    await asyncio.sleep(0.05)
+    await tts.stop()
+    await asyncio.wait_for(t, timeout=2.0)
+
+    # 6. app_hands OCR fallback computes union bounding box from words when bounds absent
+    async def _fake_words_ocr(_img: Image.Image):
+        return [
+            {
+                "text": "Submit Order",
+                "words": [
+                    {"text": "Submit", "x": 10, "y": 20, "w": 40, "h": 15},
+                    {"text": "Order", "x": 55, "y": 22, "w": 45, "h": 16},
+                ],
+            }
+        ]
+
+    monkeypatch.setattr(
+        ah_mod,
+        "capture_window_pixels_sync",
+        lambda _hwnd: (Image.new("RGB", (200, 100), "white"), [100, 200, 300, 300]),
+    )
+    monkeypatch.setattr(ah_mod, "extract_ocr_lines_with_words", _fake_words_ocr)
+    _, ocr_ctrls = await asyncio.to_thread(
+        ah_mod._extract_ocr_fallback_for_window_sync,
+        12345,
+        [100, 200, 300, 300],
+    )
+    assert ocr_ctrls[0]["bounds"] == [110, 220, 90, 18]
+
+    # 7. workspace_recall reads "items" from ChromeBridgeHub
+    class _FakeHub:
+        is_connected = True
+
+        async def call(self, action: str, _args: dict):
+            return {"ok": True, "items": [{"title": "Docs", "url": "https://example.com"}]}
+
+    ws_store = UnifiedDesktopStore(db_path=tmp_path / "ws.db")
+    try:
+        ws_reg = ToolRegistry()
+        register_workspace_recall_tools(
+            ws_reg, ws_store, _FakeHub(), JarvisConfig()  # type: ignore[arg-type]
+        )
+        saved = await ws_reg.get("save_workspace_snapshot").handler(name="desk1")
+        assert saved["tabs_saved"] == 1
+    finally:
+        ws_store.close()
+
+    # 8. PermissionGate enforces timeout on slow tools
+    gate = PermissionGate(bus=EventBus())
+    gate.tool_timeout = 0.05  # type: ignore[attr-defined]
+    treg = ToolRegistry()
+
+    @treg.register(
+        name="slow_tool_test",
+        description="slow",
+        parameters={"type": "object", "properties": {}},
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    async def _slow_tool():
+        await asyncio.sleep(1.0)
+        return {"ok": True}
+
+    tres = await gate.execute(treg.get("slow_tool_test"), {})
+    assert tres.output.get("timeout") is True and tres.output.get("ok") is False
+
+    # 9. Reflex engine handles simple app open and skips compound sentences
+    rreg = ToolRegistry()
+    opened_apps: list[str] = []
+
+    @rreg.register(
+        name="open_application",
+        description="open",
+        parameters={"type": "object", "properties": {"app_name": {"type": "string"}}},
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    def _open_app(app_name: str):
+        opened_apps.append(app_name)
+        return {"ok": True}
+
+    rstore = UnifiedDesktopStore(db_path=tmp_path / "rx.db")
+    try:
+        reflex = LocalReflexEngine(registry=rreg, gate=PermissionGate(bus=EventBus()), store=rstore)
+        assert await reflex.try_execute("open notepad") == "Opened notepad, Sir."
+        assert opened_apps == ["notepad"]
+        assert await reflex.try_execute("open notepad and write hello world") is None
+        assert await reflex.try_execute("open readme.txt") is None
+    finally:
+        rstore.close()
+
+
+
 
 
 

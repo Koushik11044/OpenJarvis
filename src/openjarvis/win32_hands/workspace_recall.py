@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -160,7 +161,8 @@ def register_workspace_recall_tools(
         if chrome_hub.is_connected:
             try:
                 res = await chrome_hub.call("list_tabs", {})
-                for t in res.get("tabs", [])[:20]:
+                raw_tabs = res.get("items") or res.get("tabs") or []
+                for t in raw_tabs[:20]:
                     u = str(t.get("url") or "")
                     if u.startswith(("http://", "https://")):
                         chrome_tabs.append({"title": str(t.get("title") or ""), "url": u})
@@ -233,11 +235,26 @@ def register_workspace_recall_tools(
                     os.startfile(str(fp))  # noqa: S606
                 opened_folders += 1
 
+        opened_apps = 0
+        allowed_app_bins = {"code": "code", "spotify": "spotify", "notepad": "notepad.exe"}
+        for app_name in p.get("apps", [])[:4]:
+            bin_name = allowed_app_bins.get(str(app_name).lower())
+            if not bin_name:
+                continue
+            exe_path = shutil.which(bin_name)
+            if exe_path:
+                try:
+                    subprocess.Popen([exe_path], shell=False)  # noqa: S603
+                    opened_apps += 1
+                except Exception:
+                    pass
+
         return {
             "ok": True,
             "restored": snap["name"],
             "opened_tabs": opened_tabs,
             "opened_folders": opened_folders,
+            "opened_apps": opened_apps,
         }
 
     @registry.register(

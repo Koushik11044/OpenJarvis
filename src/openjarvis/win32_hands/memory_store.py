@@ -37,7 +37,28 @@ class MemoryStore:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._prune_old_logs()
         self._ensure_profile()
+
+    def _prune_old_logs(self) -> None:
+        """Bound unbounded high-churn telemetry tables without touching user knowledge."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                DELETE FROM activity_timeline
+                WHERE id NOT IN (
+                    SELECT id FROM activity_timeline ORDER BY id DESC LIMIT 10000
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                DELETE FROM audit_log
+                WHERE id NOT IN (
+                    SELECT id FROM audit_log ORDER BY id DESC LIMIT 5000
+                )
+                """
+            )
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -45,6 +66,7 @@ class MemoryStore:
                 """
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=NORMAL;
+                PRAGMA busy_timeout=5000;
 
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

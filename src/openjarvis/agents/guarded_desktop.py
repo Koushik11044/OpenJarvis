@@ -479,7 +479,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 logger.warning("Streaming TTS error: %s", exc)
             return final_text, True
 
-        return final_text, False
+        return final_text, True
 
     async def _run_turn(
         self,

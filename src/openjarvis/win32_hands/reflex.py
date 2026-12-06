@@ -234,4 +234,34 @@ class LocalReflexEngine:
                 _, out = await self._call("run_routine", {"name": cand})
                 return f"Activated routine '{cand}' ({out.get('steps_completed', 0)} steps completed), Sir."
 
+        # 11) Direct YouTube Play (single-clause only)
+        m_yt = _YT_PLAY_RE.match(q)
+        if m_yt and self.registry.get("smart_open_web_or_youtube"):
+            song = m_yt.group(1).strip()
+            low_song = f" {song.lower()} "
+            if song and not any(sep in low_song for sep in (",", ";", " then ", " in brave ", " in edge ")):
+                _, out = await self._call(
+                    "smart_open_web_or_youtube",
+                    {"mode": "youtube", "query_or_url": song},
+                )
+                if out.get("ok"):
+                    return f"Playing '{song}' on YouTube, Sir."
+
+        # 12) Direct Desktop App Launch (single-clause, non-URL/file only)
+        m_app = _OPEN_APP_RE.match(q)
+        if m_app and self.registry.get("open_application"):
+            app_name = m_app.group(1).strip()
+            low_app = f" {app_name.lower()} "
+            skip_words = ("tab", "new tab", "window", "file", "folder", "page", "url", "website")
+            if (
+                app_name
+                and "." not in app_name
+                and "http" not in app_name.lower()
+                and not any(sw == app_name.lower() or sw in low_app for sw in skip_words)
+                and not any(sep in low_app for sep in (",", ";", " then ", " to ", " with ", " on ", " in ", " at ", " for ", " from "))
+            ):
+                _, out = await self._call("open_application", {"app_name": app_name})
+                if out.get("ok"):
+                    return f"Opened {app_name}, Sir."
+
         return None

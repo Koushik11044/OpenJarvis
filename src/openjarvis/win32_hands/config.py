@@ -87,12 +87,24 @@ class JarvisConfig(BaseModel):
     gemini_api_key: str = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
     groq_api_key: str = Field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
     openai_api_key: str = Field(default_factory=lambda: os.getenv("OPENAI_API_KEY", "").strip())
+    openrouter_api_key: str = Field(
+        default_factory=lambda: os.getenv("OPENROUTER_API_KEY", "").strip()
+    )
 
     ollama_base_url: str = Field(
         default_factory=lambda: os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
     )
     ollama_model: str = Field(
         default_factory=lambda: os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
+    )
+    local_llm_base_url: str = Field(
+        default_factory=lambda: os.getenv("LOCAL_LLM_BASE_URL", "").strip()
+    )
+    local_llm_model: str = Field(
+        default_factory=lambda: os.getenv("LOCAL_LLM_MODEL", "").strip()
+    )
+    local_llm_api_key: str = Field(
+        default_factory=lambda: os.getenv("LOCAL_LLM_API_KEY", "").strip()
     )
 
     llm_provider: str = Field(
@@ -106,6 +118,11 @@ class JarvisConfig(BaseModel):
     )
     openai_model: str = Field(
         default_factory=lambda: os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+    )
+    openrouter_model: str = Field(
+        default_factory=lambda: os.getenv(
+            "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+        ).strip()
     )
 
     tts_provider: str = Field(
@@ -158,7 +175,7 @@ class JarvisConfig(BaseModel):
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
 
     def model_post_init(self, __context: object) -> None:
-        if self.llm_provider == "ollama":
+        if self.llm_provider in ("ollama", "local"):
             self.runtime.offline_mode = True
 
     def ensure_dirs(self) -> None:
@@ -174,10 +191,19 @@ class JarvisConfig(BaseModel):
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
         self.llm_provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
         self.groq_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+        self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+        self.openrouter_model = os.getenv(
+            "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+        ).strip()
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
+        self.local_llm_base_url = os.getenv("LOCAL_LLM_BASE_URL", "").strip()
+        self.local_llm_model = os.getenv("LOCAL_LLM_MODEL", "").strip()
+        self.local_llm_api_key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
         self.tts_provider = os.getenv("TTS_PROVIDER", "winrt").strip().lower()
         self.tts_voice = os.getenv("TTS_VOICE", "en-GB-RyanNeural").strip()
         self.tts_rate = os.getenv("TTS_RATE", "+15%").strip()
@@ -194,7 +220,7 @@ class JarvisConfig(BaseModel):
         self.runtime.hold_key_enabled = os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
         self.runtime.ambient_autohide = os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
         self.runtime.obsidian_vault_path = os.getenv("OBSIDIAN_VAULT_PATH", "").strip()
-        self.runtime.offline_mode = self.llm_provider == "ollama"
+        self.runtime.offline_mode = self.llm_provider in ("ollama", "local")
 
     def save_env_updates(self, updates: dict[str, str]) -> None:
         from dotenv import set_key
@@ -210,6 +236,11 @@ class JarvisConfig(BaseModel):
             "GEMINI_API_KEY",
             "GROQ_API_KEY",
             "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "OPENROUTER_MODEL",
+            "LOCAL_LLM_BASE_URL",
+            "LOCAL_LLM_MODEL",
+            "LOCAL_LLM_API_KEY",
             "LLM_PROVIDER",
             "GEMINI_MODEL",
             "GROQ_MODEL",

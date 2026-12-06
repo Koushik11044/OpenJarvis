@@ -53,7 +53,7 @@ def _resolve_target_hwnd(window_query: str, tracker: ExternalWindowTracker) -> t
 
 
 def _walk_uia_elements_sync(
-    hwnd: int, max_items: int = 65, max_depth: int = 5
+    hwnd: int, max_items: int = 65, max_depth: int = 5, *, include_raw: bool = True
 ) -> tuple[list[dict[str, Any]], list[Any]]:
     import comtypes
     import comtypes.client
@@ -104,6 +104,8 @@ def _walk_uia_elements_sync(
                 pass
 
         _visit(root, 0)
+        if not include_raw:
+            raw_elements.clear()
         return summaries, raw_elements
     finally:
         comtypes.CoUninitialize()
@@ -115,7 +117,7 @@ def inspect_window_controls_sync(
     hwnd, title = _resolve_target_hwnd(window_query, tracker)
     if not hwnd:
         return {"ok": False, "error": f"No open window found matching '{window_query}'."}
-    items, _ = _walk_uia_elements_sync(hwnd, max_items=max_items)
+    items, _ = _walk_uia_elements_sync(hwnd, max_items=max_items, include_raw=False)
     return {
         "ok": True,
         "window_title": title,

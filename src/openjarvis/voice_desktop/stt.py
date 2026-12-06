@@ -80,42 +80,39 @@ class STTProvider:
         if not wav_bytes:
             return ""
 
-        if self.config.groq_api_key:
-            try:
-                txt = await self._transcribe_groq(wav_bytes, filename=filename, mime_type=mime_type)
-                self.config.runtime.offline_mode = False
-                return txt
-            except Exception as exc:
-                logger.warning("Groq STT failed, trying fallback: %s", exc)
+        if not self.config.runtime.offline_mode:
+            if self.config.groq_api_key:
+                try:
+                    return await self._transcribe_groq(
+                        wav_bytes, filename=filename, mime_type=mime_type
+                    )
+                except Exception as exc:
+                    logger.warning("Groq STT failed, trying fallback: %s", exc)
 
-        if self.config.gemini_api_key:
-            try:
-                txt = await self._transcribe_gemini(wav_bytes, mime_type=mime_type)
-                self.config.runtime.offline_mode = False
-                return txt
-            except Exception as exc:
-                logger.warning("Gemini audio STT failed: %s", exc)
+            if self.config.gemini_api_key:
+                try:
+                    return await self._transcribe_gemini(wav_bytes, mime_type=mime_type)
+                except Exception as exc:
+                    logger.warning("Gemini audio STT failed: %s", exc)
 
-        if self.config.openai_api_key:
-            try:
-                txt = await self._transcribe_openai(wav_bytes, filename=filename, mime_type=mime_type)
-                self.config.runtime.offline_mode = False
-                return txt
-            except Exception as exc:
-                logger.warning("OpenAI STT failed: %s", exc)
+            if self.config.openai_api_key:
+                try:
+                    return await self._transcribe_openai(
+                        wav_bytes, filename=filename, mime_type=mime_type
+                    )
+                except Exception as exc:
+                    logger.warning("OpenAI STT failed: %s", exc)
 
-        # OpenJarvis local Faster-Whisper offline engine (when cloud keys/internet unavailable)
+        # OpenJarvis local Faster-Whisper offline engine (when offline or cloud keys unavailable)
         if mime_type == "audio/wav":
             fw_txt = await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes)
             if fw_txt:
-                self.config.runtime.offline_mode = True
                 return fw_txt
 
         # Zero-Internet Survival Mode: built-in Windows .NET System.Speech offline recognizer
         if mime_type == "audio/wav":
             offline_txt = await asyncio.to_thread(self._transcribe_windows_offline, wav_bytes)
             if offline_txt:
-                self.config.runtime.offline_mode = True
                 return offline_txt
 
         return ""

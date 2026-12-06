@@ -62,6 +62,18 @@ class LLMRouter:
             os.environ["OPENAI_API_KEY"] = self.config.openai_api_key
         if self.config.gemini_model:
             os.environ["GEMINI_MODEL"] = self.config.gemini_model
+        if self.config.llm_provider:
+            os.environ["LLM_PROVIDER"] = self.config.llm_provider
+        if self.config.openrouter_api_key:
+            os.environ["OPENROUTER_API_KEY"] = self.config.openrouter_api_key
+        if self.config.openrouter_model:
+            os.environ["OPENROUTER_MODEL"] = self.config.openrouter_model
+        if self.config.local_llm_base_url:
+            os.environ["LOCAL_LLM_BASE_URL"] = self.config.local_llm_base_url
+        if self.config.local_llm_model:
+            os.environ["LOCAL_LLM_MODEL"] = self.config.local_llm_model
+        if self.config.local_llm_api_key:
+            os.environ["LOCAL_LLM_API_KEY"] = self.config.local_llm_api_key
         if self.config.groq_model:
             os.environ["GROQ_MODEL"] = self.config.groq_model
         if self.config.ollama_model:
@@ -104,6 +116,11 @@ class LLMRouter:
 
     def active_provider_name(self) -> str:
         pref = self.config.llm_provider
+        if pref == "local":
+            lbl = self.config.local_llm_model or "server"
+            return f"local ({lbl})"
+        if pref == "openrouter" and self.config.openrouter_api_key:
+            return f"openrouter ({self.config.openrouter_model})"
         if self.config.runtime.offline_mode or pref == "ollama":
             return "ollama (unlimited)"
         if self.config.groq_api_key and self.config.gemini_api_key:
@@ -114,6 +131,10 @@ class LLMRouter:
             return "gemini"
         if self.config.openai_api_key:
             return "openai"
+        if self.config.openrouter_api_key:
+            return "openrouter"
+        if self.config.local_llm_base_url:
+            return "local"
         return "unconfigured"
 
     def ollama_status(self, *, force: bool = False) -> dict[str, Any]:
@@ -178,9 +199,13 @@ class LLMRouter:
         tools: list[ToolDef],
     ) -> LLMResponse:
         has_cloud = bool(
-            self.config.gemini_api_key or self.config.groq_api_key or self.config.openai_api_key
+            self.config.gemini_api_key
+            or self.config.groq_api_key
+            or self.config.openai_api_key
+            or self.config.openrouter_api_key
         )
-        if not has_cloud and self.config.llm_provider != "ollama":
+        has_local = bool(self.config.local_llm_base_url)
+        if not has_cloud and not has_local and self.config.llm_provider not in ("ollama", "local"):
             try:
                 eng = self._sync_env_and_engine()
                 res = await asyncio.to_thread(
@@ -239,9 +264,13 @@ class LLMRouter:
         eng = self._sync_env_and_engine()
         messages = self._to_openjarvis_messages(system_prompt, conversation)
         has_cloud = bool(
-            self.config.gemini_api_key or self.config.groq_api_key or self.config.openai_api_key
+            self.config.gemini_api_key
+            or self.config.groq_api_key
+            or self.config.openai_api_key
+            or self.config.openrouter_api_key
         )
-        if not has_cloud and self.config.llm_provider != "ollama":
+        has_local = bool(self.config.local_llm_base_url)
+        if not has_cloud and not has_local and self.config.llm_provider not in ("ollama", "local"):
             fb = await self.complete(system_prompt=system_prompt, conversation=conversation, tools=[])
             if fb.text:
                 yield fb.text

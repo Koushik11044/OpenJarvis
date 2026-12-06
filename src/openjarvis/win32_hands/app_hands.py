@@ -778,7 +778,16 @@ def _extract_ocr_fallback_for_window_sync(
         if not txt:
             continue
         texts.append(txt[:160])
-        b = ln.get("bounds") or [0, 0, 0, 0]
+        b = ln.get("bounds")
+        if (not isinstance(b, (list, tuple)) or len(b) != 4 or list(b) == [0, 0, 0, 0]) and ln.get("words"):
+            words = [w for w in ln["words"] if isinstance(w, dict)]
+            if words:
+                x0 = min(int(w.get("x", 0)) for w in words)
+                y0 = min(int(w.get("y", 0)) for w in words)
+                x1 = max(int(w.get("x", 0)) + int(w.get("w", 0)) for w in words)
+                y1 = max(int(w.get("y", 0)) + int(w.get("h", 0)) for w in words)
+                b = [x0, y0, max(0, x1 - x0), max(0, y1 - y0)]
+        b = b or [0, 0, 0, 0]
         if len(b) == 4 and len(ocr_controls) < 60:
             gx, gy, w, h = ox + int(b[0]), oy + int(b[1]), int(b[2]), int(b[3])
             ocr_controls.append(

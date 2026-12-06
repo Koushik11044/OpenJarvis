@@ -300,13 +300,16 @@ class PermissionGate:
             result_preview=summary,
         )
 
+        timeout_s = float(getattr(self, "tool_timeout", 90.0))
         try:
             if inspect.iscoroutinefunction(tool.handler):
-                raw = await tool.handler(**call_args)
+                raw = await asyncio.wait_for(tool.handler(**call_args), timeout=timeout_s)
             else:
-                raw = await asyncio.to_thread(tool.handler, **call_args)
+                raw = await asyncio.wait_for(
+                    asyncio.to_thread(tool.handler, **call_args), timeout=timeout_s
+                )
                 if inspect.isawaitable(raw):
-                    raw = await raw
+                    raw = await asyncio.wait_for(raw, timeout=timeout_s)
 
             if isinstance(raw, ToolExecutionResult):
                 exec_res = raw
@@ -329,6 +332,20 @@ class PermissionGate:
                 result_preview=preview,
             )
             return exec_res
+
+        except asyncio.TimeoutError:
+            err_msg = f"Tool '{tool.name}' timed out after {timeout_s:.0f}s."
+            logger.warning(err_msg)
+            self._record_audit(tool.name, tool.tier.value, call_args, "timeout", err_msg)
+            await self.bus.emit(
+                "tool_call",
+                name=tool.name,
+                args=call_args,
+                tier=tool.tier.value,
+                status="error",
+                result_preview=err_msg,
+            )
+            return ToolExecutionResult(output={"ok": False, "error": err_msg, "timeout": True})
 
         except Exception as exc:
             logger.exception("Tool '%s' raised an exception", tool.name)

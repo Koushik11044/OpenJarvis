@@ -251,8 +251,9 @@ def create_hud_bridge_router() -> APIRouter:
         }
 
     @router.get("/api/telemetry")
-    async def get_telemetry(request: Request) -> dict[str, Any]:
+    async def get_telemetry(request: Request, probe_ollama: bool = False) -> dict[str, Any]:
         st = request.app.state
+        cfg = st.desktop_config
         vm = psutil.virtual_memory()
         batt = None
         try:
@@ -276,10 +277,15 @@ def create_hud_bridge_router() -> APIRouter:
             except Exception:
                 pass
 
+        should_probe_ollama = (
+            probe_ollama
+            or cfg.llm_provider == "ollama"
+            or (cfg.runtime.offline_mode and cfg.llm_provider != "local")
+        )
         ollama_st = (
             await asyncio.to_thread(st.orchestrator.llm.ollama_status)
-            if hasattr(st.orchestrator.llm, "ollama_status")
-            else {"online": False, "models": [], "active_model": st.config.ollama_model}
+            if should_probe_ollama and hasattr(st.orchestrator.llm, "ollama_status")
+            else {"online": False, "models": [], "active_model": cfg.ollama_model}
         )
 
         return {
@@ -289,20 +295,23 @@ def create_hud_bridge_router() -> APIRouter:
             "battery_plugged": bool(batt.power_plugged) if batt else None,
             "chrome_linked": st.chrome_hub.is_connected,
             "active_provider": st.orchestrator.llm.active_provider_name(),
+            "llm_provider": cfg.llm_provider,
+            "local_model": cfg.local_llm_model,
+            "openrouter_model": cfg.openrouter_model,
             "tool_count": len(st.registry.all_tools()),
             "custom_skills": count_custom_skills(),
             "active_watches": len(st.watch_manager.list_watches()),
             "target_window": st.window_tracker.last_title[:42],
-            "keep_awake_enabled": st.config.runtime.keep_awake_enabled,
-            "offline_mode": st.config.runtime.offline_mode,
+            "keep_awake_enabled": cfg.runtime.keep_awake_enabled,
+            "offline_mode": cfg.runtime.offline_mode,
             "ollama_online": bool(ollama_st.get("online")),
-            "ollama_model": ollama_st.get("active_model", st.config.ollama_model),
+            "ollama_model": ollama_st.get("active_model", cfg.ollama_model),
             "scribe_active": st.meeting_scribe.is_active,
             "live_copilot_active": st.gemini_live.is_active,
-            "hold_key_enabled": st.config.runtime.hold_key_enabled,
+            "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "openjarvis_rust": RUST_AVAILABLE,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
-            "tts_provider": st.config.tts_provider,
+            "tts_provider": cfg.tts_provider,
             "knowledge_chunks": knowledge_chunks,
             "traces_count": traces_count,
             "pending_approvals_count": pending_oj,
@@ -311,31 +320,32 @@ def create_hud_bridge_router() -> APIRouter:
     @router.get("/api/state")
     async def get_state(request: Request) -> dict[str, Any]:
         st = request.app.state
+        cfg = st.desktop_config
         return {
             "state": st.bus.state,
             "detail": st.bus.detail,
-            "dnd_enabled": st.config.runtime.dnd_enabled,
-            "tts_enabled": st.config.runtime.tts_enabled,
-            "wake_word_enabled": st.config.runtime.wake_word_enabled,
-            "wake_chime_enabled": st.config.runtime.wake_chime_enabled,
-            "auto_duck_audio": st.config.runtime.auto_duck_audio,
-            "hud_opacity": st.config.runtime.hud_opacity,
-            "edge_halo_enabled": st.config.runtime.edge_halo_enabled,
-            "ui_sound_enabled": st.config.runtime.ui_sound_enabled,
-            "hud_theme": st.config.runtime.hud_theme,
-            "hold_key_enabled": st.config.runtime.hold_key_enabled,
-            "ambient_autohide": st.config.runtime.ambient_autohide,
-            "obsidian_vault_path": st.config.runtime.obsidian_vault_path,
+            "dnd_enabled": cfg.runtime.dnd_enabled,
+            "tts_enabled": cfg.runtime.tts_enabled,
+            "wake_word_enabled": cfg.runtime.wake_word_enabled,
+            "wake_chime_enabled": cfg.runtime.wake_chime_enabled,
+            "auto_duck_audio": cfg.runtime.auto_duck_audio,
+            "hud_opacity": cfg.runtime.hud_opacity,
+            "edge_halo_enabled": cfg.runtime.edge_halo_enabled,
+            "ui_sound_enabled": cfg.runtime.ui_sound_enabled,
+            "hud_theme": cfg.runtime.hud_theme,
+            "hold_key_enabled": cfg.runtime.hold_key_enabled,
+            "ambient_autohide": cfg.runtime.ambient_autohide,
+            "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
             "live_copilot_active": st.gemini_live.is_active,
-            "keep_awake_enabled": st.config.runtime.keep_awake_enabled,
-            "offline_mode": st.config.runtime.offline_mode,
+            "keep_awake_enabled": cfg.runtime.keep_awake_enabled,
+            "offline_mode": cfg.runtime.offline_mode,
             "active_provider": st.orchestrator.llm.active_provider_name(),
             "has_llm_key": st.orchestrator.llm.active_provider_name() != "unconfigured",
             "tool_count": len(st.registry.all_tools()),
             "pending_approvals": st.orchestrator.gate.pending_list(),
             "active_timers": st.store.get_active_timers(),
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
-            "tts_provider": st.config.tts_provider,
+            "tts_provider": cfg.tts_provider,
             "openjarvis_rust": RUST_AVAILABLE,
         }
 
@@ -395,9 +405,9 @@ def create_hud_bridge_router() -> APIRouter:
         await st.bus.set_status(
             "idle",
             "Speech interrupted",
-            dnd=st.config.runtime.dnd_enabled,
-            tts=st.config.runtime.tts_enabled,
-            wake_word=st.config.runtime.wake_word_enabled,
+            dnd=st.desktop_config.runtime.dnd_enabled,
+            tts=st.desktop_config.runtime.tts_enabled,
+            wake_word=st.desktop_config.runtime.wake_word_enabled,
         )
         return {"interrupted": True}
 
@@ -508,7 +518,7 @@ def create_hud_bridge_router() -> APIRouter:
     @router.post("/api/runtime")
     async def patch_runtime(patch: RuntimePatch, request: Request) -> dict[str, Any]:
         st = request.app.state
-        cfg = st.config
+        cfg = st.desktop_config
         if patch.dnd_enabled is not None:
             cfg.runtime.dnd_enabled = patch.dnd_enabled
             if patch.dnd_enabled:
@@ -547,15 +557,17 @@ def create_hud_bridge_router() -> APIRouter:
             "ollama",
             "local",
             "openai",
+            "openrouter",
             "auto",
         ):
             cfg.llm_provider = patch.llm_provider.lower()
-            cfg.runtime.offline_mode = cfg.llm_provider == "ollama"
+            cfg.runtime.offline_mode = cfg.llm_provider in ("ollama", "local")
         if patch.offline_mode is not None:
             cfg.runtime.offline_mode = bool(patch.offline_mode)
             if patch.offline_mode:
-                cfg.llm_provider = "ollama"
-            elif cfg.llm_provider == "ollama":
+                if cfg.llm_provider not in ("ollama", "local"):
+                    cfg.llm_provider = "ollama"
+            elif cfg.llm_provider in ("ollama", "local"):
                 cfg.llm_provider = "groq"
         if patch.ollama_model is not None and patch.ollama_model.strip():
             cfg.ollama_model = patch.ollama_model.strip()
@@ -672,7 +684,7 @@ def create_hud_bridge_router() -> APIRouter:
         if payload.open_browser:
             try:
                 subprocess.Popen(["explorer.exe", ext_dir], shell=False)  # noqa: S603
-                launch_in_browser("https://www.google.com", "chrome", st.config)
+                launch_in_browser("https://www.google.com", "chrome", st.desktop_config)
             except Exception:
                 pass
         return {
@@ -684,13 +696,16 @@ def create_hud_bridge_router() -> APIRouter:
     @router.get("/api/settings")
     async def get_settings(request: Request) -> dict[str, Any]:
         st = request.app.state
-        cfg = st.config
+        cfg = st.desktop_config
         return {
             "llm_provider": cfg.llm_provider,
             "default_browser": cfg.default_browser,
             "gemini_model": cfg.gemini_model,
             "groq_model": cfg.groq_model,
             "ollama_model": cfg.ollama_model,
+            "local_llm_base_url": cfg.local_llm_base_url,
+            "local_llm_model": cfg.local_llm_model,
+            "openrouter_model": cfg.openrouter_model,
             "tts_provider": cfg.tts_provider,
             "tts_voice": cfg.tts_voice,
             "tts_rate": cfg.tts_rate,
@@ -707,6 +722,8 @@ def create_hud_bridge_router() -> APIRouter:
             "has_gemini_key": bool(cfg.gemini_api_key),
             "has_groq_key": bool(cfg.groq_api_key),
             "has_openai_key": bool(cfg.openai_api_key),
+            "has_openrouter_key": bool(cfg.openrouter_api_key),
+            "has_local_llm_key": bool(cfg.local_llm_api_key),
             "windows_startup_enabled": cfg.is_windows_startup_enabled,
             "wake_chime_enabled": cfg.runtime.wake_chime_enabled,
             "morning_briefing_hour": cfg.morning_briefing_hour,
@@ -716,7 +733,7 @@ def create_hud_bridge_router() -> APIRouter:
     @router.post("/api/settings")
     async def save_settings(payload: SettingsUpdate, request: Request) -> dict[str, Any]:
         st = request.app.state
-        cfg = st.config
+        cfg = st.desktop_config
         if payload.updates:
             if "WAKE_CHIME_ENABLED" in payload.updates:
                 cfg.runtime.wake_chime_enabled = (
@@ -758,7 +775,13 @@ def create_hud_bridge_router() -> APIRouter:
             if "AGENT_MODE" in payload.updates and hasattr(st.orchestrator, "set_agent_mode"):
                 st.orchestrator.set_agent_mode(str(payload.updates["AGENT_MODE"]))
             cfg.save_env_updates(payload.updates)
-            cfg.runtime.offline_mode = cfg.llm_provider == "ollama"
+            cfg.runtime.offline_mode = cfg.llm_provider in ("ollama", "local")
+            for eng in (
+                getattr(st, "oj_engine", None),
+                getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
+            ):
+                if eng is not None and hasattr(eng, "reload_from_env"):
+                    eng.reload_from_env()
 
         if payload.windows_startup_enabled is not None:
             cfg.set_windows_startup(payload.windows_startup_enabled)
@@ -832,7 +855,7 @@ def create_hud_bridge_router() -> APIRouter:
         ollama_st = (
             await asyncio.to_thread(st.orchestrator.llm.ollama_status, force=True)
             if hasattr(st.orchestrator.llm, "ollama_status")
-            else {"online": False, "models": [], "active_model": st.config.ollama_model}
+            else {"online": False, "models": [], "active_model": st.desktop_config.ollama_model}
         )
 
         return {
@@ -874,7 +897,7 @@ def create_hud_bridge_router() -> APIRouter:
         vault = (
             payload.obsidian_vault_path
             if payload and payload.obsidian_vault_path is not None
-            else st.config.runtime.obsidian_vault_path
+            else st.desktop_config.runtime.obsidian_vault_path
         )
         synced = await asyncio.to_thread(st.store.sync_connectors, vault or "")
         eco = st.store.get_ecosystem_summary()
@@ -976,6 +999,14 @@ def create_hud_bridge_router() -> APIRouter:
             await bus.disconnect(ws)
         except Exception:
             await bus.disconnect(ws)
+
+    @router.post("/api/shutdown")
+    async def shutdown_server(request: Request) -> dict[str, Any]:
+        srv = getattr(request.app.state, "uvicorn_server", None)
+        if srv is not None:
+            srv.should_exit = True
+            return {"ok": True, "stopping": True}
+        return {"ok": True, "stopping": False}
 
     return router
 

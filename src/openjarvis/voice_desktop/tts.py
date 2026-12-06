@@ -209,7 +209,15 @@ class NeuralTTS:
                         else:
                             await audio_q.put(("offline", cleaned))
                 finally:
-                    await audio_q.put(None)
+                    while True:
+                        try:
+                            audio_q.put_nowait(None)
+                            break
+                        except asyncio.QueueFull:
+                            try:
+                                audio_q.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
 
             prod_task = asyncio.create_task(_producer())
             try:

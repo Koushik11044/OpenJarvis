@@ -11,6 +11,8 @@ import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Dict, List
 
+import httpx
+
 from openjarvis.core.registry import EngineRegistry
 from openjarvis.core.types import Message
 from openjarvis.engine._base import EngineConnectionError, InferenceEngine
@@ -87,16 +89,43 @@ class DualGearEngine(InferenceEngine):
     is_cloud = True
 
     def __init__(self) -> None:
+        self._gemini_key = ""
+        self._groq_key = ""
+        self._openai_key = ""
+        self._openrouter_key = ""
+        self._groq: GroqEngine | None = None
+        self._cloud = CloudEngine()
+        self._ollama = OllamaEngine(
+            host=os.environ.get("OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
+        )
+        self._local: OpenAICompatEngine | None = None
+        self._openrouter: OpenAICompatEngine | None = None
+        self._local_model_cache: tuple[float, str] | None = None
+        self._ollama_status_cache: tuple[float, Dict[str, Any]] | None = None
+        self._google_client: Any = None
+        self._thought_sigs: Dict[str, bytes] = {}
+        self._dead_gemini_models: set[str] = set()
+        self.reload_from_env()
+
+    def reload_from_env(self) -> None:
+        """Refresh API keys, endpoints, and cached probes from environment variables."""
+        if self._groq is not None:
+            self._groq.close()
+        if self._local is not None:
+            self._local.close()
+        if self._openrouter is not None:
+            self._openrouter.close()
+
         self._gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
         self._groq_key = os.environ.get("GROQ_API_KEY", "").strip()
         self._openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        self._openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         self._groq = GroqEngine(api_key=self._groq_key) if self._groq_key else None
-        self._cloud = CloudEngine()
         ollama_host = os.environ.get("OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
+        self._ollama.close()
         self._ollama = OllamaEngine(host=ollama_host)
-        # Optional local OpenAI-compatible server (Colibri `coli serve`, llama.cpp, LM Studio, vLLM...).
         local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
-        self._local: OpenAICompatEngine | None = (
+        self._local = (
             OpenAICompatEngine(
                 host=normalize_openai_base_url(local_url),
                 api_key=os.environ.get("LOCAL_LLM_API_KEY", "local").strip() or "local",
@@ -105,11 +134,19 @@ class DualGearEngine(InferenceEngine):
             if local_url
             else None
         )
-        self._local_model_cache: str = ""
-        self._ollama_status_cache: tuple[float, Dict[str, Any]] | None = None
-        self._google_client: Any = None
-        self._thought_sigs: Dict[str, bytes] = {}
-        self._dead_gemini_models: set[str] = set()
+        self._openrouter = (
+            OpenAICompatEngine(
+                host=normalize_openai_base_url("https://openrouter.ai/api/v1"),
+                api_key=self._openrouter_key,
+                timeout=60.0,
+            )
+            if self._openrouter_key
+            else None
+        )
+        self._local_model_cache = None
+        self._ollama_status_cache = None
+        self._google_client = None
+        self._dead_gemini_models.clear()
 
     def ollama_status(self, *, force: bool = False) -> Dict[str, Any]:
         """Return cached local Ollama reachability and installed model list."""
@@ -160,42 +197,82 @@ class DualGearEngine(InferenceEngine):
         explicit = os.environ.get("LOCAL_LLM_MODEL", "").strip()
         if explicit:
             return explicit
-        if self._local_model_cache:
-            return self._local_model_cache
-        try:
-            models = self._local.list_models() if self._local else []
-        except Exception:
-            models = []
-        self._local_model_cache = models[0] if models else "default"
-        return self._local_model_cache
+        now = time.monotonic()
+        if self._local_model_cache is not None:
+            expires_at, cached_id = self._local_model_cache
+            if now < expires_at and cached_id:
+                return cached_id
+        models: list[str] = []
+        if self._local is not None:
+            try:
+                resp = httpx.get(
+                    f"{self._local._host}{self._local._api_prefix}/models",
+                    headers=self._local._headers,
+                    timeout=2.5,
+                )
+                resp.raise_for_status()
+                data = resp.json().get("data") or []
+                models = [str(m.get("id") or "") for m in data if isinstance(m, dict) and m.get("id")]
+            except Exception:
+                models = []
+        if models:
+            self._local_model_cache = (now + 30.0, models[0])
+            return models[0]
+        self._local_model_cache = (now + 5.0, "default")
+        return "default"
+
+    @staticmethod
+    def _resolve_openrouter_model(requested_model: str) -> str:
+        if requested_model and "/" in requested_model:
+            return requested_model.strip()
+        return (
+            os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
+            or "meta-llama/llama-3.3-70b-instruct:free"
+        )
 
     def _provider_order(self, *, multimodal: bool = False) -> list[str]:
         pref = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
         has_local = self._local is not None
-        if pref == "local" and has_local:
-            return ["local", "ollama"]
+        if pref == "local":
+            return ["local", "ollama"] if has_local else ["local"]
         if pref == "ollama":
             return ["local", "ollama"] if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1" else ["ollama"]
+        if pref == "openrouter":
+            chain: list[str] = ["openrouter"]
+            for fb in ("groq", "gemini", "openai"):
+                if {
+                    "groq": bool(self._groq_key),
+                    "gemini": bool(self._gemini_key),
+                    "openai": bool(self._openai_key),
+                }.get(fb):
+                    chain.append(fb)
+            if has_local:
+                chain.append("local")
+            chain.append("ollama")
+            return chain
         if multimodal:
             order: list[str] = []
             if self._gemini_key:
                 order.append("gemini")
             if self._openai_key:
                 order.append("openai")
+            if self._openrouter is not None:
+                order.append("openrouter")
             if has_local:
                 order.append("local")
             order.append("ollama")
             return order
         priorities = {
-            "groq": ("groq", "gemini", "openai"),
-            "auto": ("groq", "gemini", "openai"),
-            "gemini": ("gemini", "groq", "openai"),
-            "openai": ("openai", "gemini", "groq"),
-        }.get(pref, ("groq", "gemini", "openai"))
+            "groq": ("groq", "gemini", "openrouter", "openai"),
+            "auto": ("groq", "gemini", "openrouter", "openai"),
+            "gemini": ("gemini", "groq", "openrouter", "openai"),
+            "openai": ("openai", "gemini", "groq", "openrouter"),
+        }.get(pref, ("groq", "gemini", "openrouter", "openai"))
         keys = {
             "groq": bool(self._groq_key),
             "gemini": bool(self._gemini_key),
             "openai": bool(self._openai_key),
+            "openrouter": bool(self._openrouter_key),
         }
         chain = [p for p in priorities if keys.get(p)]
         if has_local:
@@ -431,7 +508,23 @@ class DualGearEngine(InferenceEngine):
                         max_tokens=max_tokens,
                         **kwargs,
                     )
-                if provider == "local" and self._local is not None:
+                if provider == "openrouter":
+                    if self._openrouter is None:
+                        raise EngineConnectionError(
+                            "OPENROUTER_API_KEY is not configured. Add it in Settings to use OpenRouter."
+                        )
+                    return self._openrouter.generate(
+                        messages,
+                        model=self._resolve_openrouter_model(model),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **{k: v for k, v in kwargs.items() if k != "num_ctx"},
+                    )
+                if provider == "local":
+                    if self._local is None:
+                        raise EngineConnectionError(
+                            "LOCAL_LLM_BASE_URL is empty. Configure a local OpenAI-compatible server URL in Settings."
+                        )
                     return self._local.generate(
                         messages,
                         model=self._resolve_local_model(),
@@ -531,10 +624,29 @@ class DualGearEngine(InferenceEngine):
                     ):
                         yield ch
                     return
-                elif provider == "local" and self._local is not None:
+                elif provider == "openrouter":
+                    if self._openrouter is None:
+                        raise EngineConnectionError(
+                            "OPENROUTER_API_KEY is not configured. Add it in Settings to use OpenRouter."
+                        )
+                    async for ch in self._openrouter.stream_full(
+                        messages,
+                        model=self._resolve_openrouter_model(model),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **{k: v for k, v in kwargs.items() if k != "num_ctx"},
+                    ):
+                        yield ch
+                    return
+                elif provider == "local":
+                    if self._local is None:
+                        raise EngineConnectionError(
+                            "LOCAL_LLM_BASE_URL is empty. Configure a local OpenAI-compatible server URL in Settings."
+                        )
+                    local_model = await asyncio.to_thread(self._resolve_local_model)
                     async for ch in self._local.stream_full(
                         messages,
-                        model=self._resolve_local_model(),
+                        model=local_model,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **{k: v for k, v in kwargs.items() if k != "num_ctx"},
@@ -542,7 +654,7 @@ class DualGearEngine(InferenceEngine):
                         yield ch
                     return
                 elif provider == "ollama":
-                    ol_model = self._resolve_ollama_model()
+                    ol_model = await asyncio.to_thread(self._resolve_ollama_model)
                     ol_kw = dict(kwargs)
                     ol_kw["num_ctx"] = _estimate_ollama_num_ctx(
                         messages, tools=ol_kw.get("tools"), override=ol_kw.get("num_ctx")
@@ -577,7 +689,14 @@ class DualGearEngine(InferenceEngine):
         return True
 
     def health(self) -> bool:
-        return bool(self._groq_key or self._gemini_key or self._openai_key or self._ollama.health())
+        return bool(
+            self._groq_key
+            or self._gemini_key
+            or self._openai_key
+            or self._openrouter_key
+            or self._local is not None
+            or self._ollama.health()
+        )
 
     def close(self) -> None:
         if self._groq is not None:
@@ -586,6 +705,8 @@ class DualGearEngine(InferenceEngine):
         self._ollama.close()
         if self._local is not None:
             self._local.close()
+        if self._openrouter is not None:
+            self._openrouter.close()
 
 
 __all__ = ["DualGearEngine"]

@@ -261,7 +261,7 @@ def register_meeting_scribe_tools(
         },
         tier=PermissionTier.AUTO_SAFE,
     )
-    def meeting_lecture_scribe(
+    async def meeting_lecture_scribe(
         action: str, title: str = "Live Lecture", max_chars: int = 8000
     ) -> dict[str, Any]:
         if action == "start":

@@ -325,7 +325,7 @@ def create_jarvis_app(
     app.state.core_bus = core_bus
     app.state.oj_engine = oj_engine
     app.state.trace_store = trace_store
-    app.state.config = desktop_config
+    app.state.desktop_config = desktop_config
     app.state.bus = bus
     app.state.store = store
     app.state.registry = registry
@@ -475,13 +475,17 @@ def main() -> None:
     import uvicorn
 
     cfg = load_config()
-    uvicorn.run(
-        create_jarvis_app(),
+    created_app = create_jarvis_app()
+    uv_cfg = uvicorn.Config(
+        created_app,
         host=cfg.backend_host,
         port=cfg.backend_port,
         reload=False,
         log_level="info",
     )
+    server = uvicorn.Server(uv_cfg)
+    created_app.state.uvicorn_server = server
+    server.run()
 
 
 if __name__ == "__main__":
