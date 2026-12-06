@@ -190,6 +190,16 @@ def _invoke_or_set_uia_sync(
                 "window": title,
                 "error": f"No UI control matching '{control_query}' found in '{title}'. Call action='inspect' first.",
             }
+        if mode != "set_value" and _SENSITIVE_LABEL_RE.search(matched_name):
+            return {
+                "ok": False,
+                "requires_confirm_tool": True,
+                "control": matched_name,
+                "error": (
+                    f"Resolved control '{matched_name}' appears destructive or financial. "
+                    "Call `windows_ui_confirm_click` to request user confirmation."
+                ),
+            }
 
         if mode == "set_value":
             val_pat = matched_el.GetCurrentPattern(_UIA_VALUE_PATTERN_ID)

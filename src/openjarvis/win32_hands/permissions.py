@@ -131,6 +131,14 @@ _NEVER_AUTO_REMEMBER = frozenset(
         "manage_file",
         "send_email",
         "browser_submit_form",
+        "shell_exec",
+        "apply_patch",
+        "file_write",
+        "git_commit",
+        "code_interpreter",
+        "chrome_confirm_click",
+        "windows_ui_confirm_click",
+        "forge_custom_skill",
     }
 )
 

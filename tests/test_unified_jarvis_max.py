@@ -660,5 +660,156 @@ def test_wave1_low_gpu_and_idle_loop_regressions(tmp_path: Path) -> None:
         store.close()
 
 
+def test_wave2a_security_hardening_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 2A: API/WS auth, strict origin checks, skill CONFIRM, HANDS_OFF title, clipboard & traversal."""
+    import json
+    from fastapi.testclient import TestClient
+
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.server.auth_middleware import _websocket_key_protocol
+    from openjarvis.server.hud_app import _DESKTOP_CORS_ORIGINS, create_jarvis_app
+    from openjarvis.win32_hands.clipboard_vault import is_safe_to_vault
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.desktop_agent import (
+        ExternalWindowTracker,
+        check_hands_off_title,
+        register_desktop_agent_tools,
+    )
+    from openjarvis.win32_hands.open_interpreter import (
+        detect_script_mutation_reason,
+        register_open_interpreter_tools,
+    )
+    from openjarvis.win32_hands.permissions import (
+        _NEVER_AUTO_REMEMBER,
+        PermissionGate,
+        PermissionTier,
+        ToolRegistry,
+    )
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.v7_workflows import mirror_markdown_to_obsidian
+
+    # 1. No null origin in CORS
+    assert "null" not in _DESKTOP_CORS_ORIGINS
+
+    # 2. forge_custom_skill is CONFIRM and expanded AST catches subprocess / write_text / keyword open
+    reg = ToolRegistry()
+    bus = EventBus()
+    gate = PermissionGate(bus=bus)
+    register_open_interpreter_tools(reg, gate_getter=lambda: gate, skills_dir=tmp_path / "skills")
+    assert reg.get("forge_custom_skill").tier == PermissionTier.CONFIRM
+    target_txt = tmp_path / "existing.txt"
+    target_txt.write_text("hi", encoding="utf-8")
+    assert detect_script_mutation_reason(f'open({str(target_txt)!r}, mode="w")') is not None
+    assert detect_script_mutation_reason("Path('x').write_text('y')") is not None
+    assert detect_script_mutation_reason("import subprocess; subprocess.run(['whoami'])") is not None
+
+    # 3. _NEVER_AUTO_REMEMBER includes risky coding & browser tools
+    for tool_name in ("shell_exec", "apply_patch", "forge_custom_skill", "chrome_confirm_click"):
+        assert tool_name in _NEVER_AUTO_REMEMBER
+
+    # 4. HANDS_OFF detects protected titles even when exe lookup fails (elevated admin)
+    assert check_hands_off_title("Administrator: Windows PowerShell") == "PowerShell"
+    assert check_hands_off_title("Bitwarden Password Manager") == "Bitwarden"
+
+    # 5. Unmatched target_window aborts press_shortcut safely
+    dreg = ToolRegistry()
+    register_desktop_agent_tools(dreg, ExternalWindowTracker())
+    sc_res = dreg.get("desktop_interact").handler(
+        action="press_shortcut",
+        text_or_shortcut="ctrl+w",
+        target_window="DefinitelyNonexistentWindowTitle99999",
+    )
+    assert sc_res["ok"] is False
+
+    # 6. Clipboard vault skips .env lines, JWTs, AWS keys, PEM keys
+    assert is_safe_to_vault("GEMINI_API_KEY=AIzaSy1234567890abcdefg") is False
+    assert is_safe_to_vault("AKIAIOSFODNN7EXAMPLEKEY") is False
+    assert is_safe_to_vault("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig_part_here") is False
+    assert is_safe_to_vault("hello world regular note") is True
+
+    # 7. Obsidian mirror sanitizes traversal (`..`) safely inside vault
+    vault = tmp_path / "vault"
+    out_p = mirror_markdown_to_obsidian(str(vault), "../../evil", "../../escape.md", "hi")
+    assert out_p is not None and Path(out_p).resolve().is_relative_to(vault.resolve())
+
+    # 8. HTTP + WS auth + strict Origin + Chrome bridge token + /api/files/action UNC/py block
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "test-boot-secret-123")
+    monkeypatch.setenv("CHROME_BRIDGE_TOKEN", "chrome-secret-xyz")
+    store = UnifiedDesktopStore(db_path=tmp_path / "wave2a.db")
+    try:
+        app = create_jarvis_app(
+            custom_config=JarvisConfig(gemini_api_key="", groq_api_key=""),
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            assert client.get("/api/settings").status_code == 401
+            assert client.post("/api/chat", json={"text": "hi"}).status_code == 401
+
+            hdrs = {"Authorization": "Bearer test-boot-secret-123"}
+            assert client.get("/api/settings", headers=hdrs).status_code == 200
+
+            fake_py = tmp_path / "demo.py"
+            fake_py.write_text("print(1)", encoding="utf-8")
+            py_blk = client.post(
+                "/api/files/action", headers=hdrs, json={"path": str(fake_py), "action": "open"}
+            ).json()
+            assert py_blk["ok"] is False and "Blocked" in py_blk["error"]
+
+            unc_blk = client.post(
+                "/api/files/action",
+                headers=hdrs,
+                json={"path": r"\\attacker\share\file.txt", "action": "open"},
+            ).json()
+            assert unc_blk["ok"] is False and "Blocked" in unc_blk["error"]
+
+            # Reject evil Origin lookalike and Origin: null and unauthenticated WS
+            for bad_origin in ("null", "http://localhost.attacker.com"):
+                with pytest.raises(Exception):
+                    with client.websocket_connect(
+                        "/ws",
+                        headers={"Origin": bad_origin},
+                        subprotocols=["openjarvis.auth.v1", _websocket_key_protocol("test-boot-secret-123")],
+                    ):
+                        pass
+
+            with pytest.raises(Exception):
+                with client.websocket_connect("/ws", headers={"Origin": "http://127.0.0.1:8765"}):
+                    pass
+
+            with client.websocket_connect(
+                "/ws",
+                headers={"Origin": "http://127.0.0.1:8765"},
+                subprotocols=["openjarvis.auth.v1", _websocket_key_protocol("test-boot-secret-123")],
+            ) as ws:
+                assert ws is not None
+
+            # /ws/chrome rejects web origins and rejects invalid bridge token
+            with pytest.raises(Exception):
+                with client.websocket_connect(
+                    "/ws/chrome", headers={"Origin": "http://127.0.0.1:8765"}
+                ):
+                    pass
+
+            with client.websocket_connect(
+                "/ws/chrome", headers={"Origin": "chrome-extension://abcdefghijklmnop"}
+            ) as cws:
+                cws.send_text(json.dumps({"type": "hello", "token": "wrong"}))
+                with pytest.raises(Exception):
+                    cws.receive_text()
+
+            with client.websocket_connect(
+                "/ws/chrome", headers={"Origin": "chrome-extension://abcdefghijklmnop"}
+            ) as cws_ok:
+                cws_ok.send_text(json.dumps({"type": "hello", "token": "chrome-secret-xyz"}))
+                assert client.get("/api/telemetry", headers=hdrs).json()["chrome_linked"] is True
+    finally:
+        store.close()
+
+
+
 
 

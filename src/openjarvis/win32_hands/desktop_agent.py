@@ -32,9 +32,22 @@ def get_hwnd_process_exe(hwnd: int) -> str:
     return ""
 
 
+def check_hands_off_title(window_title: str) -> str | None:
+    """Return blocked app label if a window title clearly matches a HANDS_OFF terminal/admin/vault app."""
+    low_title = (window_title or "").strip().lower()
+    if low_title:
+        for exe, label in HANDS_OFF_APPS.items():
+            if exe in low_title or label.lower() in low_title:
+                return label
+    return None
+
+
 def check_hands_off_hwnd(hwnd: int) -> str | None:
     """Return blocked app label if `hwnd` belongs to a HANDS_OFF terminal, admin, or password manager app."""
-    return check_hands_off_exe(get_hwnd_process_exe(hwnd))
+    blocked = check_hands_off_exe(get_hwnd_process_exe(hwnd))
+    if blocked:
+        return blocked
+    return check_hands_off_title(_get_hwnd_title(hwnd)) if hwnd else None
 
 _DPI_CONFIGURED = False
 
@@ -636,7 +649,7 @@ def focus_and_paste_text(
     if not hwnd:
         return {"ok": False, "error": f"Could not find target window '{target_window or 'previous window'}'."}
 
-    blocked = check_hands_off_hwnd(hwnd)
+    blocked = check_hands_off_hwnd(hwnd) or check_hands_off_title(title)
     if blocked and (
         enforce_hands_off
         or blocked
@@ -753,13 +766,17 @@ def register_desktop_agent_tools(
         press_enter: bool = False,
     ) -> dict[str, Any]:
         if action == "press_shortcut":
-            hwnd, title = (
-                _find_window_by_query(target_window)
-                if target_window.strip()
-                else (tracker.last_hwnd, tracker.last_title)
-            )
+            if target_window.strip():
+                hwnd, title = _find_window_by_query(target_window)
+                if not hwnd:
+                    return {
+                        "ok": False,
+                        "error": f"No open window matching '{target_window}'. Refusing to press shortcut into wrong window.",
+                    }
+            else:
+                hwnd, title = tracker.last_hwnd, tracker.last_title
             if hwnd:
-                blocked = check_hands_off_hwnd(hwnd)
+                blocked = check_hands_off_hwnd(hwnd) or check_hands_off_title(title)
                 if blocked:
                     return {
                         "ok": False,

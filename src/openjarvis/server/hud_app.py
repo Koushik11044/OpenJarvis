@@ -96,7 +96,6 @@ from openjarvis.win32_hands.youtube_intel import register_youtube_intel_tools
 logger = logging.getLogger("jarvis.hud_app")
 
 _DESKTOP_CORS_ORIGINS = [
-    "null",
     "file://",
     "http://127.0.0.1:8765",
     "http://localhost:8765",
@@ -304,6 +303,9 @@ def create_jarvis_app(
                 pass
 
     # Build the OpenJarvis API server and mount HUD v8 + OpenJarvis ecosystem routes cleanly
+    import os
+
+    api_key = os.environ.get("OPENJARVIS_API_KEY", "").strip()
     app = create_app(
         engine=oj_engine,
         model=desktop_config.groq_model,
@@ -314,6 +316,7 @@ def create_jarvis_app(
         memory_backend=getattr(store, "knowledge", None),
         own_memory_backend=False,
         config=oj_cfg,
+        api_key=api_key,
         cors_origins=_DESKTOP_CORS_ORIGINS,
     )
 

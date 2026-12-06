@@ -11,6 +11,7 @@ import re
 import subprocess
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import mss
 import psutil
@@ -30,6 +31,7 @@ from openjarvis.win32_hands.open_interpreter import count_custom_skills
 logger = logging.getLogger("jarvis.hud_bridge")
 _SAFE_UPLOAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+_MAX_UPLOAD_B64_CHARS = 35_000_000
 _BLOCKED_OPEN_EXTS = frozenset(
     {
         ".exe",
@@ -37,6 +39,13 @@ _BLOCKED_OPEN_EXTS = frozenset(
         ".cmd",
         ".ps1",
         ".psm1",
+        ".py",
+        ".pyw",
+        ".jar",
+        ".url",
+        ".docm",
+        ".xlsm",
+        ".iso",
         ".vbs",
         ".vbe",
         ".js",
@@ -54,25 +63,27 @@ _BLOCKED_OPEN_EXTS = frozenset(
         ".lnk",
     }
 )
-_ALLOWED_HUD_WS_PREFIXES = (
-    "file://",
-    "null",
-    "chrome-extension://",
-    "tauri://",
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-    "http://127.0.0.1",
-    "http://localhost",
-)
+_ALLOWED_WS_HOSTS = frozenset({"127.0.0.1", "localhost", "tauri.localhost"})
 
 
 def _is_allowed_ws_origin(ws: WebSocket, *, extension_only: bool = False) -> bool:
-    origin = (ws.headers.get("origin") or "").strip().lower()
+    origin = (ws.headers.get("origin") or "").strip()
     if not origin:
+        # Browsers always send an Origin header on cross-origin WebSocket upgrades;
+        # empty Origin only happens for non-browser local clients (gated by CHROME_BRIDGE_TOKEN when set).
         return True
+    if origin.lower() == "null":
+        return False
+    parsed = urlparse(origin)
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "chrome-extension":
+        return bool(parsed.netloc)
     if extension_only:
-        return origin.startswith("chrome-extension://")
-    return any(origin == p or origin.startswith(p) for p in _ALLOWED_HUD_WS_PREFIXES)
+        return False
+    if scheme == "file":
+        return True
+    host = (parsed.hostname or "").lower()
+    return scheme in ("http", "https", "tauri") and host in _ALLOWED_WS_HOSTS
 
 
 def _spawn_bg(state: Any, coro: Any) -> asyncio.Task[Any]:
@@ -195,11 +206,16 @@ def _unpack_attachments(req: ChatRequest) -> tuple[bytes | None, str, str]:
 
     if req.image_base64:
         raw_b64 = req.image_base64.split(",", 1)[-1]
+        if len(raw_b64) > _MAX_UPLOAD_B64_CHARS:
+            raise ValueError(f"Image attachment exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
         img_bytes = base64.b64decode(raw_b64)
 
     if req.file_name and req.file_base64:
         safe_name = _SAFE_UPLOAD_RE.sub("_", Path(req.file_name).name).lstrip("._") or "upload.bin"
-        raw_file = base64.b64decode(req.file_base64.split(",", 1)[-1])
+        raw_b64_file = req.file_base64.split(",", 1)[-1]
+        if len(raw_b64_file) > _MAX_UPLOAD_B64_CHARS:
+            raise ValueError(f"Attachment '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+        raw_file = base64.b64decode(raw_b64_file)
         if len(raw_file) > _MAX_UPLOAD_BYTES:
             raise ValueError(f"Attachment '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
         UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -623,7 +639,10 @@ def create_hud_bridge_router() -> APIRouter:
 
     @router.post("/api/files/action")
     async def file_action_api(payload: FileActionPayload) -> dict[str, Any]:
-        target = Path(payload.path).expanduser()
+        raw_path = str(payload.path or "").strip()
+        if raw_path.startswith(("\\\\", "//")):
+            return {"ok": False, "error": "Blocked UNC/network path via HUD."}
+        target = Path(raw_path).expanduser()
         if not target.exists():
             return {"ok": False, "error": f"Path does not exist: {target}"}
         resolved = target.resolve()
@@ -937,8 +956,19 @@ def create_hud_bridge_router() -> APIRouter:
         if not _is_allowed_ws_origin(ws, extension_only=False):
             await ws.close(code=1008)
             return
+        expected_key = (
+            getattr(ws.app.state, "api_key", "") or os.environ.get("OPENJARVIS_API_KEY", "")
+        ).strip()
+        selected_proto: str | None = None
+        if expected_key:
+            from openjarvis.server.auth_middleware import authenticate_websocket
+
+            ok, selected_proto = authenticate_websocket(ws, expected_key)
+            if not ok:
+                await ws.close(code=1008)
+                return
         bus = ws.app.state.bus
-        await bus.connect(ws)
+        await bus.connect(ws, subprotocol=selected_proto)
         try:
             while True:
                 await ws.receive_text()

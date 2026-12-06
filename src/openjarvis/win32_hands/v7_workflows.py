@@ -29,15 +29,20 @@ def mirror_markdown_to_obsidian(
     raw = (vault_path_str or "").strip()
     if not raw:
         return None
-    vault = Path(raw).expanduser()
+    vault = Path(raw).expanduser().resolve()
     if not vault.exists():
         vault.mkdir(parents=True, exist_ok=True)
-    dest_dir = vault / subfolder
+    safe_sub = re.sub(r"[^A-Za-z0-9 _-]+", "_", str(subfolder or "Notes")).strip() or "Notes"
+    dest_dir = (vault / safe_sub).resolve()
+    if not dest_dir.is_relative_to(vault):
+        return None
     dest_dir.mkdir(parents=True, exist_ok=True)
-    safe_fn = re.sub(r"[^A-Za-z0-9._ -]+", "_", filename).strip()
+    safe_fn = re.sub(r"[^A-Za-z0-9._ -]+", "_", Path(filename).name).strip("._ ") or "note"
     if not safe_fn.endswith(".md"):
         safe_fn += ".md"
-    dest = dest_dir / safe_fn
+    dest = (dest_dir / safe_fn).resolve()
+    if not dest.is_relative_to(vault):
+        return None
     dest.write_text(markdown_body, encoding="utf-8")
     return str(dest)
 

@@ -20,10 +20,10 @@ from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, T
 logger = logging.getLogger("jarvis.interpreter")
 
 _DESTRUCTIVE_RE = re.compile(
-    r"\b(?:os\.remove|os\.unlink|os\.rmdir|os\.replace|os\.rename|"
-    r"shutil\.rmtree|shutil\.move|unlink\s*\(|rmdir\s*\(|"
-    r"taskkill|TerminateProcess|\.kill\s*\(|\.terminate\s*\(|"
-    r"winreg|Remove-Item|Stop-Process|del\s+/|rd\s+/s)\b",
+    r"(?:\b(?:os\.remove|os\.unlink|os\.rmdir|os\.replace|os\.rename|os\.system|os\.popen|"
+    r"subprocess\.(?:run|Popen|call|check_call|check_output)|"
+    r"shutil\.rmtree|shutil\.move|taskkill|TerminateProcess|winreg|Remove-Item|Stop-Process|"
+    r"ctypes|importlib)\b|__import__\s*\(|\.(?:unlink|rmdir|write_text|write_bytes|kill|terminate)\s*\(|\b(?:del\s+/|rd\s+/s))",
     re.I,
 )
 _SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
@@ -45,9 +45,16 @@ def detect_script_mutation_reason(code: str, declared_mutating: bool = False) ->
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            # Detect open("existing_file", "w" | "wb" | "a") overwriting an already-existing user file
-            if isinstance(node.func, ast.Name) and node.func.id == "open" and len(node.args) >= 2:
-                arg0, arg1 = node.args[0], node.args[1]
+            # Detect open("existing_file", "w" | "wb" | "a" | mode="w") overwriting existing files
+            if isinstance(node.func, ast.Name) and node.func.id == "open":
+                arg0 = node.args[0] if node.args else None
+                arg1 = node.args[1] if len(node.args) >= 2 else None
+                if arg0 is None or arg1 is None:
+                    for kw in node.keywords:
+                        if kw.arg == "file" and arg0 is None:
+                            arg0 = kw.value
+                        elif kw.arg == "mode" and arg1 is None:
+                            arg1 = kw.value
                 if (
                     isinstance(arg0, ast.Constant)
                     and isinstance(arg0.value, str)
@@ -258,7 +265,7 @@ def register_open_interpreter_tools(
             },
             "required": ["skill_name", "description", "python_code"],
         },
-        tier=PermissionTier.AUTO_SAFE,
+        tier=PermissionTier.CONFIRM,
     )
     def forge_custom_skill(
         skill_name: str,

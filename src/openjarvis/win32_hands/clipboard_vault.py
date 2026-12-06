@@ -16,7 +16,19 @@ from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.memory_store import MemoryStore
 
 _LIKELY_SECRET_RE = re.compile(
-    r"^(?:AIzaSy[A-Za-z0-9_-]{20,}|gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|\d{6,}:[A-Za-z0-9_-]{25,})$"
+    r"(?:"
+    r"AIzaSy[A-Za-z0-9_-]{20,}|"
+    r"gsk_[A-Za-z0-9]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|"
+    r"ghp_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+|"
+    r"-----BEGIN\s+(?:[A-Z0-9]+\s+)?PRIVATE\s+KEY-----|"
+    r"^\s*(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*\S+|"
+    r"^\d{6,}:[A-Za-z0-9_-]{25,}$"
+    r")",
+    re.M,
 )
 _STACKTRACE_RE = re.compile(
     r"(?:Traceback \(most recent call last\)|^\s*at\s+[A-Za-z0-9_$.]+\s*\(|\b(?:TypeError|ValueError|KeyError|AttributeError|SyntaxError|RuntimeError|NullPointerException):)",
@@ -74,7 +86,7 @@ def is_safe_to_vault(text: str) -> bool:
     s = text.strip()
     if len(s) < 3 or len(s) > 12000:
         return False
-    if _LIKELY_SECRET_RE.match(s):
+    if _LIKELY_SECRET_RE.search(s):
         return False
     return True
 

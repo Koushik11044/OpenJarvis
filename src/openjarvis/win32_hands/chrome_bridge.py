@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import secrets
 from typing import Any
 import uuid
 
@@ -54,6 +56,28 @@ class ChromeBridgeHub:
 
     async def handle_ws(self, ws: WebSocket) -> None:
         await ws.accept()
+        expected_token = os.environ.get("CHROME_BRIDGE_TOKEN", "").strip()
+        if expected_token:
+            try:
+                raw_hello = await asyncio.wait_for(ws.receive_text(), timeout=5.0)
+                hello = json.loads(raw_hello)
+            except Exception:
+                try:
+                    await ws.close(code=1008)
+                except Exception:
+                    pass
+                return
+            presented = str(hello.get("token") or "") if isinstance(hello, dict) else ""
+            if not presented or not secrets.compare_digest(
+                presented.encode("utf-8"), expected_token.encode("utf-8")
+            ):
+                logger.warning("Rejected Chrome WebSocket connection with invalid bridge token.")
+                try:
+                    await ws.close(code=1008)
+                except Exception:
+                    pass
+                return
+
         prev_ws = self._ws
         self._ws = ws
         if prev_ws is not None and prev_ws is not ws:
