@@ -5,17 +5,39 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 from pathlib import Path
 import re
 from typing import Any
 
+from openjarvis.mcp.client import MCPClient
+from openjarvis.mcp.transport import StdioTransport
+from openjarvis.security.subprocess_sandbox import build_safe_env
 from openjarvis.win32_hands.config import MCP_CONFIG_PATH
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.mcp_bridge")
 
 _SAFE_READ_PREFIX = re.compile(r"^(?:get|list|read|search|query|fetch|inspect)_?", re.I)
+_WIN_SAFE_PASSTHROUGH = [
+    "SYSTEMROOT",
+    "COMSPEC",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "NODE_PATH",
+    "NPM_CONFIG_CACHE",
+    "NPM_CONFIG_PREFIX",
+    "UV_CACHE_DIR",
+    "PIP_CACHE_DIR",
+    "HF_HOME",
+]
 
 
 def load_mcp_config(config_path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -33,94 +55,127 @@ def load_mcp_config(config_path: Path | None = None) -> dict[str, dict[str, Any]
         return {}
 
 
+def _build_mcp_env(spec: dict[str, Any]) -> dict[str, str]:
+    extra_env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+    return build_safe_env(passthrough=_WIN_SAFE_PASSTHROUGH, extra=extra_env)
+
+
 async def _stdio_mcp_exchange(
     spec: dict[str, Any], method: str, params: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     cmd = str(spec.get("command") or "").strip()
     args = [str(a) for a in (spec.get("args") or [])]
-    extra_env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
     if not cmd:
         raise ValueError("MCP server missing 'command'")
 
-    proc = await asyncio.create_subprocess_exec(
-        cmd,
-        *args,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, **extra_env},
-    )
-    assert proc.stdin is not None and proc.stdout is not None
-    try:
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "jarvis", "version": "0.8.0"},
-            },
-        }
-        proc.stdin.write((json.dumps(init_req) + "\n").encode("utf-8"))
-        await proc.stdin.drain()
-        await asyncio.wait_for(proc.stdout.readline(), timeout=8.0)
+    safe_env = _build_mcp_env(spec)
 
-        notif = {"jsonrpc": "2.0", "method": "notifications/initialized"}
-        proc.stdin.write((json.dumps(notif) + "\n").encode("utf-8"))
-        call_req = {"jsonrpc": "2.0", "id": 2, "method": method, "params": params or {}}
-        proc.stdin.write((json.dumps(call_req) + "\n").encode("utf-8"))
-        await proc.stdin.drain()
-
-        while True:
-            line = await asyncio.wait_for(proc.stdout.readline(), timeout=15.0)
-            if not line:
-                return {"error": "MCP server closed stdout unexpectedly"}
-            msg = json.loads(line.decode("utf-8", errors="replace"))
-            if msg.get("id") == 2:
-                return msg.get("result") or {"error": msg.get("error")}
-    finally:
+    def _run_once() -> dict[str, Any]:
+        transport = StdioTransport([cmd, *args], env=safe_env, response_timeout=15.0)
+        client = MCPClient(transport)
         try:
-            proc.terminate()
-        except Exception:
-            pass
+            client.initialize()
+            if method == "tools/list":
+                specs = client.list_tools()
+                return {
+                    "tools": [
+                        {
+                            "name": s.name,
+                            "description": s.description,
+                            "inputSchema": s.parameters,
+                        }
+                        for s in specs
+                    ]
+                }
+            if method == "tools/call":
+                p = params or {}
+                return client.call_tool(str(p.get("name") or ""), p.get("arguments") or {})
+            return {}
+        finally:
+            client.close()
+
+    return await asyncio.wait_for(asyncio.to_thread(_run_once), timeout=15.0)
 
 
 class McpBridgeManager:
-    """Loads external MCP servers from `data/mcp_servers.json` and exposes their tools to JARVIS."""
+    """Loads external MCP servers from `data/mcp_servers.json` via persistent MCPClient sessions."""
 
     def __init__(self, registry: ToolRegistry, config_path: Path | None = None) -> None:
         self.registry = registry
         self.config_path = config_path or MCP_CONFIG_PATH
         self.loaded_tools: list[str] = []
+        self._clients: dict[str, MCPClient] = {}
 
     def configured_servers(self) -> dict[str, dict[str, Any]]:
         return load_mcp_config(self.config_path)
 
+    def close_all(self) -> None:
+        for client in list(self._clients.values()):
+            try:
+                client.close()
+            except Exception:
+                pass
+        self._clients.clear()
+
     async def reload_servers(self) -> dict[str, Any]:
-        servers = self.configured_servers()
+        self.close_all()
+        for old_name in self.loaded_tools:
+            self.registry.unregister(old_name)
         self.loaded_tools.clear()
+
+        servers = self.configured_servers()
         errors: dict[str, str] = {}
 
         for srv_name, spec in servers.items():
+            if not isinstance(spec, dict) or spec.get("disabled"):
+                continue
+            cmd = str(spec.get("command") or "").strip()
+            if not cmd:
+                errors[srv_name] = "MCP server missing 'command'"
+                continue
+            args = [str(a) for a in (spec.get("args") or [])]
+            safe_env = _build_mcp_env(spec)
             safe_srv = re.sub(r"[^a-z0-9_]", "_", srv_name.lower())
+
+            holder: list[MCPClient] = []
+
+            def _connect_and_list() -> tuple[MCPClient, list[Any]]:
+                transport = StdioTransport(
+                    [cmd, *args], env=safe_env, response_timeout=30.0
+                )
+                client = MCPClient(transport)
+                holder.append(client)
+                client.initialize()
+                return client, client.list_tools()
+
             try:
-                res = await _stdio_mcp_exchange(spec, "tools/list", {})
-                for t in res.get("tools", []):
-                    raw_tname = str(t.get("name") or "")
+                client, specs = await asyncio.wait_for(
+                    asyncio.to_thread(_connect_and_list), timeout=12.0
+                )
+                self._clients[srv_name] = client
+                for t in specs:
+                    raw_tname = str(getattr(t, "name", "") or "")
                     if not raw_tname:
                         continue
                     full_name = f"mcp_{safe_srv}_{re.sub(r'[^a-z0-9_]', '_', raw_tname.lower())}"
-                    desc = f"[MCP:{srv_name}] {t.get('description') or raw_tname}"
-                    schema = t.get("inputSchema") or {"type": "object", "properties": {}}
+                    desc = f"[MCP:{srv_name}] {getattr(t, 'description', '') or raw_tname}"
+                    schema = getattr(t, "parameters", None) or {
+                        "type": "object",
+                        "properties": {},
+                    }
                     tier = (
                         PermissionTier.AUTO_READ
                         if _SAFE_READ_PREFIX.match(raw_tname)
                         else PermissionTier.CONFIRM
                     )
-                    self._bind_mcp_tool(full_name, desc, schema, tier, spec, raw_tname)
+                    self._bind_mcp_tool(full_name, desc, schema, tier, client, raw_tname)
                     self.loaded_tools.append(full_name)
             except Exception as exc:
+                for leftover in holder:
+                    try:
+                        leftover.close()
+                    except Exception:
+                        pass
                 errors[srv_name] = str(exc)
 
         return {
@@ -137,7 +192,7 @@ class McpBridgeManager:
         desc: str,
         schema: dict[str, Any],
         tier: PermissionTier,
-        spec: dict[str, Any],
+        client: MCPClient,
         remote_tool_name: str,
     ) -> None:
         @self.registry.register(
@@ -147,9 +202,13 @@ class McpBridgeManager:
             tier=tier,
         )
         async def _call_mcp(**kwargs: Any) -> dict[str, Any]:
-            return await _stdio_mcp_exchange(
-                spec, "tools/call", {"name": remote_tool_name, "arguments": kwargs}
-            )
+            try:
+                return await asyncio.to_thread(client.call_tool, remote_tool_name, kwargs)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"MCP tool '{remote_tool_name}' failed: {exc}",
+                }
 
 
 def register_mcp_bridge_tools(

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from openjarvis.win32_hands.cli_compressor import run_compressed_cli
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 _SKIP_CODE_DIRS = {
@@ -78,26 +79,19 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             "log": ["git", "log", "-n", "12", "--oneline", "--decorate"],
         }
         cmd = cmd_map.get(action, ["git", "status", "-sb"])
-        proc = subprocess.run(
-            cmd,
-            cwd=str(target),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=15,
-        )
-        if proc.returncode != 0:
+        res = run_compressed_cli(cmd, cwd=target, timeout=15, max_chars=10000)
+        if not res["ok"]:
             return {
                 "ok": False,
                 "repo": str(target),
-                "error": proc.stderr.strip() or "Not a Git repository or Git not installed.",
+                "error": res["stderr"].strip() or "Not a Git repository or Git not installed.",
             }
         return {
             "ok": True,
             "repo": str(target),
             "action": action,
-            "output": proc.stdout[:10000] or "(Clean / no output)",
+            "compressed": res["compressed"],
+            "output": res["stdout"] or "(Clean / no output)",
         }
 
     @registry.register(

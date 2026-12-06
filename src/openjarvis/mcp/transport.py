@@ -6,6 +6,7 @@ import json
 import logging
 import queue
 import subprocess
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -73,11 +74,13 @@ class StdioTransport(MCPTransport):
         command: List[str],
         *,
         response_timeout: float = 600.0,
+        env: dict[str, str] | None = None,
     ) -> None:
         if response_timeout <= 0:
             raise ValueError("response_timeout must be positive")
         self._command = command
         self._response_timeout = response_timeout
+        self._env = dict(env) if env is not None else None
         self._process: Optional[subprocess.Popen[str]] = None
         self._stdout_queue: queue.Queue[Any] = queue.Queue(
             maxsize=self._STDOUT_QUEUE_SIZE
@@ -94,12 +97,19 @@ class StdioTransport(MCPTransport):
 
     def _start(self) -> None:
         """Start the subprocess."""
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        )
         self._process = subprocess.Popen(
             self._command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self._env,
+            creationflags=creationflags,
         )
         self._reader_thread = threading.Thread(
             target=self._read_stdout,

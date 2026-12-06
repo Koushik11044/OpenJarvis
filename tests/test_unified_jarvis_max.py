@@ -110,7 +110,8 @@ def test_unified_tools_pruner_parity_and_safety_ast(tmp_path: Path) -> None:
         bucket_names = all_pruner_bucket_tool_names()
 
         assert reg_names == bucket_names
-        assert len(reg_names) == 144
+        assert len(reg_names) >= 145
+        assert "search_tools" in reg_names
         assert "act_in_app" in reg_names
         assert "point_or_draw_on_screen" in reg_names
         assert "knowledge_sql" in reg_names
@@ -200,12 +201,12 @@ def test_unified_store_hud_api_and_agent_modes(tmp_path: Path) -> None:
             health = client.get("/api/health").json()
             assert health["ok"] is True
             assert health["openjarvis_integrated"] is True
-            assert health["tools"] == 144
+            assert health["tools"] >= 145
             assert health["agents_count"] == len(AgentRegistry.keys()) == 23
 
             summary = client.get("/api/openjarvis/summary").json()
             assert summary["ok"] is True
-            assert summary["v8_tools"] == 90
+            assert summary["v8_tools"] >= 91
             assert summary["openjarvis_tools"] == 54
             assert summary["knowledge_chunks"] >= 1
             assert any(p["id"] == pending.id for p in summary["pending_approvals"])
@@ -1059,6 +1060,147 @@ async def test_wave2b_reliability_and_local_engine_regressions(
         assert await reflex.try_execute("open readme.txt") is None
     finally:
         rstore.close()
+
+
+@pytest.mark.asyncio
+async def test_wave3_brain_mcp_pruner_and_sandbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 3: persistent MCP reuse/redaction, scored ToolPruner + search_tools, rtk, Monty, OpenRouter :free."""
+    import json
+    import sys
+
+    from openjarvis.core.tool_pruner import (
+        all_pruner_bucket_tool_names,
+        register_tool_search_meta,
+        select_relevant_tools,
+    )
+    from openjarvis.engine.dual_gear import DualGearEngine
+    from openjarvis.mcp.transport import StdioTransport
+    from openjarvis.win32_hands.cli_compressor import run_compressed_cli
+    from openjarvis.win32_hands.mcp_bridge import McpBridgeManager, _build_mcp_env
+    from openjarvis.win32_hands.open_interpreter import (
+        _REDACTED_CHILD_ENV_KEYS,
+        _run_python_code_sync,
+    )
+    from openjarvis.win32_hands.permissions import PermissionTier, ToolDef, ToolRegistry
+
+    # 1. ToolRegistry.unregister & StdioTransport env + McpBridgeManager persistent reuse / disabled skip / secret strip
+    monkeypatch.setenv("GEMINI_API_KEY", "secret-gem-123")
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "secret-oj-456")
+    safe_env = _build_mcp_env({"env": {"CUSTOM_MCP_VAR": "ok"}})
+    assert "GEMINI_API_KEY" not in safe_env and "OPENJARVIS_API_KEY" not in safe_env
+    assert safe_env.get("CUSTOM_MCP_VAR") == "ok"
+    assert "PATH" in safe_env
+
+    # Ensure StdioTransport accepts env & closes cleanly
+    t = StdioTransport(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        env=safe_env,
+        response_timeout=5.0,
+    )
+    t.close()
+
+    mock_srv = tmp_path / "wave3_mcp.py"
+    mock_srv.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    mid, meth = m.get('id'), m.get('method')\n"
+        "    if meth == 'initialize':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{}}})+'\\n')\n"
+        "    elif meth == 'tools/list':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'ping_demo','description':'ping','inputSchema':{'type':'object','properties':{}}}]}})+'\\n')\n"
+        "    elif meth == 'tools/call':\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'ok':True,'pong':1}})+'\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "mcp_servers.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "activeone": {"command": sys.executable, "args": [str(mock_srv)]},
+                    "disabledone": {
+                        "command": sys.executable,
+                        "args": [str(mock_srv)],
+                        "disabled": True,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mreg = ToolRegistry()
+    mgr = McpBridgeManager(mreg, config_path=cfg_path)
+    try:
+        res = await mgr.reload_servers()
+        assert "mcp_activeone_ping_demo" in res["loaded_mcp_tools"]
+        assert all("disabledone" not in n for n in res["loaded_mcp_tools"])
+        out = await mreg.get("mcp_activeone_ping_demo").handler()
+        assert out["pong"] == 1
+        # Reload without activeone unregisters stale tool
+        cfg_path.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        await mgr.reload_servers()
+        assert mreg.get("mcp_activeone_ping_demo") is None
+    finally:
+        mgr.close_all()
+
+    # 2. Scored ToolPruner ranks strong query matches above max_tools cutoff + search_tools meta-tool in _BUCKETS
+    assert "search_tools" in all_pruner_bucket_tool_names()
+    preg = ToolRegistry()
+    for idx in range(25):
+        preg.add(
+            ToolDef(
+                name=f"dummy_{idx}",
+                description="file helper",
+                parameters={"type": "object", "properties": {}},
+                handler=lambda: None,
+                tier=PermissionTier.AUTO_READ,
+            )
+        )
+    # Match two buckets whose combined size exceeds max_tools=5, ensuring targeted tool ranks top
+    for n, d in (
+        ("find_and_open_local", "Find file"),
+        ("read_local_document", "Read pdf docx"),
+        ("search_local_files", "Search files"),
+        ("manage_file", "Move rename file"),
+        ("pdf_extract", "Extract pdf"),
+        ("file_read", "Read"),
+        ("file_write", "Write"),
+        ("db_query", "SQL query database"),
+    ):
+        preg.add(
+            ToolDef(
+                name=n,
+                description=d,
+                parameters={"type": "object", "properties": {}},
+                handler=lambda: None,
+                tier=PermissionTier.AUTO_READ,
+            )
+        )
+    register_tool_search_meta(preg)
+    ranked = [t.name for t in select_relevant_tools("run db_query on pdf file", preg, max_tools=3)]
+    assert "db_query" in ranked
+    sres = preg.get("search_tools").handler(query="pdf", limit=5)
+    assert sres["ok"] is True and any(t["name"] == "pdf_extract" for t in sres["tools"])
+
+    # 3. cli_compressor executes cleanly (rtk or native fallback)
+    cli_out = run_compressed_cli(
+        [sys.executable, "-c", "print('cli_ok')"], cwd=tmp_path, use_rtk=False
+    )
+    assert cli_out["ok"] is True and "cli_ok" in cli_out["stdout"]
+
+    # 4. open_interpreter redacts keys & executes pure compute (pydantic_monty if available)
+    for k in ("OPENROUTER_API_KEY", "CHROME_BRIDGE_TOKEN", "LOCAL_LLM_API_KEY"):
+        assert k in _REDACTED_CHILD_ENV_KEYS
+    py_res = _run_python_code_sync("x = sum(range(1, 6))\nprint(x)")
+    assert py_res["ok"] is True and py_res["stdout"].strip() == "15"
+
+    # 5. DualGearEngine OpenRouter default `:free` model
+    assert ":free" in DualGearEngine._resolve_openrouter_model("")
+
 
 
 

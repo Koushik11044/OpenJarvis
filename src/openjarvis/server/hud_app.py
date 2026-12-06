@@ -258,6 +258,9 @@ def create_jarvis_app(
         model=desktop_config.groq_model,
     )
     load_openjarvis_skills_into_desktop(registry, core_bus=core_bus)
+    from openjarvis.core.tool_pruner import register_tool_search_meta
+
+    register_tool_search_meta(registry)
     register_win32_tools_into_openjarvis(registry, gate=orchestrator.gate)
 
     proactive = ProactiveDaemon(
@@ -425,6 +428,7 @@ def create_jarvis_app(
         voice.stop()
         proactive.stop()
         await brave.close()
+        mcp_manager.close_all()
         for t in list(getattr(app.state, "_bg_tasks", ())):
             t.cancel()
         try:

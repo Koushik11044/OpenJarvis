@@ -363,6 +363,14 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "execute_pending_actions",
         ),
     ),
+    # 10i) Tool Discovery Meta-Search
+    (
+        re.compile(
+            r"\b(?:search\s+tools?|find\s+tools?|list\s+tools?|what\s+tools?|available\s+tools?|capabilities)\b",
+            re.I,
+        ),
+        ("search_tools",),
+    ),
 ]
 
 _FOLLOWUP_CUE_RE = re.compile(
@@ -394,6 +402,7 @@ def select_relevant_tools(
         scan_text = f"{q}\n{recent_context}"
 
     chosen: dict[str, Any] = {}
+    bucket_hits: dict[str, int] = {}
     by_name = {t.name: t for t in all_registered}
 
     for pattern, tool_names in _BUCKETS:
@@ -406,6 +415,7 @@ def select_relevant_tools(
                 )
                 if tool is not None:
                     chosen[name] = tool
+                    bucket_hits[name] = bucket_hits.get(name, 0) + 1
 
     scan_low = scan_text.lower()
     for tool in all_registered:
@@ -418,6 +428,7 @@ def select_relevant_tools(
             ]
             if any(w in scan_low for w in words):
                 chosen[tool.name] = tool
+                bucket_hits[tool.name] = bucket_hits.get(tool.name, 0) + 1
 
     if not chosen and _FOLLOWUP_CUE_RE.search(q):
         for core_name in (
@@ -437,8 +448,68 @@ def select_relevant_tools(
 
     results = list(chosen.values())
     if max_tools > 0 and len(results) > max_tools:
-        return results[:max_tools]
+        q_tokens = set(re.findall(r"[a-z0-9]+", q.lower()))
+        scored: list[tuple[int, int, Any]] = []
+        for idx, tool in enumerate(results):
+            name_words = set(re.findall(r"[a-z0-9]+", tool.name.lower()))
+            desc_words = set(
+                re.findall(r"[a-z0-9]+", getattr(tool, "description", "").lower())
+            )
+            score = (
+                bucket_hits.get(tool.name, 0) * 3
+                + len(q_tokens & name_words) * 5
+                + len(q_tokens & desc_words)
+            )
+            scored.append((-score, idx, tool))
+        scored.sort(key=lambda pair: (pair[0], pair[1]))
+        return [pair[2] for pair in scored[:max_tools]]
     return results
+
+
+def register_tool_search_meta(registry: Any) -> None:
+    """Register `search_tools` meta-tool to discover tools dynamically without bloating schemas."""
+    from openjarvis.win32_hands.permissions import PermissionTier
+
+    @registry.register(
+        name="search_tools",
+        description="Search registered JARVIS tools by keyword to inspect capabilities and exact tool names.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keyword(s) to match against tool names/descriptions."},
+                "limit": {"type": "integer", "description": "Max tools to return (default 12)."},
+            },
+            "required": ["query"],
+        },
+        tier=PermissionTier.AUTO_READ,
+    )
+    def search_tools(query: str, limit: int = 12) -> dict[str, Any]:
+        q_tokens = [w for w in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(w) >= 2]
+        cap = max(1, min(30, int(limit)))
+        all_tools = registry.all_tools() if hasattr(registry, "all_tools") else []
+        scored: list[tuple[int, str, Any]] = []
+        for tool in all_tools:
+            name_low = tool.name.lower()
+            desc_low = str(getattr(tool, "description", "")).lower()
+            if not q_tokens:
+                score = 1
+            else:
+                score = sum(
+                    (5 if tok in name_low else 0) + (1 if tok in desc_low else 0)
+                    for tok in q_tokens
+                )
+            if score > 0:
+                scored.append((-score, tool.name, tool))
+        scored.sort(key=lambda item: (item[0], item[1]))
+        matches = [
+            {
+                "name": t.name,
+                "tier": getattr(getattr(t, "tier", None), "value", "auto_read"),
+                "description": str(getattr(t, "description", ""))[:160],
+            }
+            for _, _, t in scored[:cap]
+        ]
+        return {"ok": True, "query": query, "count": len(matches), "tools": matches}
 
 
 def all_pruner_bucket_tool_names() -> set[str]:
@@ -446,4 +517,9 @@ def all_pruner_bucket_tool_names() -> set[str]:
     return {name for _, names in _BUCKETS for name in names}
 
 
-__all__ = ["_BUCKETS", "all_pruner_bucket_tool_names", "select_relevant_tools"]
+__all__ = [
+    "_BUCKETS",
+    "all_pruner_bucket_tool_names",
+    "register_tool_search_meta",
+    "select_relevant_tools",
+]

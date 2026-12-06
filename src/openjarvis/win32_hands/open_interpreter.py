@@ -69,11 +69,69 @@ def detect_script_mutation_reason(code: str, declared_mutating: bool = False) ->
 
 
 _REDACTED_CHILD_ENV_KEYS = frozenset(
-    {"GEMINI_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "OPENJARVIS_API_KEY"}
+    {
+        "GEMINI_API_KEY",
+        "GROQ_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENJARVIS_API_KEY",
+        "CHROME_BRIDGE_TOKEN",
+        "LOCAL_LLM_API_KEY",
+    }
 )
 
 
+def _is_pure_compute_ast(code: str) -> bool:
+    """Return True only when `code` contains no imports or host file/IO built-ins."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            return False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("open", "input", "__import__", "eval", "exec"):
+                return False
+    return True
+
+
+def _try_monty_pure_compute(code: str, timeout_sec: int = 15) -> dict[str, Any] | None:
+    """Run pure side-effect-free snippets inside `pydantic_monty` if installed cleanly."""
+    if not _is_pure_compute_ast(code):
+        return None
+    try:
+        import pydantic_monty as pm
+    except Exception:
+        return None
+
+    prints: list[str] = []
+    try:
+        with pm.Monty(request_timeout=float(max(2, min(30, timeout_sec)))) as pool:
+            with pool.checkout() as session:
+                ret = session.feed_run(
+                    code,
+                    print_callback=lambda _stream, chunk: prints.append(str(chunk)),
+                    skip_type_check=True,
+                )
+        stdout_txt = "".join(prints).strip()
+        if not stdout_txt and ret is not None:
+            stdout_txt = repr(ret)
+        return {
+            "ok": True,
+            "exit_code": 0,
+            "stdout": stdout_txt[-2400:],
+            "stderr": "",
+            "sandbox": "pydantic_monty",
+        }
+    except Exception:
+        return None
+
+
 def _run_python_code_sync(code: str, timeout_sec: int = 30) -> dict[str, Any]:
+    monty_res = _try_monty_pure_compute(code, timeout_sec=timeout_sec)
+    if monty_res is not None:
+        return monty_res
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
