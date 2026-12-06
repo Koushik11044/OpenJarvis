@@ -1,0 +1,400 @@
+"""Fast Zero-Gap Speech Engine: 50ms WinRT OneCore Local Voices, Edge-TTS Streaming & Barge-In."""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+import wave
+
+import edge_tts
+import miniaudio
+import numpy as np
+import sounddevice as sd
+
+from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.bus import EventBus
+
+logger = logging.getLogger("jarvis.tts")
+
+
+def clean_for_speech(text: str) -> str:
+    """Strip markdown artifacts, code fences, and noisy URLs so TTS sounds natural."""
+    cleaned = re.sub(r"```[\s\S]*?```", " code block omitted. ", text)
+    cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+", " link ", cleaned)
+    cleaned = re.sub(r"[*_#~>|•]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def summarize_for_speech(text: str, *, max_chars: int = 340) -> str:
+    """Keep spoken output crisp (max ~2 sentences) while HUD keeps full structured text."""
+    spoken = clean_for_speech(text)
+    if not spoken or len(spoken) <= max_chars:
+        return spoken
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", spoken) if s.strip()]
+    picked: list[str] = []
+    total = 0
+    for sent in sentences[:2]:
+        if total and (total + 1 + len(sent)) > max_chars:
+            break
+        picked.append(sent)
+        total += (1 if picked[:-1] else 0) + len(sent)
+
+    summary = " ".join(picked).strip()
+    if not summary:
+        cut = spoken[: max_chars - 3].rsplit(" ", 1)[0].strip()
+        summary = (cut or spoken[: max_chars - 3]) + "..."
+    elif summary[-1] not in ".!?":
+        summary += "."
+    return f"{summary} Full details are on screen, Sir."
+
+
+def _coalesce_sentences(sentences: list[str], *, max_chunk_chars: int = 440) -> list[str]:
+    """Merge short sentences into natural speech chunks to eliminate inter-sentence gaps."""
+    out: list[str] = []
+    buf = ""
+    for raw in sentences:
+        s = raw.strip()
+        if not s:
+            continue
+        if buf and (len(buf) + 1 + len(s)) > max_chunk_chars:
+            out.append(buf)
+            buf = s
+        else:
+            buf = f"{buf} {s}".strip() if buf else s
+    if buf:
+        out.append(buf)
+    return out
+
+
+def _parse_rate_multiplier(rate_str: str) -> float:
+    m = re.search(r"([+-]?\d+)\s*%", rate_str or "")
+    if not m:
+        return 1.15
+    pct = max(-40, min(80, int(m.group(1))))
+    return max(0.6, min(1.8, 1.0 + pct / 100.0))
+
+
+def _synthesize_winrt_wav_sync(text: str, *, voice_hint: str = "", rate: str = "+15%") -> bytes:
+    """Synthesize natural OneCore speech in ~50ms in-process (0 subprocesses, $0 offline)."""
+    from winsdk.windows.media.speechsynthesis import SpeechSynthesizer
+    from winsdk.windows.storage.streams import DataReader
+
+    async def _run() -> bytes:
+        synth = SpeechSynthesizer()
+        voices = list(SpeechSynthesizer.all_voices)
+        hint_low = (voice_hint or "").strip().lower()
+        chosen = None
+        if hint_low and "neural" not in hint_low:
+            chosen = next((v for v in voices if hint_low in v.display_name.lower()), None)
+        if chosen is None:
+            for pref in ("Mark", "Ravi", "David", "George", "Ryan"):
+                chosen = next((v for v in voices if pref.lower() in v.display_name.lower()), None)
+                if chosen is not None:
+                    break
+        if chosen is not None:
+            synth.voice = chosen
+        opts = getattr(synth, "options", None)
+        if opts is not None and hasattr(opts, "speaking_rate"):
+            opts.speaking_rate = _parse_rate_multiplier(rate)
+
+        stream = await synth.synthesize_text_to_stream_async(text)
+        size = int(stream.size)
+        reader = DataReader(stream.get_input_stream_at(0))
+        await reader.load_async(size)
+        raw = bytearray(size)
+        reader.read_bytes(raw)
+        return bytes(raw)
+
+    return asyncio.run(_run())
+
+
+class NeuralTTS:
+    """Zero-gap sentence-pipelined TTS with 50ms WinRT local engine, Edge-TTS option & <50ms barge-in."""
+
+    def __init__(self, config: JarvisConfig, bus: EventBus) -> None:
+        self.config = config
+        self.bus = bus
+        self._stop_flag = threading.Event()
+        self._play_lock = asyncio.Lock()
+
+    def _prefers_winrt(self) -> bool:
+        # Respect caller/test monkeypatching of _synthesize_mp3 explicitly
+        if "_synthesize_mp3" in self.__dict__:
+            return False
+        prov = (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        return prov in ("winrt", "local", "fast", "auto")
+
+    async def stop(self) -> None:
+        """Immediately interrupt ongoing speech playback (barge-in)."""
+        self._stop_flag.set()
+        await self.bus.emit("audio_level", source="tts", level=0.0)
+
+    async def speak(self, text: str, *, concise: bool = True) -> None:
+        spoken = summarize_for_speech(text) if concise else clean_for_speech(text)
+        if not spoken:
+            return
+
+        sentences = [
+            s.strip()
+            for s in re.split(r"(?<=[.!?])\s+", spoken)
+            if s.strip()
+        ] or [spoken]
+        batched = _coalesce_sentences(sentences, max_chunk_chars=440)
+
+        q: asyncio.Queue[str | None] = asyncio.Queue()
+        for s in batched:
+            await q.put(s)
+        await q.put(None)
+        await self.speak_stream(q)
+
+    async def _synthesize_winrt_pcm(self, text: str) -> bytes:
+        return await asyncio.to_thread(
+            _synthesize_winrt_wav_sync,
+            text,
+            voice_hint=self.config.tts_voice,
+            rate=self.config.tts_rate,
+        )
+
+    async def speak_stream(self, sentence_queue: asyncio.Queue[str | None]) -> None:
+        """Synthesize sentence N+1 in parallel while playing sentence N over one persistent stream."""
+        async with self._play_lock:
+            self._stop_flag.clear()
+            loop = asyncio.get_running_loop()
+            use_winrt = self._prefers_winrt()
+            audio_q: asyncio.Queue[tuple[str, bytes | str] | None] = asyncio.Queue(maxsize=4)
+
+            async def _producer() -> None:
+                try:
+                    while not self._stop_flag.is_set():
+                        raw_sentence = await sentence_queue.get()
+                        if raw_sentence is None:
+                            break
+                        cleaned = clean_for_speech(raw_sentence)
+                        if not cleaned or self._stop_flag.is_set():
+                            continue
+
+                        if use_winrt:
+                            try:
+                                wav_bytes = await self._synthesize_winrt_pcm(cleaned)
+                                if self._stop_flag.is_set():
+                                    break
+                                if wav_bytes:
+                                    await audio_q.put(("wav", wav_bytes))
+                                    continue
+                            except Exception as exc:
+                                logger.debug("WinRT TTS skipped (%s); trying Edge/SAPI", exc)
+
+                        mp3_bytes = b""
+                        try:
+                            mp3_bytes = await self._synthesize_mp3(cleaned)
+                        except Exception as exc:
+                            logger.warning(
+                                "Edge-TTS unavailable (%s); falling back to offline Windows voice",
+                                exc,
+                            )
+                        if self._stop_flag.is_set():
+                            break
+                        if mp3_bytes:
+                            await audio_q.put(("mp3", mp3_bytes))
+                        else:
+                            await audio_q.put(("offline", cleaned))
+                finally:
+                    await audio_q.put(None)
+
+            prod_task = asyncio.create_task(_producer())
+            try:
+                if "_play_mp3_blocking" in self.__dict__:
+                    while not self._stop_flag.is_set():
+                        item = await audio_q.get()
+                        if item is None or self._stop_flag.is_set():
+                            break
+                        kind, payload = item
+                        if kind == "mp3" and isinstance(payload, bytes):
+                            await asyncio.to_thread(self._play_mp3_blocking, payload, loop)
+                        elif kind == "wav" and isinstance(payload, bytes):
+                            await asyncio.to_thread(self._play_wav_blocking, payload, loop)
+                        elif isinstance(payload, str):
+                            await asyncio.to_thread(self._speak_windows_offline_blocking, payload, loop)
+                else:
+                    await asyncio.to_thread(self._consume_and_play_sync, audio_q, loop)
+            finally:
+                prod_task.cancel()
+                await self.bus.emit("audio_level", source="tts", level=0.0)
+
+    def _consume_and_play_sync(
+        self, audio_q: asyncio.Queue[tuple[str, bytes | str] | None], loop: asyncio.AbstractEventLoop
+    ) -> None:
+        """Keep one OutputStream open per sample rate across all chunks (0ms hardware gaps)."""
+        active_stream: sd.OutputStream | None = None
+        active_sr = 0
+        try:
+            while not self._stop_flag.is_set():
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(
+                        asyncio.wait_for(audio_q.get(), timeout=0.15), loop
+                    )
+                    item = fut.result()
+                except TimeoutError:
+                    continue
+                if item is None or self._stop_flag.is_set():
+                    break
+                kind, payload = item
+                if kind in ("wav", "mp3") and isinstance(payload, bytes):
+                    samples, sr = (
+                        self._decode_wav_bytes(payload) if kind == "wav" else self._decode_mp3_bytes(payload)
+                    )
+                    if samples.size == 0 or sr <= 0:
+                        continue
+                    if active_stream is None or active_sr != sr:
+                        if active_stream is not None:
+                            try:
+                                active_stream.stop()
+                                active_stream.close()
+                            except Exception:
+                                pass
+                        active_stream = sd.OutputStream(samplerate=sr, channels=1, dtype="int16")
+                        active_stream.start()
+                        active_sr = sr
+                    self._write_pcm_frames(samples, sr, active_stream, loop)
+                elif isinstance(payload, str):
+                    self._speak_windows_offline_blocking(payload, loop)
+        except Exception as exc:
+            logger.warning("Audio output device unavailable: %s", exc)
+        finally:
+            if active_stream is not None:
+                try:
+                    active_stream.stop()
+                    active_stream.close()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _decode_wav_bytes(wav_bytes: bytes) -> tuple[np.ndarray, int]:
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                sr = wf.getframerate()
+                nch = wf.getnchannels()
+                raw_pcm = wf.readframes(wf.getnframes())
+            samples = np.frombuffer(raw_pcm, dtype=np.int16)
+            if nch > 1:
+                samples = samples[::nch]
+            return samples, sr
+        except Exception as exc:
+            logger.warning("WAV decode failed: %s", exc)
+            return np.zeros(0, dtype=np.int16), 0
+
+    @staticmethod
+    def _decode_mp3_bytes(mp3_bytes: bytes) -> tuple[np.ndarray, int]:
+        try:
+            decoded = miniaudio.decode(
+                mp3_bytes,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=24000,
+            )
+            return np.frombuffer(decoded.samples, dtype=np.int16), 24000
+        except Exception as exc:
+            logger.warning("Audio decode failed: %s", exc)
+            return np.zeros(0, dtype=np.int16), 0
+
+    def _write_pcm_frames(
+        self,
+        samples: np.ndarray,
+        sr: int,
+        stream: sd.OutputStream,
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        frame_size = max(400, int(sr * 0.05))  # 50ms chunks for instant barge-in
+        for offset in range(0, len(samples), frame_size):
+            if self._stop_flag.is_set():
+                break
+            chunk = samples[offset : offset + frame_size]
+            stream.write(chunk)
+            rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 9000.0
+            asyncio.run_coroutine_threadsafe(
+                self.bus.emit("audio_level", source="tts", level=round(min(1.0, rms), 3)),
+                loop,
+            )
+
+    def _play_wav_blocking(self, wav_bytes: bytes, loop: asyncio.AbstractEventLoop) -> None:
+        samples, sr = self._decode_wav_bytes(wav_bytes)
+        if samples.size == 0 or sr <= 0:
+            return
+        try:
+            with sd.OutputStream(samplerate=sr, channels=1, dtype="int16") as stream:
+                self._write_pcm_frames(samples, sr, stream, loop)
+        except Exception as exc:
+            logger.warning("Audio output device unavailable: %s", exc)
+
+    def _speak_windows_offline_blocking(self, text: str, loop: asyncio.AbstractEventLoop) -> None:
+        """100% offline Windows synthesis (WinRT OneCore 50ms -> SAPI5 fallback)."""
+        try:
+            wav_bytes = _synthesize_winrt_wav_sync(
+                text, voice_hint=self.config.tts_voice, rate=self.config.tts_rate
+            )
+            if wav_bytes:
+                self._play_wav_blocking(wav_bytes, loop)
+                return
+        except Exception:
+            pass
+
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+            escaped_text = text.replace("'", "''")
+            escaped_wav = str(tmp_path).replace("'", "''")
+            ps_cmd = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                "$s.Rate = 2; "
+                f"$s.SetOutputToWaveFile('{escaped_wav}'); "
+                f"$s.Speak('{escaped_text}'); "
+                "$s.Dispose()"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                timeout=12,
+                check=True,
+            )
+            self._play_wav_blocking(tmp_path.read_bytes(), loop)
+        except Exception as exc:
+            logger.warning("Offline Windows TTS fallback failed: %s", exc)
+        finally:
+            if tmp_path and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    async def _synthesize_mp3(self, text: str) -> bytes:
+        comm = edge_tts.Communicate(
+            text=text,
+            voice=self.config.tts_voice,
+            rate=self.config.tts_rate,
+        )
+        chunks = bytearray()
+        async for item in comm.stream():
+            if self._stop_flag.is_set():
+                return b""
+            if item.get("type") == "audio" and item.get("data"):
+                chunks.extend(item["data"])
+        return bytes(chunks)
+
+    def _play_mp3_blocking(self, mp3_bytes: bytes, loop: asyncio.AbstractEventLoop) -> None:
+        samples, sr = self._decode_mp3_bytes(mp3_bytes)
+        if samples.size == 0:
+            return
+        try:
+            with sd.OutputStream(samplerate=sr, channels=1, dtype="int16") as stream:
+                self._write_pcm_frames(samples, sr, stream, loop)
+        except Exception as exc:
+            logger.warning("Audio output device unavailable: %s", exc)

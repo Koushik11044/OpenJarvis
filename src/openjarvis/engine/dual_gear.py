@@ -1,0 +1,591 @@
+"""Dual-Gear Inference Engine: Fast Groq (<350ms) <-> Gemini Vision <-> Local Ollama failover."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import os
+import time
+from collections.abc import AsyncIterator, Sequence
+from typing import Any, Dict, List
+
+from openjarvis.core.registry import EngineRegistry
+from openjarvis.core.types import Message
+from openjarvis.engine._base import EngineConnectionError, InferenceEngine
+from openjarvis.engine._stubs import StreamChunk
+from openjarvis.engine.cloud import CloudEngine
+from openjarvis.engine.groq import GroqEngine
+from openjarvis.engine.ollama import OllamaEngine
+from openjarvis.engine.openai_compat_engines import (
+    OpenAICompatEngine,
+    normalize_openai_base_url,
+)
+
+logger = logging.getLogger(__name__)
+
+_GEMINI_CANDIDATES = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest",
+)
+
+
+def _estimate_ollama_num_ctx(
+    messages: Sequence[Message],
+    tools: Any = None,
+    override: Any = None,
+) -> int:
+    """Compute Ollama ``num_ctx`` including serialized tool schemas to avoid silent truncation."""
+    if override is not None:
+        return int(override)
+    env_val = os.environ.get("JARVIS_NUM_CTX", "").strip()
+    if env_val:
+        try:
+            return int(env_val)
+        except ValueError:
+            pass
+    msg_chars = sum(len(m.text) + (120 if getattr(m, "tool_calls", None) else 0) for m in messages)
+    tool_chars = 0
+    if tools:
+        try:
+            tool_chars = len(json.dumps(tools, ensure_ascii=False, default=str))
+        except Exception:
+            tool_chars = len(str(tools))
+    total_chars = msg_chars + tool_chars
+    if total_chars > 24000:
+        return 16384
+    if total_chars > 9000:
+        return 8192
+    return 4096
+
+
+def _needs_multimodal_or_long_ctx(messages: Sequence[Message]) -> bool:
+    total_chars = 0
+    for m in messages:
+        if getattr(m, "images", None):
+            return True
+        if m.metadata and m.metadata.get("image_bytes"):
+            return True
+        total_chars += len(m.text)
+    return total_chars > 9500
+
+
+def _decode_image_b64(raw_b64: str) -> bytes:
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+    return base64.b64decode(raw_b64)
+
+
+@EngineRegistry.register("dual_gear")
+class DualGearEngine(InferenceEngine):
+    """Unified Dual-Gear Router preserving Groq speed, Gemini native vision, and Ollama offline failover."""
+
+    engine_id = "dual_gear"
+    is_cloud = True
+
+    def __init__(self) -> None:
+        self._gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        self._groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+        self._openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
+        self._groq = GroqEngine(api_key=self._groq_key) if self._groq_key else None
+        self._cloud = CloudEngine()
+        ollama_host = os.environ.get("OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
+        self._ollama = OllamaEngine(host=ollama_host)
+        # Optional local OpenAI-compatible server (Colibri `coli serve`, llama.cpp, LM Studio, vLLM...).
+        local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+        self._local: OpenAICompatEngine | None = (
+            OpenAICompatEngine(
+                host=normalize_openai_base_url(local_url),
+                api_key=os.environ.get("LOCAL_LLM_API_KEY", "local").strip() or "local",
+                timeout=300.0,
+            )
+            if local_url
+            else None
+        )
+        self._local_model_cache: str = ""
+        self._ollama_status_cache: tuple[float, Dict[str, Any]] | None = None
+        self._google_client: Any = None
+        self._thought_sigs: Dict[str, bytes] = {}
+        self._dead_gemini_models: set[str] = set()
+
+    def ollama_status(self, *, force: bool = False) -> Dict[str, Any]:
+        """Return cached local Ollama reachability and installed model list."""
+        now = time.monotonic()
+        if not force and self._ollama_status_cache is not None:
+            ts, cached = self._ollama_status_cache
+            if (now - ts) < 5.0:
+                return dict(cached)
+
+        configured = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b").strip() or "qwen2.5:3b"
+        models: list[str] = []
+        online = False
+        try:
+            models = self._ollama.list_models()
+            online = bool(models) or self._ollama.health()
+        except Exception:
+            online = False
+
+        active = configured
+        if models and configured not in models:
+            prefix = configured.split(":", 1)[0]
+            matched = next((m for m in models if m.startswith(prefix)), None)
+            active = matched or models[0]
+
+        info = {"online": online, "models": models, "active_model": active}
+        self._ollama_status_cache = (now, info)
+        return dict(info)
+
+    def _resolve_ollama_model(self) -> str:
+        st = self.ollama_status()
+        return str(st.get("active_model") or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")).strip()
+
+    def _get_google_client(self) -> Any:
+        if self._google_client is None and self._gemini_key:
+            from google import genai
+            from google.genai import types
+
+            self._google_client = genai.Client(
+                api_key=self._gemini_key,
+                http_options=types.HttpOptions(
+                    timeout=35000,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
+        return self._google_client
+
+    def _resolve_local_model(self) -> str:
+        explicit = os.environ.get("LOCAL_LLM_MODEL", "").strip()
+        if explicit:
+            return explicit
+        if self._local_model_cache:
+            return self._local_model_cache
+        try:
+            models = self._local.list_models() if self._local else []
+        except Exception:
+            models = []
+        self._local_model_cache = models[0] if models else "default"
+        return self._local_model_cache
+
+    def _provider_order(self, *, multimodal: bool = False) -> list[str]:
+        pref = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
+        has_local = self._local is not None
+        if pref == "local" and has_local:
+            return ["local", "ollama"]
+        if pref == "ollama":
+            return ["local", "ollama"] if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1" else ["ollama"]
+        if multimodal:
+            order: list[str] = []
+            if self._gemini_key:
+                order.append("gemini")
+            if self._openai_key:
+                order.append("openai")
+            if has_local:
+                order.append("local")
+            order.append("ollama")
+            return order
+        priorities = {
+            "groq": ("groq", "gemini", "openai"),
+            "auto": ("groq", "gemini", "openai"),
+            "gemini": ("gemini", "groq", "openai"),
+            "openai": ("openai", "gemini", "groq"),
+        }.get(pref, ("groq", "gemini", "openai"))
+        keys = {
+            "groq": bool(self._groq_key),
+            "gemini": bool(self._gemini_key),
+            "openai": bool(self._openai_key),
+        }
+        chain = [p for p in priorities if keys.get(p)]
+        if has_local:
+            chain.append("local")
+        chain.append("ollama")
+        return chain
+
+    def _gemini_model_candidates(self, requested_model: str) -> list[str]:
+        primary = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+        if requested_model and "gemini" in requested_model.lower():
+            primary = requested_model.strip()
+        out: list[str] = []
+        for c in (primary, *_GEMINI_CANDIDATES):
+            if c and c not in self._dead_gemini_models and c not in out:
+                out.append(c)
+        return out or ["gemini-3.5-flash-lite", "gemini-flash-latest"]
+
+    @staticmethod
+    def _resolve_groq_model(requested_model: str) -> str:
+        groq_model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
+        if requested_model and "/" in requested_model:
+            return requested_model.strip()
+        return groq_model
+
+    def _gemini_generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        client = self._get_google_client()
+        if client is None:
+            raise EngineConnectionError("GEMINI_API_KEY is not configured")
+
+        from google.genai import types as genai_types
+
+        system_parts: list[str] = []
+        contents: list[Any] = []
+        unsigned_tool_call_ids: set[str] = set()
+        for m in messages:
+            if m.role.value == "system":
+                if m.text:
+                    system_parts.append(m.text)
+            elif m.role.value == "tool":
+                t_name = m.name or "tool"
+                t_cid = m.tool_call_id or ""
+                if t_cid in unsigned_tool_call_ids or t_cid not in self._thought_sigs:
+                    parts_list: list[Any] = [
+                        genai_types.Part.from_text(
+                            text=f"[Tool Result ({t_name})]:\n{m.text}"
+                        )
+                    ]
+                else:
+                    fr = genai_types.Part.from_function_response(
+                        name=t_name,
+                        response={"result": m.text},
+                    )
+                    parts_list = [fr]
+                raw_img = (m.metadata or {}).get("image_bytes")
+                if isinstance(raw_img, (bytes, bytearray)):
+                    parts_list.append(
+                        genai_types.Part.from_bytes(
+                            data=bytes(raw_img),
+                            mime_type=str((m.metadata or {}).get("image_mime") or "image/png"),
+                        )
+                    )
+                contents.append(genai_types.Content(role="user", parts=parts_list))
+            elif m.role.value == "assistant":
+                parts_list = []
+                if m.text:
+                    parts_list.append(genai_types.Part.from_text(text=m.text))
+                tcs = m.tool_calls or []
+                if tcs:
+                    all_signed = all((tc.id in self._thought_sigs) for tc in tcs)
+                    if all_signed:
+                        for tc in tcs:
+                            try:
+                                args = json.loads(tc.arguments) if tc.arguments else {}
+                            except (json.JSONDecodeError, TypeError):
+                                args = {}
+                            sig = self._thought_sigs[tc.id]
+                            parts_list.append(
+                                genai_types.Part(
+                                    function_call=genai_types.FunctionCall(
+                                        name=tc.name,
+                                        args=args if isinstance(args, dict) else {},
+                                    ),
+                                    thought_signature=sig,
+                                )
+                            )
+                    else:
+                        called_desc = []
+                        for tc in tcs:
+                            unsigned_tool_call_ids.add(tc.id)
+                            called_desc.append(f"{tc.name}({tc.arguments})")
+                        parts_list.append(
+                            genai_types.Part.from_text(
+                                text="[Previously executed tools: " + "; ".join(called_desc) + "]"
+                            )
+                        )
+                if parts_list:
+                    contents.append(genai_types.Content(role="model", parts=parts_list))
+            else:
+                parts_list = [genai_types.Part.from_text(text=m.text or "Analyze attached image.")]
+                raw_img = (m.metadata or {}).get("image_bytes")
+                if isinstance(raw_img, (bytes, bytearray)):
+                    parts_list.append(
+                        genai_types.Part.from_bytes(
+                            data=bytes(raw_img),
+                            mime_type=str((m.metadata or {}).get("image_mime") or "image/png"),
+                        )
+                    )
+                for b64 in getattr(m, "images", None) or ():
+                    try:
+                        parts_list.append(
+                            genai_types.Part.from_bytes(
+                                data=_decode_image_b64(b64), mime_type="image/png"
+                            )
+                        )
+                    except Exception:
+                        pass
+                contents.append(genai_types.Content(role="user", parts=parts_list))
+
+        config = genai_types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=max_tokens,
+        )
+        if system_parts:
+            config.system_instruction = "\n\n".join(system_parts)
+
+        raw_tools = kwargs.get("tools")
+        if raw_tools:
+            from openjarvis.engine.cloud import _convert_tools_to_google
+
+            config.tools = [{"function_declarations": _convert_tools_to_google(raw_tools)}]
+
+        last_exc: Exception | None = None
+        for gem_model in self._gemini_model_candidates(model):
+            try:
+                t0 = time.monotonic()
+                resp = client.models.generate_content(
+                    model=gem_model,
+                    contents=contents,
+                    config=config,
+                )
+                elapsed = time.monotonic() - t0
+                text_parts: list[str] = []
+                tool_calls: list[Dict[str, Any]] = []
+                cands = getattr(resp, "candidates", None) or []
+                if cands:
+                    for idx, part in enumerate(getattr(cands[0].content, "parts", None) or []):
+                        fc = getattr(part, "function_call", None)
+                        if fc:
+                            fc_args = dict(fc.args) if hasattr(fc.args, "items") else {}
+                            tc_id = f"gem_{idx}_{fc.name}_{len(self._thought_sigs)}"
+                            sig = getattr(part, "thought_signature", None)
+                            if sig is not None:
+                                self._thought_sigs[tc_id] = sig
+                            tool_calls.append(
+                                {
+                                    "id": tc_id,
+                                    "name": fc.name,
+                                    "arguments": json.dumps(fc_args),
+                                }
+                            )
+                        elif getattr(part, "text", None):
+                            text_parts.append(part.text)
+                um = getattr(resp, "usage_metadata", None)
+                ptok = getattr(um, "prompt_token_count", 0) if um else 0
+                ctok = getattr(um, "candidates_token_count", 0) if um else 0
+                out: Dict[str, Any] = {
+                    "content": "\n".join(text_parts).strip(),
+                    "usage": {
+                        "prompt_tokens": ptok,
+                        "completion_tokens": ctok,
+                        "total_tokens": ptok + ctok,
+                    },
+                    "model": gem_model,
+                    "finish_reason": "tool_calls" if tool_calls else "stop",
+                    "ttft": elapsed,
+                }
+                if tool_calls:
+                    out["tool_calls"] = tool_calls
+                return out
+            except Exception as exc:
+                last_exc = exc
+                msg_low = str(exc).lower()
+                if "404" in msg_low or "not_found" in msg_low or "no longer available" in msg_low:
+                    self._dead_gemini_models.add(gem_model)
+                logger.warning("DualGear Gemini '%s' failed: %s", gem_model, exc)
+        raise EngineConnectionError(f"Gemini generation failed: {last_exc}")
+
+    def generate(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str = "",
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        multimodal = _needs_multimodal_or_long_ctx(messages)
+        last_exc: Exception | None = None
+        provider_errors: list[str] = []
+        for provider in self._provider_order(multimodal=multimodal):
+            try:
+                if provider == "groq" and self._groq is not None:
+                    groq_model = self._resolve_groq_model(model)
+                    return self._groq.generate(
+                        messages,
+                        model=groq_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    )
+                if provider == "gemini" and self._gemini_key:
+                    return self._gemini_generate(
+                        messages,
+                        model=model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    )
+                if provider == "openai" and self._openai_key:
+                    oai_model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
+                    return self._cloud.generate(
+                        messages,
+                        model=oai_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    )
+                if provider == "local" and self._local is not None:
+                    return self._local.generate(
+                        messages,
+                        model=self._resolve_local_model(),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **{k: v for k, v in kwargs.items() if k != "num_ctx"},
+                    )
+                if provider == "ollama":
+                    ol_model = self._resolve_ollama_model()
+                    ol_kw = dict(kwargs)
+                    ol_kw["num_ctx"] = _estimate_ollama_num_ctx(
+                        messages, tools=ol_kw.get("tools"), override=ol_kw.get("num_ctx")
+                    )
+                    return self._ollama.generate(
+                        messages,
+                        model=ol_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **ol_kw,
+                    )
+            except Exception as exc:
+                last_exc = exc
+                provider_errors.append(f"{provider}: {exc}")
+                logger.warning("DualGear provider '%s' failed (%s); failing over", provider, exc)
+
+        if len(provider_errors) > 1:
+            raise EngineConnectionError(" | ".join(provider_errors[:3]))
+        raise last_exc or EngineConnectionError("No healthy AI provider available in DualGearEngine")
+
+    async def stream(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str = "",
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        async for chunk in self.stream_full(
+            messages, model=model, temperature=temperature, max_tokens=max_tokens, **kwargs
+        ):
+            if chunk.content:
+                yield chunk.content
+
+    async def stream_full(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str = "",
+        temperature: float = 0.7,
+        max_tokens: int = 1024,
+        **kwargs: Any,
+    ) -> AsyncIterator[StreamChunk]:
+        multimodal = _needs_multimodal_or_long_ctx(messages)
+        last_exc: Exception | None = None
+        provider_errors: list[str] = []
+        for provider in self._provider_order(multimodal=multimodal):
+            try:
+                if provider == "groq" and self._groq is not None and not multimodal:
+                    groq_model = self._resolve_groq_model(model)
+                    emitted = False
+                    async for ch in self._groq.stream_full(
+                        messages,
+                        model=groq_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    ):
+                        emitted = True
+                        yield ch
+                    if emitted:
+                        return
+                elif provider == "gemini" and self._gemini_key:
+                    res = await asyncio.to_thread(
+                        self._gemini_generate,
+                        messages,
+                        model=model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    )
+                    if res.get("content"):
+                        yield StreamChunk(content=res["content"])
+                    yield StreamChunk(
+                        tool_calls=res.get("tool_calls"),
+                        finish_reason=res.get("finish_reason", "stop"),
+                        usage=res.get("usage"),
+                    )
+                    return
+                elif provider == "openai" and self._openai_key:
+                    async for ch in self._cloud.stream_full(
+                        messages,
+                        model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip(),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **kwargs,
+                    ):
+                        yield ch
+                    return
+                elif provider == "local" and self._local is not None:
+                    async for ch in self._local.stream_full(
+                        messages,
+                        model=self._resolve_local_model(),
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **{k: v for k, v in kwargs.items() if k != "num_ctx"},
+                    ):
+                        yield ch
+                    return
+                elif provider == "ollama":
+                    ol_model = self._resolve_ollama_model()
+                    ol_kw = dict(kwargs)
+                    ol_kw["num_ctx"] = _estimate_ollama_num_ctx(
+                        messages, tools=ol_kw.get("tools"), override=ol_kw.get("num_ctx")
+                    )
+                    async for ch in self._ollama.stream_full(
+                        messages,
+                        model=ol_model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        **ol_kw,
+                    ):
+                        yield ch
+                    return
+            except Exception as exc:
+                last_exc = exc
+                provider_errors.append(f"{provider}: {exc}")
+                logger.warning("DualGear stream '%s' failed (%s)", provider, exc)
+        if len(provider_errors) > 1:
+            raise EngineConnectionError(" | ".join(provider_errors[:3]))
+        if last_exc is not None:
+            raise last_exc
+
+    def list_models(self) -> List[str]:
+        models: list[str] = []
+        if self._groq is not None:
+            models.extend(self._groq.list_models())
+        if self._gemini_key:
+            models.extend(_GEMINI_CANDIDATES)
+        return models
+
+    def can_serve(self, model: str) -> bool:
+        return True
+
+    def health(self) -> bool:
+        return bool(self._groq_key or self._gemini_key or self._openai_key or self._ollama.health())
+
+    def close(self) -> None:
+        if self._groq is not None:
+            self._groq.close()
+        self._cloud.close()
+        self._ollama.close()
+        if self._local is not None:
+            self._local.close()
+
+
+__all__ = ["DualGearEngine"]

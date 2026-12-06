@@ -522,7 +522,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
 
     def list_models(self) -> List[str]:
         try:
-            resp = self._client.get("/api/tags")
+            resp = self._client.get("/api/tags", timeout=1.5)
             resp.raise_for_status()
         except (
             httpx.ConnectError,

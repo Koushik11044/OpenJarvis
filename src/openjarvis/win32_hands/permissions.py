@@ -1,0 +1,337 @@
+"""Smart 3-Tier Safety Gate, Tool Definitions, and Interactive HUD/Voice Approvals."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from enum import Enum
+import inspect
+import json
+import logging
+from typing import Any, Callable
+import uuid
+
+from openjarvis.win32_hands.bus import EventBus
+
+logger = logging.getLogger("jarvis.permissions")
+
+
+class PermissionTier(str, Enum):
+    """Execution policy tiers."""
+
+    AUTO_READ = "auto_read"  # Tier 1: Read-only lookups, screen capture, search
+    AUTO_SAFE = "auto_safe"  # Tier 2: Safe reversible actions (open app, volume, timers, notes)
+    CONFIRM = "confirm"      # Tier 3: Mutations, shell commands, file moves/recycle, email, form submit
+
+
+@dataclass
+class ToolExecutionResult:
+    """Normalized tool output, optionally carrying image bytes for multimodal vision."""
+
+    output: Any
+    image_bytes: bytes | None = None
+    image_mime: str = "image/png"
+    approved: bool = True
+
+    def to_text(self) -> str:
+        if isinstance(self.output, str):
+            return self.output
+        return json.dumps(self.output, ensure_ascii=False, default=str)
+
+
+# Alias used across multimodal vision & browser tools
+ToolResult = ToolExecutionResult
+
+
+@dataclass
+class ToolDef:
+    """Registered tool metadata and callable."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    handler: Callable[..., Any]
+    tier: PermissionTier = PermissionTier.AUTO_READ
+    summary_fn: Callable[[dict[str, Any]], str] | None = None
+
+    def describe_action(self, args: dict[str, Any]) -> str:
+        if self.summary_fn is not None:
+            try:
+                return self.summary_fn(args)
+            except Exception:
+                pass
+        return f"{self.name}({json.dumps(args, ensure_ascii=False, default=str)[:120]})"
+
+    def to_openai_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.parameters,
+            },
+        }
+
+
+@dataclass
+class PendingApproval:
+    approval_id: str
+    tool_name: str
+    args: dict[str, Any]
+    summary: str
+    future: asyncio.Future[bool] = field(repr=False)
+
+
+class ToolRegistry:
+    """Central registry for all JARVIS tools and JSON-Schema declarations."""
+
+    def __init__(self) -> None:
+        self._tools: dict[str, ToolDef] = {}
+
+    def add(self, tool: ToolDef) -> ToolDef:
+        self._tools[tool.name] = tool
+        return tool
+
+    def register(
+        self,
+        *,
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        tier: PermissionTier = PermissionTier.AUTO_READ,
+        summary_fn: Callable[[dict[str, Any]], str] | None = None,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+            self.add(
+                ToolDef(
+                    name=name,
+                    description=description,
+                    parameters=parameters,
+                    handler=fn,
+                    tier=tier,
+                    summary_fn=summary_fn,
+                )
+            )
+            return fn
+
+        return decorator
+
+    def get(self, name: str) -> ToolDef | None:
+        return self._tools.get(name)
+
+    def all_tools(self) -> list[ToolDef]:
+        return list(self._tools.values())
+
+
+_NEVER_AUTO_REMEMBER = frozenset(
+    {
+        "system_power_action",
+        "run_powershell",
+        "kill_dev_port",
+        "manage_file",
+        "send_email",
+        "browser_submit_form",
+    }
+)
+
+
+class PermissionGate:
+    """Executes tools according to their PermissionTier, pausing CONFIRM tools for HUD/voice approval."""
+
+    def __init__(
+        self,
+        *,
+        bus: EventBus,
+        audit_callback: Callable[[str, str, dict[str, Any], str, str], None] | None = None,
+        on_prompt_voice: Callable[[str], Any] | None = None,
+        approval_timeout: float = 120.0,
+        approval_store: Any | None = None,
+    ) -> None:
+        self.bus = bus
+        self.audit_callback = audit_callback
+        self.on_prompt_voice = on_prompt_voice
+        self.approval_timeout = approval_timeout
+        self.approval_store = approval_store
+        self._pending: dict[str, PendingApproval] = {}
+
+    @property
+    def has_pending(self) -> bool:
+        return bool(self._pending)
+
+    def latest_pending(self) -> PendingApproval | None:
+        if not self._pending:
+            return None
+        return next(reversed(self._pending.values()))
+
+    def pending_list(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "approval_id": p.approval_id,
+                "tool_name": p.tool_name,
+                "args": p.args,
+                "summary": p.summary,
+            }
+            for p in self._pending.values()
+        ]
+
+    async def resolve(self, approval_id: str, approved: bool) -> PendingApproval | None:
+        item = self._pending.pop(approval_id, None)
+        if not item:
+            return None
+        if not item.future.done():
+            item.future.set_result(approved)
+        await self.bus.emit(
+            "approval_resolved",
+            approval_id=approval_id,
+            tool_name=item.tool_name,
+            approved=approved,
+        )
+        return item
+
+    async def resolve_latest(self, approved: bool) -> PendingApproval | None:
+        latest = self.latest_pending()
+        if not latest:
+            return None
+        return await self.resolve(latest.approval_id, approved)
+
+    def _record_audit(
+        self, tool_name: str, tier: str, args: dict[str, Any], decision: str, preview: str
+    ) -> None:
+        if self.audit_callback:
+            try:
+                self.audit_callback(tool_name, tier, args, decision, preview)
+            except Exception as exc:
+                logger.warning("Failed to write audit log: %s", exc)
+
+    async def execute(
+        self, tool: ToolDef, args: dict[str, Any] | None = None
+    ) -> ToolExecutionResult:
+        call_args = args or {}
+        summary = tool.describe_action(call_args)
+
+        if tool.tier == PermissionTier.CONFIRM:
+            remembered_allow = False
+            if self.approval_store is not None and tool.name not in _NEVER_AUTO_REMEMBER:
+                try:
+                    rule = self.approval_store.get_permission(f"{tool.name}:default")
+                    if rule and rule.decision == "always_approve":
+                        remembered_allow = True
+                    elif rule and rule.decision == "always_deny":
+                        msg = f"Blocked by ApprovalStore rule for {tool.name}"
+                        self._record_audit(tool.name, tool.tier.value, call_args, "denied", msg)
+                        return ToolExecutionResult(output={"ok": False, "denied": True, "message": msg}, approved=False)
+                except Exception:
+                    pass
+
+            if not remembered_allow:
+                approval_id = uuid.uuid4().hex[:10]
+                loop = asyncio.get_running_loop()
+                fut: asyncio.Future[bool] = loop.create_future()
+                self._pending[approval_id] = PendingApproval(
+                    approval_id=approval_id,
+                    tool_name=tool.name,
+                    args=call_args,
+                    summary=summary,
+                    future=fut,
+                )
+
+                await self.bus.emit(
+                    "approval_request",
+                    approval_id=approval_id,
+                    tool_name=tool.name,
+                    tier=tool.tier.value,
+                    args=call_args,
+                    summary=summary,
+                )
+
+                if self.on_prompt_voice:
+                    try:
+                        res = self.on_prompt_voice(
+                            f"Sir, please confirm before I proceed: {summary}"
+                        )
+                        if inspect.isawaitable(res):
+                            await res
+                    except Exception as exc:
+                        logger.debug("Approval voice prompt skipped: %s", exc)
+
+                try:
+                    approved = await asyncio.wait_for(fut, timeout=self.approval_timeout)
+                except asyncio.TimeoutError:
+                    self._pending.pop(approval_id, None)
+                    approved = False
+                    await self.bus.emit(
+                        "approval_resolved",
+                        approval_id=approval_id,
+                        tool_name=tool.name,
+                        approved=False,
+                        timed_out=True,
+                    )
+
+                if not approved:
+                    msg = f"User declined or timed out confirmation for: {summary}"
+                    self._record_audit(tool.name, tool.tier.value, call_args, "denied", msg)
+                    await self.bus.emit(
+                        "tool_call",
+                        name=tool.name,
+                        args=call_args,
+                        tier=tool.tier.value,
+                        status="denied",
+                        result_preview=msg,
+                    )
+                    return ToolExecutionResult(
+                        output={"ok": False, "denied": True, "message": msg},
+                        approved=False,
+                    )
+
+        await self.bus.emit(
+            "tool_call",
+            name=tool.name,
+            args=call_args,
+            tier=tool.tier.value,
+            status="running",
+            result_preview=summary,
+        )
+
+        try:
+            if inspect.iscoroutinefunction(tool.handler):
+                raw = await tool.handler(**call_args)
+            else:
+                raw = await asyncio.to_thread(tool.handler, **call_args)
+                if inspect.isawaitable(raw):
+                    raw = await raw
+
+            if isinstance(raw, ToolExecutionResult):
+                exec_res = raw
+            elif isinstance(raw, dict) and "_image_bytes" in raw:
+                img = raw.pop("_image_bytes")
+                mime = raw.pop("_image_mime", "image/png")
+                exec_res = ToolExecutionResult(output=raw, image_bytes=img, image_mime=mime)
+            else:
+                exec_res = ToolExecutionResult(output=raw)
+
+            preview = exec_res.to_text()[:240]
+            decision = "approved" if tool.tier == PermissionTier.CONFIRM else "auto"
+            self._record_audit(tool.name, tool.tier.value, call_args, decision, preview)
+            await self.bus.emit(
+                "tool_call",
+                name=tool.name,
+                args=call_args,
+                tier=tool.tier.value,
+                status="done",
+                result_preview=preview,
+            )
+            return exec_res
+
+        except Exception as exc:
+            logger.exception("Tool '%s' raised an exception", tool.name)
+            err_msg = f"{type(exc).__name__}: {exc}"
+            self._record_audit(tool.name, tool.tier.value, call_args, "error", err_msg)
+            await self.bus.emit(
+                "tool_call",
+                name=tool.name,
+                args=call_args,
+                tier=tool.tier.value,
+                status="error",
+                result_preview=err_msg,
+            )
+            return ToolExecutionResult(output={"ok": False, "error": err_msg})

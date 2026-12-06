@@ -824,7 +824,9 @@ async def websocket_chat_stream(websocket: WebSocket):
                 )
                 continue
 
-            messages = [{"role": "user", "content": message}]
+            from openjarvis.core.types import Message, Role
+
+            messages = [Message(role=Role.USER, content=str(message))]
 
             # This WS path streams straight from the engine (no agent /
             # TraceCollector), so record the interaction directly once it

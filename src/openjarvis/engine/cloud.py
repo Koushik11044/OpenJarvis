@@ -391,6 +391,49 @@ def _convert_tools_to_anthropic(
     return result
 
 
+_GOOGLE_UNSUPPORTED_SCHEMA_KEYS = frozenset(
+    {
+        "additionalProperties",
+        "additional_properties",
+        "$schema",
+        "$id",
+        "$defs",
+        "definitions",
+        "default",
+        "title",
+        "examples",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "propertyNames",
+        "const",
+    }
+)
+
+
+def _sanitize_google_schema(node: Any) -> Any:
+    """Recursively strip JSON Schema fields rejected by Google Generative AI REST API."""
+    if isinstance(node, list):
+        return [_sanitize_google_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    cleaned: dict[str, Any] = {}
+    for k, v in node.items():
+        if k in _GOOGLE_UNSUPPORTED_SCHEMA_KEYS:
+            continue
+        if k == "properties" and isinstance(v, dict):
+            cleaned[k] = {pk: _sanitize_google_schema(pv) for pk, pv in v.items()}
+        elif k in ("anyOf", "oneOf") and isinstance(v, list):
+            for option in v:
+                if isinstance(option, dict) and option.get("type") != "null":
+                    fallback = _sanitize_google_schema(option)
+                    if isinstance(fallback, dict):
+                        cleaned.update(fallback)
+                    break
+        else:
+            cleaned[k] = _sanitize_google_schema(v)
+    return cleaned
+
+
 def _convert_tools_to_google(
     openai_tools: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
@@ -398,11 +441,12 @@ def _convert_tools_to_google(
     declarations = []
     for tool in openai_tools:
         func = tool.get("function", {})
+        params = _sanitize_google_schema(func.get("parameters", {}) or {"type": "object", "properties": {}})
         declarations.append(
             {
                 "name": func.get("name", ""),
                 "description": func.get("description", ""),
-                "parameters": func.get("parameters", {}),
+                "parameters": params,
             }
         )
     return declarations

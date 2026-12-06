@@ -1,0 +1,845 @@
+"""GuardedDesktopOrchestrator (@AgentRegistry.register('jarvis_desktop')) unifying OpenJarvis agents + v8 safety & voice."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Optional
+
+from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
+from openjarvis.core.events import EventBus as CoreEventBus
+from openjarvis.core.events import EventType
+from openjarvis.core.registry import AgentRegistry
+from openjarvis.core.registry import ToolRegistry as OpenJarvisToolRegistry
+from openjarvis.core.tool_pruner import select_relevant_tools
+from openjarvis.security.desktop_guard import DesktopSecurityGuard
+from openjarvis.win32_hands.bus import EventBus
+from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.llm_compat import LLMRouter
+from openjarvis.win32_hands.memory_extractor import (
+    extract_facts_heuristic,
+    record_episodic_takeaway,
+)
+from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionGate, ToolDef, ToolRegistry
+from openjarvis.win32_hands.reflex import LocalReflexEngine
+
+logger = logging.getLogger("jarvis.orchestrator")
+
+_APPROVE_WORDS = re.compile(
+    r"^(?:yes|yep|yeah|confirm|confirmed|approve|approved|go ahead|do it|proceed|execute|ok|okay)[\s.!]*$",
+    re.I,
+)
+_DENY_WORDS = re.compile(
+    r"^(?:no|nope|cancel|abort|deny|denied|stop|don't|do not)[\s.!]*$",
+    re.I,
+)
+_CLOSE_CONVO_WORDS = re.compile(
+    r"^(?:thanks|thank you|thanks jarvis|thank you jarvis|that's all|thats all|stop listening|all good)[\s.!]*$",
+    re.I,
+)
+_AUTO_VISION_RE = re.compile(
+    r"\b(?:on\s+my\s+screen|looking\s+at|what(?:'s|\s+is)\s+this\s+error|fix\s+this\s+(?:error|bug)|explain\s+(?:this|my)\s+screen|analyze\s+my\s+active\s+screen)\b",
+    re.I,
+)
+_ACTION_INTENT_RE = re.compile(
+    r"\b(?:open|launch|play|put\s+on|type|write|move\s+to|go\s+to|switch|click|press|fill|choose|select|scroll|close\s+tab|create\s+a?\s*file|merge|convert|not\s+typed|still\s+not|try\s+again|you\s+do|do\s+the|paste|login|sign\s+in|continue|finish|complete|poster)\b",
+    re.I,
+)
+_FAKE_ACTION_CLAIM_RE = re.compile(
+    r"\b(?:opening|playing|typing|moving|switching|switched|clicking|filling|scrolling|closing|merging|converting|let\s+me\s+(?:focus|interact|type|open|switch|move|click)|doing\s+that\s+now)\b",
+    re.I,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"([.!?]+[\s\n]+|\n{2,})")
+
+JARVIS_PERSONA = """You are J.A.R.V.I.S., an iconic, composed, razor-sharp AI OS & physical zero-keyboard desktop operator running inside Unified OpenJarvis + Windows v8.
+
+Core Operating Rules:
+1. NEVER hallucinate or pretend an action ran: NEVER say "Opening...", "Moving...", "Playing...", "Typing...", or "Done" unless you actually invoked a tool in this turn and verified its output!
+2. Physical App Operation FIRST (Operate Apps Directly — Do NOT Write Python Scripts for App Tasks!):
+   - Whenever the user asks you to move/go to an app, see what's inside an app, click buttons/menus/text, fill forms, pick dropdowns, scroll, or TYPE/WRITE text inside ANY desktop app:
+     * Call `list_windows`, `read_window` (UIA + WinRT OCR fallback, auto-launching closed apps), and `act_in_app` (`fill`, `click_text`, `choose`, `scroll`, `type`, `key`, `click_at`) in ONE turn!
+     * Exact step syntax inside `act_in_app`: use `{"do": "click_text", "text": "..."}` and `{"do": "key", "key": "return"}`. If `chrome_tabs_and_page` doesn't see a second Chrome profile tab, operate that Chrome `window:<id>` directly via `read_window` + `act_in_app`.
+     * NEVER use `run_python_task` when the user wants you to write/type/operate inside an app, and never stop after just opening a URL when asked to work inside it!
+   - Google Chrome tabs & web apps: `chrome_tabs_and_page` or headless `browser_navigate`/`browser_axtree`.
+   - Launching websites / YouTube Nth match: `smart_open_web_or_youtube` (preserve exact spoken phonetic words for songs).
+   - Screen Ink visual highlighting/cards: `point_or_draw_on_screen`, `clear_screen_annotations`; Set-of-Marks: `inspect_screen_set_of_marks`, `invoke_marked_element`; <60ms Offline OCR: `offline_screen_ocr`.
+   - Second-Brain / Unified Knowledge SQL / Graph / Connectors: `index_second_brain`, `query_second_brain`, `knowledge_search`, `knowledge_sql`, `kg_query`, `digest_collect`.
+   - Multi-Agent Parallel Swarm / Chained DAG Workflows / Code Patching: `run_parallel_subagents`, `run_chained_workflow`, `dispatch_coding_task`, `apply_patch`, `git_status`/`git_diff`.
+   - Dictation, Snippets, Styles & Rollback: `manage_voice_dictionary`, `manage_voice_snippets`, `manage_writing_contexts`, `undo_last_action`.
+3. Keep routine confirmations to 1 crisp sentence ("Sir"); give structured depth for code, debugging, and study explanations.
+"""
+
+
+def _get_foreground_window_title() -> str:
+    try:
+        import pygetwindow as gw
+
+        win = gw.getActiveWindow()
+        title = (win.title or "").strip() if win else ""
+        if title and "J.A.R.V.I.S" not in title:
+            return title[:100]
+    except Exception:
+        pass
+    return ""
+
+
+@AgentRegistry.register("jarvis_desktop")
+class GuardedDesktopOrchestrator(ToolUsingAgent):
+    """Unified OpenJarvis + J.A.R.V.I.S. v8 Agent with ToolPruner, Anti-Hallucination & Tier-3 Safety."""
+
+    agent_id = "jarvis_desktop"
+    _default_temperature = 0.25
+    _default_max_tokens = 1600
+    _default_max_turns = 18
+
+    def __init__(
+        self,
+        engine: Any = None,
+        model: str = "",
+        *,
+        tools: Optional[list[Any]] = None,
+        bus: Any = None,
+        max_turns: Optional[int] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+        before_tool_call: Optional[Callable[[str, dict[str, Any]], bool]] = None,
+        # Desktop orchestrator dependencies
+        config: JarvisConfig | None = None,
+        store: MemoryStore | None = None,
+        registry: ToolRegistry | None = None,
+        llm: LLMRouter | None = None,
+        speak_fn: Callable[[str], Coroutine[Any, Any, None]] | None = None,
+        speak_stream_fn: Callable[[asyncio.Queue[str | None]], Coroutine[Any, Any, None]] | None = None,
+        stop_speech_fn: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        on_voice_turn_done: Callable[[], None] | None = None,
+        core_bus: CoreEventBus | None = None,
+        approval_store: Any | None = None,
+        trace_store: Any | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.config = config or JarvisConfig()
+        self.bus = bus if isinstance(bus, EventBus) else EventBus(core_bus=core_bus)
+        self.store = store or MemoryStore()
+        self.registry = registry or ToolRegistry()
+        self.llm = llm or LLMRouter(self.config, engine=engine)
+        self._enable_reflex = llm is None
+        self.speak_fn = speak_fn
+        self.speak_stream_fn = speak_stream_fn
+        self.stop_speech_fn = stop_speech_fn
+        self.on_voice_turn_done = on_voice_turn_done
+        self._core_bus = core_bus
+        self._guard = DesktopSecurityGuard()
+        self._before_tool_call = before_tool_call
+        self._trace_store = trace_store
+        self.agent_mode: str = "jarvis_desktop"
+
+        if engine is not None or isinstance(bus, CoreEventBus):
+            resolved_engine = engine or self.llm._sync_env_and_engine()
+            super().__init__(
+                resolved_engine,
+                model or self.config.groq_model,
+                tools=tools,
+                bus=bus if isinstance(bus, CoreEventBus) else core_bus,
+                max_turns=max_turns or 18,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        else:
+            self._engine = self.llm._sync_env_and_engine()
+            self._model = model or self.config.groq_model
+            self._bus = core_bus
+            self._tools = list(tools or [])
+            self._max_turns = max_turns or 18
+            self._temperature = temperature if temperature is not None else 0.25
+            self._max_tokens = max_tokens if max_tokens is not None else 1600
+
+        self.gate = PermissionGate(
+            bus=self.bus,
+            audit_callback=lambda name, tier, args, decision, preview: self.store.log_audit(
+                tool_name=name,
+                args=args,
+                tier=tier,
+                approved=(decision != "denied"),
+                result_summary=f"[{decision}] {preview}",
+            ),
+            on_prompt_voice=self._prompt_voice_if_allowed,
+            approval_store=approval_store,
+        )
+        self.reflex = LocalReflexEngine(
+            registry=self.registry, gate=self.gate, store=self.store, bus=self.bus
+        )
+        self._turn_lock = asyncio.Lock()
+        self._current_channel: str = "hud"
+        self._interrupted = False
+
+    # -- OpenJarvis BaseAgent entrypoint ------------------------------------
+
+    def run(
+        self,
+        input: str,
+        context: Optional[AgentContext] = None,
+        **kwargs: Any,
+    ) -> AgentResult:
+        """Execute synchronously via OpenJarvis AgentRegistry interface."""
+        try:
+            asyncio.get_running_loop()
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                text = pool.submit(
+                    asyncio.run,
+                    self.handle_user_input(input, channel="api", speak_reply=False),
+                ).result()
+        except RuntimeError:
+            text = asyncio.run(self.handle_user_input(input, channel="api", speak_reply=False))
+        return AgentResult(content=text, tool_results=[], turns=1, metadata={"agent": self.agent_id})
+
+    # -- Mode & Helper Controls ---------------------------------------------
+
+    def set_agent_mode(self, mode: str) -> dict[str, Any]:
+        """Switch active execution brain ('jarvis_desktop', 'deep_research', 'minions', 'skillorchestra', etc.)."""
+        clean = (mode or "jarvis_desktop").strip()
+        if clean == "jarvis_desktop" or AgentRegistry.contains(clean):
+            self.agent_mode = clean
+            return {"ok": True, "agent_mode": clean}
+        return {"ok": False, "error": f"Unknown OpenJarvis agent '{clean}'", "available": list(AgentRegistry.keys())}
+
+    async def _run_specialized_openjarvis_agent(self, user_text: str) -> str | None:
+        """Delegate when an OpenJarvis specialist mode (deep_research / minions / etc.) is active or requested."""
+        mode = self.agent_mode
+        if mode == "jarvis_desktop":
+            return None
+        if not AgentRegistry.contains(mode):
+            return None
+        try:
+            from openjarvis.tools.win32_pack import wrap_tool_def
+
+            oj_tools = [
+                wrap_tool_def(t, gate=self.gate)
+                for t in select_relevant_tools(user_text, self.registry)
+            ]
+            agent = AgentRegistry.create(
+                mode,
+                engine=self._engine,
+                model=self.config.groq_model,
+                tools=oj_tools or None,
+                bus=self._core_bus,
+            )
+            res = await asyncio.to_thread(agent.run, user_text)
+            if isinstance(res, AgentResult) and res.content:
+                return res.content
+        except Exception as exc:
+            logger.warning("Specialist OpenJarvis agent '%s' fell back to desktop orchestrator: %s", mode, exc)
+        return None
+
+    async def _emit_rich_cards_for_tool(
+        self, tool_name: str, out_payload: dict[str, Any]
+    ) -> None:
+        try:
+            if (
+                tool_name == "smart_open_web_or_youtube"
+                and out_payload.get("status") == "playing"
+            ):
+                await self.bus.emit(
+                    "rich_card",
+                    card_type="media",
+                    data={
+                        "title": out_payload.get("video_title") or "YouTube Playback",
+                        "url": out_payload.get("url", ""),
+                        "browser": out_payload.get("browser", "chrome"),
+                    },
+                )
+            elif tool_name in ("set_timer_or_reminder", "cancel_timer"):
+                await self.bus.emit(
+                    "rich_card",
+                    card_type="timers",
+                    data={"timers": self.store.get_active_timers()},
+                )
+            elif tool_name in ("find_and_open_local", "read_local_document", "manage_file") and out_payload.get("ok"):
+                file_path = (
+                    out_payload.get("opened")
+                    or out_payload.get("path")
+                    or out_payload.get("destination")
+                )
+                if isinstance(file_path, str) and file_path.strip():
+                    await self.bus.emit(
+                        "rich_card",
+                        card_type="file",
+                        data={"path": file_path, "name": Path(file_path).name or file_path},
+                    )
+        except Exception as exc:
+            logger.debug("Rich card emit skipped: %s", exc)
+
+    async def _prompt_voice_if_allowed(self, text: str) -> None:
+        if (
+            self.speak_fn
+            and self.config.runtime.tts_enabled
+            and not self.config.runtime.dnd_enabled
+        ):
+            await self.speak_fn(text)
+
+    def _build_system_prompt(self, user_query: str, *, channel: str = "hud") -> str:
+        now_local = datetime.now().astimezone().strftime("%A, %Y-%m-%d %H:%M %Z")
+        fg_win = _get_foreground_window_title()
+        fg_line = f"Active Foreground Window: {fg_win}\n" if fg_win else ""
+
+        profile_md = self.store.read_profile().strip()[:900]
+        recalled = self.store.search_memories(user_query, limit=3)
+        recalled_block = (
+            "\n".join(f"- ({m['category']}) {m['content'][:120]}" for m in recalled)
+            if recalled
+            else "(None)"
+        )
+        active_timers = self.store.get_active_timers()
+        timers_block = (
+            ", ".join(f"#{t['id']} '{t['label']}' ({t['fire_at']})" for t in active_timers[:4])
+            if active_timers
+            else "None"
+        )
+        voice_rule = (
+            "\nVoice Channel Active: Answer sharply in 1-2 short spoken sentences unless detailed code/explanation was requested."
+            if channel == "voice"
+            else ""
+        )
+
+        return (
+            f"{JARVIS_PERSONA}\n"
+            f"Time: {now_local} | Default Browser: {self.config.default_browser} | DND: {self.config.runtime.dnd_enabled} | AgentMode: {self.agent_mode}\n"
+            f"{fg_line}"
+            f"Active Timers: {timers_block}{voice_rule}\n\n"
+            f"=== USER PROFILE ===\n{profile_md}\n\n"
+            f"=== RECALLED MEMORIES ===\n{recalled_block}\n"
+        )
+
+    async def interrupt(self) -> None:
+        self._interrupted = True
+        if self.stop_speech_fn:
+            await self.stop_speech_fn()
+
+    def _core_action_fallback_tools(self) -> list[ToolDef]:
+        out: list[ToolDef] = []
+        for name in (
+            "list_windows",
+            "read_window",
+            "act_in_app",
+            "chrome_tabs_and_page",
+            "smart_open_web_or_youtube",
+            "desktop_interact",
+            "find_and_open_local",
+            "open_application",
+            "run_python_task",
+            "knowledge_search",
+        ):
+            t = self.registry.get(name)
+            if t is not None:
+                out.append(t)
+        return out
+
+    async def handle_user_input(
+        self,
+        text: str,
+        *,
+        channel: str = "hud",
+        speak_reply: bool = True,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+        attachment_context: str = "",
+    ) -> str:
+        cleaned = text.strip()
+        if not cleaned and not image_bytes and not attachment_context:
+            return ""
+        if not cleaned:
+            cleaned = "Analyze this attached item."
+
+        await self.interrupt()
+        self._interrupted = False
+
+        if self.gate.has_pending:
+            if _APPROVE_WORDS.match(cleaned):
+                resolved = await self.gate.resolve_latest(True)
+                if resolved:
+                    await self.bus.emit("message", role="user", content=cleaned, channel=channel)
+                    return f"Confirmed {resolved.tool_name}."
+            if _DENY_WORDS.match(cleaned):
+                resolved = await self.gate.resolve_latest(False)
+                if resolved:
+                    await self.bus.emit("message", role="user", content=cleaned, channel=channel)
+                    return f"Cancelled {resolved.tool_name}."
+
+        if _CLOSE_CONVO_WORDS.match(cleaned) and not image_bytes and not attachment_context:
+            uid = self.store.add_message("user", cleaned, channel=channel)
+            await self.bus.emit("message", id=uid, role="user", content=cleaned, channel=channel)
+            closing = "Anytime, Sir."
+            rid = self.store.add_message("assistant", closing, channel=channel)
+            await self.bus.emit("message", id=rid, role="assistant", content=closing, channel=channel)
+            if (
+                speak_reply
+                and self.speak_fn
+                and self.config.runtime.tts_enabled
+                and not self.config.runtime.dnd_enabled
+            ):
+                await self.speak_fn(closing)
+            await self.bus.set_status(
+                "idle",
+                "Ready",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
+            return closing
+
+        async with self._turn_lock:
+            self._current_channel = channel
+            return await self._run_turn(
+                cleaned,
+                channel=channel,
+                speak_reply=speak_reply,
+                image_bytes=image_bytes,
+                image_mime=image_mime,
+                attachment_context=attachment_context,
+            )
+
+    async def _stream_direct_reply(
+        self,
+        *,
+        system_prompt: str,
+        conversation: list[dict[str, Any]],
+        channel: str,
+        should_speak: bool,
+    ) -> tuple[str, bool]:
+        stream_id = uuid.uuid4().hex[:10]
+        await self.bus.emit("message_start", stream_id=stream_id, role="assistant", channel=channel)
+
+        sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
+        tts_task: asyncio.Task[None] | None = None
+        if should_speak and self.speak_stream_fn:
+            await self.bus.set_status(
+                "speaking",
+                "Speaking...",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
+            tts_task = asyncio.create_task(self.speak_stream_fn(sentence_q))
+
+        full_chunks: list[str] = []
+        pending_buf = ""
+        try:
+            async for delta in self.llm.stream_text(
+                system_prompt=system_prompt,
+                conversation=conversation,
+            ):
+                if not delta or self._interrupted:
+                    if self._interrupted:
+                        break
+                    continue
+                full_chunks.append(delta)
+                pending_buf += delta
+                await self.bus.emit("message_delta", stream_id=stream_id, delta=delta)
+
+                if tts_task is not None and not self._interrupted:
+                    while True:
+                        m = _SENTENCE_SPLIT_RE.search(pending_buf)
+                        if not m or m.end() < 48:
+                            break
+                        cut = m.end()
+                        clause = pending_buf[:cut].strip()
+                        pending_buf = pending_buf[cut:]
+                        if clause:
+                            await sentence_q.put(clause)
+        finally:
+            if tts_task is not None:
+                tail = pending_buf.strip()
+                if tail and not self._interrupted:
+                    await sentence_q.put(tail)
+                await sentence_q.put(None)
+
+        final_text = "".join(full_chunks).strip() or "Done, Sir."
+        reply_id = self.store.add_message("assistant", final_text, channel=channel)
+        await self.bus.emit(
+            "message_done",
+            stream_id=stream_id,
+            id=reply_id,
+            role="assistant",
+            content=final_text,
+            channel=channel,
+        )
+
+        if tts_task is not None:
+            try:
+                await tts_task
+            except Exception as exc:
+                logger.warning("Streaming TTS error: %s", exc)
+            return final_text, True
+
+        return final_text, False
+
+    async def _run_turn(
+        self,
+        user_text: str,
+        *,
+        channel: str,
+        speak_reply: bool,
+        image_bytes: bytes | None = None,
+        image_mime: str = "image/png",
+        attachment_context: str = "",
+    ) -> str:
+        turn_started_at = time.time()
+        msg_id = self.store.add_message("user", user_text, channel=channel)
+        await self.bus.emit("message", id=msg_id, role="user", content=user_text, channel=channel)
+        extract_facts_heuristic(user_text, self.store)
+
+        if self._core_bus is not None:
+            try:
+                self._core_bus.publish(
+                    EventType.AGENT_TURN_START,
+                    {"agent_id": self.agent_mode, "input": user_text[:200], "channel": channel},
+                )
+            except Exception:
+                pass
+
+        await self.bus.set_status(
+            "thinking",
+            "Processing request...",
+            dnd=self.config.runtime.dnd_enabled,
+            tts=self.config.runtime.tts_enabled,
+            wake_word=self.config.runtime.wake_word_enabled,
+        )
+
+        should_speak = (
+            speak_reply
+            and (self.speak_fn is not None or self.speak_stream_fn is not None)
+            and self.config.runtime.tts_enabled
+            and not self.config.runtime.dnd_enabled
+        )
+
+        reflex_reply: str | None = None
+        if self._enable_reflex and image_bytes is None and not attachment_context:
+            try:
+                reflex_reply = await self.reflex.try_execute(user_text)
+            except Exception as exc:
+                logger.debug("Reflex skipped: %s", exc)
+
+        already_streamed_and_spoken = False
+        used_tool_names: list[str] = []
+
+        if reflex_reply is not None:
+            final_text = reflex_reply
+        else:
+            specialist = (
+                await self._run_specialized_openjarvis_agent(user_text)
+                if self.agent_mode != "jarvis_desktop" and not image_bytes
+                else None
+            )
+            if specialist is not None:
+                final_text = specialist
+            else:
+                if (
+                    self._enable_reflex
+                    and image_bytes is None
+                    and _AUTO_VISION_RE.search(user_text)
+                ):
+                    vision_tool = self.registry.get("capture_screen")
+                    if vision_tool:
+                        try:
+                            snap = await asyncio.to_thread(vision_tool.handler, "full_screen")
+                            if snap.image_bytes:
+                                image_bytes = snap.image_bytes
+                                image_mime = snap.image_mime
+                                await self.bus.emit(
+                                    "tool_call",
+                                    name="capture_screen",
+                                    args={"mode": "full_screen"},
+                                    tier="auto_read",
+                                    status="done",
+                                    result_preview="Auto-captured active screen context",
+                                )
+                        except Exception:
+                            pass
+
+                recent = self.store.get_recent_messages(limit=10)
+                prior = [m for m in recent if m["id"] != msg_id]
+                recent_ctx = "\n".join(str(m["content"]) for m in prior[-3:])
+                conversation: list[dict[str, Any]] = [
+                    {"role": m["role"], "content": m["content"]}
+                    for m in prior
+                    if m["role"] in ("user", "assistant")
+                ]
+                effective_prompt = (
+                    f"{user_text}\n\n=== ATTACHED CONTENT ===\n{attachment_context}"
+                    if attachment_context
+                    else user_text
+                )
+                user_turn: dict[str, Any] = {"role": "user", "content": effective_prompt}
+                if image_bytes:
+                    user_turn["image_bytes"] = image_bytes
+                    user_turn["image_mime"] = image_mime
+                conversation.append(user_turn)
+
+                system_prompt = self._build_system_prompt(user_text, channel=channel)
+                tools = select_relevant_tools(user_text, self.registry, recent_context=recent_ctx)
+                if image_bytes:
+                    tools = [t for t in tools if t.name != "capture_screen"]
+
+                final_text = ""
+                anti_hallucination_retried = False
+                failed_call_counts: dict[str, int] = {}
+
+                try:
+                    if not tools and self._enable_reflex and not _ACTION_INTENT_RE.search(user_text):
+                        final_text, already_streamed_and_spoken = await self._stream_direct_reply(
+                            system_prompt=system_prompt,
+                            conversation=conversation,
+                            channel=channel,
+                            should_speak=should_speak,
+                        )
+                    else:
+                        max_steps = 18
+                        for step in range(max_steps):
+                            if self._interrupted:
+                                final_text = "Stopped, Sir."
+                                break
+                            resp = await self.llm.complete(
+                                system_prompt=system_prompt,
+                                conversation=conversation,
+                                tools=tools,
+                            )
+
+                            if not resp.tool_calls:
+                                candidate = resp.text or "Done, Sir."
+                                if (
+                                    step == 0
+                                    and not anti_hallucination_retried
+                                    and _ACTION_INTENT_RE.search(user_text)
+                                    and _FAKE_ACTION_CLAIM_RE.search(candidate)
+                                ):
+                                    anti_hallucination_retried = True
+                                    tools = tools or self._core_action_fallback_tools()
+                                    conversation.append({"role": "assistant", "content": candidate})
+                                    conversation.append(
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                "[SYSTEM CHECK: No tool was invoked yet. Do NOT pretend an action ran—invoke the appropriate tool cleanly now.]"
+                                            ),
+                                        }
+                                    )
+                                    continue
+                                final_text = candidate
+                                break
+
+                            conversation.append(
+                                {
+                                    "role": "assistant_tool_calls",
+                                    "calls": [
+                                        {"call_id": tc.call_id, "name": tc.name, "args": tc.args}
+                                        for tc in resp.tool_calls
+                                    ],
+                                }
+                            )
+
+                            tool_results_batch: list[dict[str, Any]] = []
+                            repeat_fail_hint = ""
+                            for tc in resp.tool_calls:
+                                used_tool_names.append(tc.name)
+                                tool_def = self.registry.get(tc.name)
+                                if not tool_def:
+                                    tool_results_batch.append(
+                                        {
+                                            "call_id": tc.call_id,
+                                            "name": tc.name,
+                                            "output": {"ok": False, "error": f"Unknown tool: {tc.name}"},
+                                        }
+                                    )
+                                    continue
+
+                                if self._before_tool_call is not None and not self._before_tool_call(tc.name, tc.args):
+                                    tool_results_batch.append(
+                                        {
+                                            "call_id": tc.call_id,
+                                            "name": tc.name,
+                                            "output": {"ok": False, "error": "Denied by governance hook"},
+                                        }
+                                    )
+                                    continue
+
+                                res = await self.gate.execute(tool_def, tc.args)
+                                await self.bus.set_status(
+                                    "thinking",
+                                    f"Verifying {tc.name}...",
+                                    dnd=self.config.runtime.dnd_enabled,
+                                    tts=self.config.runtime.tts_enabled,
+                                    wake_word=self.config.runtime.wake_word_enabled,
+                                )
+
+                                out_payload = (
+                                    res.output
+                                    if isinstance(res.output, dict)
+                                    else {"result": res.to_text()}
+                                )
+                                if isinstance(out_payload, dict) and (
+                                    out_payload.get("ok") is False or out_payload.get("error")
+                                ):
+                                    sig = f"{tc.name}:{json.dumps(tc.args, sort_keys=True, default=str)}"
+                                    failed_call_counts[sig] = failed_call_counts.get(sig, 0) + 1
+                                    if failed_call_counts[sig] >= 2:
+                                        repeat_fail_hint = (
+                                            f"[SYSTEM HINT: Tool '{tc.name}' failed twice with identical arguments "
+                                            f"({out_payload.get('error', 'failed')}). Inspect with `read_window` / `capture_screen` "
+                                            "or switch strategy/coordinates instead of repeating that exact call.]"
+                                        )
+                                if res.approved and isinstance(out_payload, dict):
+                                    await self._emit_rich_cards_for_tool(tc.name, out_payload)
+                                tool_results_batch.append(
+                                    {
+                                        "call_id": tc.call_id,
+                                        "name": tc.name,
+                                        "output": out_payload,
+                                        "image_bytes": res.image_bytes,
+                                        "image_mime": res.image_mime,
+                                    }
+                                )
+
+                            conversation.append({"role": "tool_results", "results": tool_results_batch})
+                            if repeat_fail_hint:
+                                conversation.append({"role": "user", "content": repeat_fail_hint})
+                        else:
+                            final_text = "I completed the 18-step autonomous limit for this task, Sir. Let me know if you'd like me to continue."
+
+                except Exception as exc:
+                    logger.exception("Orchestrator turn failed")
+                    final_text = f"I ran into an issue while processing that request: {exc}"
+
+        if used_tool_names:
+            record_episodic_takeaway(user_text, used_tool_names, self.store)
+
+        if self._trace_store is not None:
+            try:
+                from openjarvis.core.types import Trace
+
+                trace = Trace(
+                    query=user_text,
+                    agent=self.agent_mode,
+                    model=self.config.groq_model,
+                    engine=self.llm.active_provider_name(),
+                    result=final_text,
+                    outcome="success",
+                    started_at=turn_started_at,
+                    ended_at=time.time(),
+                    metadata={"channel": channel, "tools": used_tool_names},
+                )
+                self._trace_store.save(trace)
+                if self._core_bus is not None:
+                    self._core_bus.publish(EventType.TRACE_COMPLETE, {"trace": trace})
+            except Exception:
+                pass
+
+        if self._core_bus is not None:
+            try:
+                self._core_bus.publish(
+                    EventType.AGENT_TURN_END,
+                    {"agent_id": self.agent_mode, "tools": used_tool_names, "chars": len(final_text)},
+                )
+            except Exception:
+                pass
+
+        if not already_streamed_and_spoken:
+            reply_id = self.store.add_message("assistant", final_text, channel=channel)
+            await self.bus.emit(
+                "message",
+                id=reply_id,
+                role="assistant",
+                content=final_text,
+                channel=channel,
+            )
+
+            if should_speak and self.speak_fn and not self._interrupted:
+                await self.bus.set_status(
+                    "speaking",
+                    "Speaking...",
+                    dnd=self.config.runtime.dnd_enabled,
+                    tts=self.config.runtime.tts_enabled,
+                    wake_word=self.config.runtime.wake_word_enabled,
+                )
+                try:
+                    await self.speak_fn(final_text)
+                except Exception as exc:
+                    logger.warning("TTS playback error: %s", exc)
+
+        await self.bus.set_status(
+            "idle",
+            "Ready",
+            dnd=self.config.runtime.dnd_enabled,
+            tts=self.config.runtime.tts_enabled,
+            wake_word=self.config.runtime.wake_word_enabled,
+        )
+
+        if (
+            channel == "voice"
+            and should_speak
+            and not self._interrupted
+            and self.on_voice_turn_done is not None
+        ):
+            self.on_voice_turn_done()
+
+        return final_text
+
+    async def announce_proactive(
+        self,
+        *,
+        category: str,
+        title: str,
+        message: str,
+        timer_id: int | None = None,
+    ) -> None:
+        spoken = bool(
+            self.speak_fn
+            and self.config.runtime.tts_enabled
+            and not self.config.runtime.dnd_enabled
+        )
+        self.store.add_message("assistant", f"[{title}] {message}", channel="scheduler")
+        await self.bus.emit(
+            "proactive_alert",
+            category=category,
+            title=title,
+            message=message,
+            spoken=spoken,
+            timer_id=timer_id,
+        )
+        await self.bus.emit(
+            "message",
+            role="assistant",
+            content=f"**{title}** — {message}",
+            channel="scheduler",
+        )
+        if spoken and self.speak_fn:
+            await self.bus.set_status(
+                "speaking",
+                title,
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
+            try:
+                await self.speak_fn(message)
+            except Exception as exc:
+                logger.warning("Proactive TTS error: %s", exc)
+            await self.bus.set_status(
+                "idle",
+                "Ready",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
+
+
+JarvisOrchestrator = GuardedDesktopOrchestrator
+
+__all__ = ["GuardedDesktopOrchestrator", "JARVIS_PERSONA", "JarvisOrchestrator"]

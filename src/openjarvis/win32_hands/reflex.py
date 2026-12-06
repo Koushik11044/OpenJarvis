@@ -1,0 +1,237 @@
+"""Local Zero-Key Reflex Engine: executes clear everyday PC commands in <15ms with 0 API tokens."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from openjarvis.win32_hands.bus import EventBus
+from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
+from openjarvis.win32_hands.memory_store import MemoryStore
+
+_OPEN_APP_RE = re.compile(
+    r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([A-Za-z0-9 .+_-]{2,32}?)(?:\s+app|\s+application)?[.!?]*$",
+    re.I,
+)
+_VOL_SET_RE = re.compile(
+    r"^(?:set\s+)?(?:master\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*%?[.!?]*$",
+    re.I,
+)
+_MEDIA_WORDS: list[tuple[re.Pattern[str], str, str]] = [
+    (re.compile(r"^(?:mute|unmute|toggle\s+mute)(?:\s+(?:audio|volume|pc))?[.!?]*$", re.I), "mute_toggle", "Toggled mute, Sir."),
+    (re.compile(r"^(?:pause|resume|play\s+pause)(?:\s+(?:music|media|video|playback))?[.!?]*$", re.I), "play_pause", "Toggled media playback, Sir."),
+    (re.compile(r"^(?:next\s+(?:song|track)|skip\s+(?:song|track))[.!?]*$", re.I), "next_track", "Skipped to the next track, Sir."),
+    (re.compile(r"^(?:previous\s+(?:song|track)|prev\s+(?:song|track))[.!?]*$", re.I), "prev_track", "Returned to the previous track, Sir."),
+]
+_BRIGHT_RE = re.compile(
+    r"^(?:set\s+)?(?:screen\s+|display\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?[.!?]*$",
+    re.I,
+)
+_POWER_RE = re.compile(
+    r"^(?:please\s+)?(lock|sleep|shutdown|shut\s+down|restart|reboot)\s+(?:my\s+|the\s+)?(?:pc|computer|laptop|screen|system)[.!?]*$",
+    re.I,
+)
+_TIMER_RE = re.compile(
+    r"^(?:set\s+)?(?:a\s+)?(\d+)\s*(second|seconds|sec|secs|s|minute|minutes|min|mins|m|hour|hours|hr|hrs|h)\s+timer(?:\s+(?:for|called|named)\s+(.+?))?[.!?]*$",
+    re.I,
+)
+_TIMER_ALT_RE = re.compile(
+    r"^set\s+(?:a\s+)?timer\s+for\s+(\d+)\s*(second|seconds|sec|secs|s|minute|minutes|min|mins|m|hour|hours|hr|hrs|h)(?:\s+(?:for|called|named)\s+(.+?))?[.!?]*$",
+    re.I,
+)
+_YT_PLAY_RE = re.compile(
+    r"^(?:play|put\s+on)\s+(.+?)\s+on\s+youtube[.!?]*$",
+    re.I,
+)
+_SYS_STATUS_RE = re.compile(
+    r"^(?:give\s+me\s+a\s+quick\s+windows\s+system\s+health\s+report|system\s+status|pc\s+status|pc\s+health|system\s+health|battery\s+status|status\s+check)[.!?]*$",
+    re.I,
+)
+_LIST_TASKS_TIMERS_RE = re.compile(
+    r"^list\s+my\s+(?:pending\s+)?(?:to-?dos|tasks)\s+and\s+(?:active\s+)?timers[.!?]*$",
+    re.I,
+)
+_ROUTINE_RE = re.compile(
+    r"^(?:run|start|activate|launch)\s+(?:routine\s+)?([A-Za-z0-9 _-]{2,40}?)(?:\s+routine)?[.!?]*$",
+    re.I,
+)
+_UNDO_RE = re.compile(
+    r"^(?:please\s+)?(?:undo(?:\s+that|\s+last\s+(?:edit|action|change))?|revert\s+that)[.!?]*$",
+    re.I,
+)
+_SNOOZE_RE = re.compile(
+    r"^(?:please\s+)?snooze(?:\s+(?:that|timer|alarm|reminder))?(?:\s+for\s+(\d+)\s*(minute|minutes|min|mins|second|seconds|sec|secs))?[.!?]*$",
+    re.I,
+)
+
+
+def _unit_multiplier(unit: str) -> int:
+    u = unit.lower()
+    if u.startswith("h"):
+        return 3600
+    if u.startswith("m"):
+        return 60
+    return 1
+
+
+class LocalReflexEngine:
+    """Zero-token deterministic fast-path for unambiguous single-step desktop commands."""
+
+    def __init__(
+        self,
+        *,
+        registry: ToolRegistry,
+        gate: PermissionGate,
+        store: MemoryStore,
+        bus: EventBus | None = None,
+    ) -> None:
+        self.registry = registry
+        self.gate = gate
+        self.store = store
+        self.bus = bus
+
+    async def _call(self, name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        tool = self.registry.get(name)
+        if not tool:
+            return False, {"error": f"Tool {name} not registered"}
+        res = await self.gate.execute(tool, args)
+        data = res.output if isinstance(res.output, dict) else {"result": res.to_text()}
+        return res.approved, data
+
+    async def try_execute(self, text: str) -> str | None:
+        """Execute locally if `text` is an unambiguous single-step desktop command; else return None."""
+        q = text.strip()
+        if not q or len(q) > 120 or "\n" in q or " and " in q.lower() and not _LIST_TASKS_TIMERS_RE.match(q):
+            return None
+
+        # 1) Combined HUD chip: "List my pending to-dos and active timers."
+        if _LIST_TASKS_TIMERS_RE.match(q):
+            todos = self.store.list_todos(include_completed=False)
+            timers = self.store.get_active_timers()
+            todo_part = (
+                f"You have {len(todos)} pending task{'s' if len(todos) != 1 else ''}: "
+                + ", ".join(f"#{t['id']} {t['task']}" for t in todos[:5])
+                if todos
+                else "Your to-do list is clear"
+            )
+            timer_part = (
+                f"{len(timers)} active timer{'s' if len(timers) != 1 else ''} ("
+                + ", ".join(f"'{t['label']}'" for t in timers[:4])
+                + ")"
+                if timers
+                else "no active timers"
+            )
+            return f"{todo_part}, and {timer_part}, Sir."
+
+        # 2) PC / System Health Status
+        if _SYS_STATUS_RE.match(q):
+            _, out = await self._call("get_system_status", {})
+            if "cpu_percent" in out:
+                batt = out.get("battery")
+                batt_str = (
+                    f", battery at {batt['percent']}% ({'charging' if batt['plugged_in'] else 'unplugged'})"
+                    if batt
+                    else ""
+                )
+                return (
+                    f"CPU is at {out['cpu_percent']}%, RAM at {out['ram_used_gb']}/{out['ram_total_gb']} GB "
+                    f"({out['ram_percent']}%){batt_str}, Sir."
+                )
+
+        # 3) Master Volume
+        m_vol = _VOL_SET_RE.match(q)
+        if m_vol:
+            lvl = max(0, min(100, int(m_vol.group(1))))
+            await self._call("control_volume_and_media", {"volume_percent": lvl})
+            return f"Master volume set to {lvl}%, Sir."
+
+        # 4) Media / Mute transport
+        for pat, action, reply in _MEDIA_WORDS:
+            if pat.match(q):
+                await self._call("control_volume_and_media", {"media_action": action})
+                return reply
+
+        # 5) Laptop Screen Brightness
+        m_br = _BRIGHT_RE.match(q)
+        if m_br and self.registry.get("set_screen_brightness"):
+            lvl = max(0, min(100, int(m_br.group(1))))
+            _, out = await self._call("set_screen_brightness", {"percent": lvl})
+            if out.get("ok"):
+                return f"Screen brightness set to {lvl}%, Sir."
+            return f"Could not adjust display brightness ({out.get('error', 'unsupported display')})."
+
+        # 6) Lock / Sleep / Restart / Shutdown
+        m_pwr = _POWER_RE.match(q)
+        if m_pwr:
+            raw_act = m_pwr.group(1).lower().replace(" ", "")
+            act_map = {
+                "lock": "lock",
+                "sleep": "sleep",
+                "shutdown": "shutdown",
+                "restart": "restart",
+                "reboot": "restart",
+            }
+            act = act_map.get(raw_act, "lock")
+            if act == "lock" and self.registry.get("lock_pc"):
+                _, out = await self._call("lock_pc", {})
+                return "Workstation locked, Sir." if out.get("ok") else "Unable to lock workstation."
+            if self.registry.get("system_power_action"):
+                approved, out = await self._call("system_power_action", {"action": act})
+                if not approved:
+                    return f"Cancelled {act} command, Sir."
+                if out.get("ok"):
+                    return f"Executing {act} now, Sir."
+                return f"Unable to execute {act}: {out.get('error', 'unknown error')}"
+
+        # 7) Quick Timers
+        m_tmr = _TIMER_RE.match(q) or _TIMER_ALT_RE.match(q)
+        if m_tmr:
+            amount = int(m_tmr.group(1))
+            unit = m_tmr.group(2)
+            label = (m_tmr.group(3) or "Timer").strip()
+            secs = max(1, amount * _unit_multiplier(unit))
+            _, out = await self._call(
+                "set_timer_or_reminder",
+                {"label": label, "duration_seconds": secs},
+            )
+            if self.bus is not None:
+                await self.bus.emit(
+                    "rich_card",
+                    card_type="timers",
+                    data={"timers": self.store.get_active_timers()},
+                )
+            return f"Timer set for {amount} {unit} ('{label}', firing at {out.get('fires_at_local', 'soon')}), Sir."
+
+        # 8) Universal 'Undo That' Rollback (<10ms, 0 tokens)
+        if _UNDO_RE.match(q) and self.registry.get("undo_last_action"):
+            _, out = await self._call("undo_last_action", {})
+            if out.get("ok"):
+                return f"Reverted {out.get('description', 'your last action')}, Sir."
+            return "Nothing in the undo history to revert right now, Sir."
+
+        # 9) Snooze Active / Just-Fired Timer ('snooze that', 'snooze for 15 minutes')
+        m_snz = _SNOOZE_RE.match(q)
+        if m_snz:
+            amt = int(m_snz.group(1)) if m_snz.group(1) else 10
+            unit = m_snz.group(2) or "minutes"
+            secs = max(10, amt * _unit_multiplier(unit))
+            snoozed = self.store.snooze_timer(extra_seconds=secs)
+            if snoozed:
+                if self.bus is not None:
+                    await self.bus.emit(
+                        "rich_card",
+                        card_type="timers",
+                        data={"timers": self.store.get_active_timers()},
+                    )
+                return f"Snoozed '{snoozed['label']}' for {amt} {unit}, Sir."
+            return "No recent timer or reminder found to snooze, Sir."
+
+        # 10) Saved Custom Routine (exact match in SQLite)
+        m_rt = _ROUTINE_RE.match(q)
+        if m_rt and self.registry.get("run_routine"):
+            cand = m_rt.group(1).strip()
+            if self.store.get_routine(cand):
+                _, out = await self._call("run_routine", {"name": cand})
+                return f"Activated routine '{cand}' ({out.get('steps_completed', 0)} steps completed), Sir."
+
+        return None
