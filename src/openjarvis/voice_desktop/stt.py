@@ -109,6 +109,12 @@ class STTProvider:
             if fw_txt:
                 return fw_txt
 
+        # Local sherpa-onnx Moonshine CPU fallback (100% offline ONNX weights on E:\)
+        if mime_type == "audio/wav":
+            sh_txt = await asyncio.to_thread(self._transcribe_sherpa, wav_bytes)
+            if sh_txt:
+                return sh_txt
+
         # Zero-Internet Survival Mode: built-in Windows .NET System.Speech offline recognizer
         if mime_type == "audio/wav":
             offline_txt = await asyncio.to_thread(self._transcribe_windows_offline, wav_bytes)
@@ -127,6 +133,16 @@ class STTProvider:
         except Exception as exc:
             logger.debug("Faster-Whisper fallback skipped: %s", exc)
         return ""
+
+    @staticmethod
+    def _transcribe_sherpa(wav_bytes: bytes) -> str:
+        try:
+            from openjarvis.voice_desktop.sherpa_runtime import transcribe_wav_sherpa
+
+            return transcribe_wav_sherpa(wav_bytes)
+        except Exception as exc:
+            logger.debug("Sherpa STT fallback skipped: %s", exc)
+            return ""
 
     async def _transcribe_groq(
         self, wav_bytes: bytes, *, filename: str = "speech.wav", mime_type: str = "audio/wav"

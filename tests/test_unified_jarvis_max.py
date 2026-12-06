@@ -1254,6 +1254,133 @@ def test_wave4_hands_cli_extractors_and_mcp_config(tmp_path: Path) -> None:
     assert isinstance(_build_mcp_env({}), dict)
 
 
+@pytest.mark.asyncio
+async def test_wave5_voice_hybrid_rag_and_ntfy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 5: sherpa-onnx lazy CPU voice, sqlite-vec+model2vec RRF hybrid RAG, ntfy secret scrubbing & pruner."""
+    from pathlib import Path as _Path
+
+    from openjarvis.core.tool_pruner import all_pruner_bucket_tool_names
+    from openjarvis.memory.unified_desktop_store import (
+        UnifiedDesktopStore,
+        reciprocal_rank_fusion,
+    )
+    from openjarvis.voice_desktop import sherpa_runtime
+    from openjarvis.voice_desktop.stt import STTProvider
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.ntfy_alerts import (
+        register_ntfy_alert_tools,
+        send_ntfy_alert_sync,
+    )
+    from openjarvis.win32_hands.permissions import ToolRegistry
+
+    # 1. Sherpa runtime stays lazy and transcribes/synthesizes if weights exist on E:\
+    monkeypatch.setenv("JARVIS_VOICE_MODELS_DIR", str(tmp_path / "empty_voice"))
+    assert sherpa_runtime.transcribe_wav_sherpa(b"") == ""
+    assert sherpa_runtime.synthesize_wav_sherpa("hello") == b""
+    monkeypatch.delenv("JARVIS_VOICE_MODELS_DIR", raising=False)
+
+    avail = sherpa_runtime.is_sherpa_available()
+    if avail.get("moonshine_stt"):
+        sample_wav = _Path(
+            r"E:\jarvis-stack\models\voice\sherpa-onnx-moonshine-tiny-en-int8\test_wavs\0.wav"
+        )
+        if sample_wav.exists():
+            txt = sherpa_runtime.transcribe_wav_sherpa(sample_wav.read_bytes())
+            assert "nightfall" in txt.lower()
+    if avail.get("vctk_tts"):
+        wav_out = sherpa_runtime.synthesize_wav_sherpa("Systems online.")
+        assert wav_out.startswith(b"RIFF") and len(wav_out) > 200
+
+    # STT offline fallback invokes _transcribe_sherpa when Faster-Whisper returns empty
+    stt = STTProvider(JarvisConfig())
+    stt.config.runtime.offline_mode = True
+    monkeypatch.setattr(stt, "_transcribe_faster_whisper", lambda _b: "")
+    monkeypatch.setattr(stt, "_transcribe_sherpa", lambda _b: "moonshine offline hit")
+    assert await stt.transcribe_wav(b"RIFFdemo") == "moonshine offline hit"
+
+    # 2. Hybrid RRF fusion + UnifiedDesktopStore graceful FTS5 fallback & vector blending
+    r1 = [{"id": 1, "content": "a"}, {"id": 2, "content": "b"}]
+    r2 = [{"id": 2, "content": "b"}, {"id": 3, "content": "c"}]
+    fused = reciprocal_rank_fusion([r1, r2], k=60, limit=3)
+    assert fused[0]["id"] == 2
+
+    hstore = UnifiedDesktopStore(db_path=tmp_path / "hybrid.db")
+    try:
+        # Force embedder unavailable -> graceful FTS5-only fallback
+        hstore._embedder_checked = True
+        hstore.replace_kb_chunks_for_source(
+            "doc1.md",
+            "Design Doc",
+            [("Section 1", "Kubernetes pod scheduling and CPU affinity rules.")],
+        )
+        fts_only = hstore.search_kb_chunks("Kubernetes affinity", limit=3)
+        assert fts_only and "Kubernetes" in fts_only[0]["content"]
+
+        # With deterministic mock embedder -> indexes into kb_chunk_vectors and retrieves semantically even with zero lexical overlap!
+        class _FakeEmbedder:
+            def encode(self, texts: list[str]):
+                out = []
+                for t in texts:
+                    low = t.lower()
+                    if "orchestrator" in low or "kubernetes" in low:
+                        out.append([1.0, 0.0, 0.0, 0.0])
+                    else:
+                        out.append([0.0, 1.0, 0.0, 0.0])
+                return out
+
+        hstore._embedder = _FakeEmbedder()
+        hstore._embedder_checked = True
+        hstore.replace_kb_chunks_for_source(
+            "doc2.md",
+            "Containers",
+            [("Section 1", "Container orchestrator manages cluster workloads safely.")],
+        )
+        sem_hits = hstore.search_kb_chunks("kubernetes", limit=3)
+        assert any("doc2.md" in h["source_path"] for h in sem_hits)
+    finally:
+        hstore.close()
+
+    # 3. ntfy phone alert validates https://, scrubs secrets, and matches ToolPruner parity
+    assert "send_phone_alert" in all_pruner_bucket_tool_names()
+    nreg = ToolRegistry()
+    ncfg = JarvisConfig(ntfy_topic_url="")
+    register_ntfy_alert_tools(nreg, ncfg)
+    assert nreg.get("send_phone_alert") is not None
+    missing = send_ntfy_alert_sync(ncfg, title="Alert", message="hi")
+    assert missing["ok"] is False
+
+    bad_scheme = JarvisConfig(ntfy_topic_url="http://ntfy.sh/insecure")
+    assert send_ntfy_alert_sync(bad_scheme, title="Alert", message="hi")["ok"] is False
+
+    sent_payloads: list[dict[str, str]] = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+    import httpx as _httpx
+
+    def _fake_post(url: str, *, content: bytes, headers: dict, timeout: float):
+        sent_payloads.append(
+            {"url": url, "body": content.decode("utf-8"), "title": headers.get("Title", "")}
+        )
+        return _FakeResp()
+
+    monkeypatch.setattr(_httpx, "post", _fake_post)
+    good_cfg = JarvisConfig(ntfy_topic_url="https://ntfy.sh/jarvis-private-topic")
+    ok_res = send_ntfy_alert_sync(
+        good_cfg,
+        title="Build Finished",
+        message="Done, token AIzaSy1234567890abcdefg should be scrubbed!",
+    )
+    assert ok_res["ok"] is True
+    assert "AIzaSy123456" not in sent_payloads[0]["body"]
+
+
 
 
 

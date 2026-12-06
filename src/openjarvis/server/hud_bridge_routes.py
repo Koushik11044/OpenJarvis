@@ -549,7 +549,7 @@ def create_hud_bridge_router() -> APIRouter:
             cfg.runtime.obsidian_vault_path = patch.obsidian_vault_path.strip()
         if patch.agent_mode is not None and hasattr(st.orchestrator, "set_agent_mode"):
             st.orchestrator.set_agent_mode(patch.agent_mode)
-        if patch.tts_provider is not None and patch.tts_provider.lower() in ("winrt", "edge"):
+        if patch.tts_provider is not None and patch.tts_provider.lower() in ("winrt", "edge", "sherpa"):
             cfg.tts_provider = patch.tts_provider.lower()
         if patch.llm_provider is not None and patch.llm_provider.lower() in (
             "groq",

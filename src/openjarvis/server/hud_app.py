@@ -63,6 +63,7 @@ from openjarvis.win32_hands.meeting_scribe import (
 )
 from openjarvis.win32_hands.memory_extractor import register_memory_tools
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.ntfy_alerts import register_ntfy_alert_tools
 from openjarvis.win32_hands.open_interpreter import register_open_interpreter_tools
 from openjarvis.win32_hands.permissions import ToolRegistry
 from openjarvis.win32_hands.powertoys_os import register_powertoys_os_tools
@@ -214,6 +215,7 @@ def create_jarvis_app(
     )
     register_web_tools(registry)
     register_productivity_tools(registry, store, config=desktop_config)
+    register_ntfy_alert_tools(registry, desktop_config)
     register_browser_tools(registry, brave)
     register_chrome_bridge_tools(registry, chrome_hub, window_tracker, desktop_config)
     register_youtube_intel_tools(registry, chrome_hub)

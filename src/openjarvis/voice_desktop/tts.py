@@ -134,6 +134,19 @@ class NeuralTTS:
         prov = (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
         return prov in ("winrt", "local", "fast", "auto")
 
+    def _prefers_sherpa(self) -> bool:
+        if "_synthesize_mp3" in self.__dict__:
+            return False
+        prov = (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        return prov == "sherpa"
+
+    def _synthesize_sherpa_wav(self, text: str) -> bytes:
+        from openjarvis.voice_desktop.sherpa_runtime import synthesize_wav_sherpa
+
+        return synthesize_wav_sherpa(
+            text, speed=_parse_rate_multiplier(self.config.tts_rate)
+        )
+
     async def stop(self) -> None:
         """Immediately interrupt ongoing speech playback (barge-in)."""
         self._stop_flag.set()
@@ -171,6 +184,7 @@ class NeuralTTS:
             self._stop_flag.clear()
             loop = asyncio.get_running_loop()
             use_winrt = self._prefers_winrt()
+            use_sherpa = self._prefers_sherpa()
             audio_q: asyncio.Queue[tuple[str, bytes | str] | None] = asyncio.Queue(maxsize=4)
 
             async def _producer() -> None:
@@ -183,7 +197,20 @@ class NeuralTTS:
                         if not cleaned or self._stop_flag.is_set():
                             continue
 
-                        if use_winrt:
+                        if use_sherpa:
+                            try:
+                                wav_bytes = await asyncio.to_thread(
+                                    self._synthesize_sherpa_wav, cleaned
+                                )
+                                if self._stop_flag.is_set():
+                                    break
+                                if wav_bytes:
+                                    await audio_q.put(("wav", wav_bytes))
+                                    continue
+                            except Exception as exc:
+                                logger.debug("Sherpa TTS skipped (%s); trying WinRT/Edge", exc)
+
+                        if use_winrt or use_sherpa:
                             try:
                                 wav_bytes = await self._synthesize_winrt_pcm(cleaned)
                                 if self._stop_flag.is_set():

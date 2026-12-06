@@ -371,6 +371,14 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
         ),
         ("search_tools",),
     ),
+    # 10j) Phone Push Alerts (ntfy)
+    (
+        re.compile(
+            r"\b(?:phone\s+alert|notify\s+(?:my\s+)?phone|ntfy|push\s+notification|ping\s+my\s+phone|send\s+(?:an?\s+)?alert\s+to\s+(?:my\s+)?phone)\b",
+            re.I,
+        ),
+        ("send_phone_alert",),
+    ),
 ]
 
 _FOLLOWUP_CUE_RE = re.compile(

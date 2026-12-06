@@ -12,6 +12,25 @@ from openjarvis.win32_hands.memory_store import MemoryStore
 
 logger = logging.getLogger("jarvis.unified_memory")
 
+_DEFAULT_EMBED_DIR = Path(r"E:\jarvis-stack\models\embeddings\potion-base-8M")
+
+
+def reciprocal_rank_fusion(
+    ranked_lists: list[list[dict[str, Any]]], *, k: int = 60, limit: int = 5
+) -> list[dict[str, Any]]:
+    """Combine ranked result lists using Reciprocal Rank Fusion (1 / (k + rank))."""
+    scores: dict[int, float] = {}
+    by_id: dict[int, dict[str, Any]] = {}
+    for rows in ranked_lists:
+        for rank, item in enumerate(rows):
+            cid = int(item.get("id") or 0)
+            if not cid:
+                continue
+            by_id.setdefault(cid, item)
+            scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank + 1)
+    ordered = sorted(scores.items(), key=lambda pair: (-pair[1], pair[0]))
+    return [by_id[cid] for cid, _ in ordered[: max(1, int(limit))]]
+
 
 class UnifiedDesktopStore(MemoryStore):
     """Unified SQLite + FTS5 + OpenJarvis KnowledgeStore + SyncEngine + ApprovalStore."""
@@ -47,6 +66,156 @@ class UnifiedDesktopStore(MemoryStore):
         self.approvals = ApprovalStore(
             db_path=str(approvals_db_path or (base_dir / "approvals.db"))
         )
+        self._embedder: Any | None = None
+        self._embedder_checked = False
+        self._vec_enabled = False
+        self._init_vector_tables()
+
+    def _init_vector_tables(self) -> None:
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS kb_chunk_vectors (
+                        chunk_id INTEGER PRIMARY KEY,
+                        embedding BLOB NOT NULL
+                    )
+                    """
+                )
+            import sqlite_vec
+
+            self._conn.enable_load_extension(True)
+            try:
+                sqlite_vec.load(self._conn)
+                self._vec_enabled = True
+            finally:
+                self._conn.enable_load_extension(False)
+        except Exception as exc:
+            logger.debug("sqlite-vec extension init skipped: %s", exc)
+            self._vec_enabled = False
+
+    def _get_embedder(self) -> Any | None:
+        if self._embedder is not None:
+            return self._embedder
+        if self._embedder_checked:
+            return None
+        self._embedder_checked = True
+        try:
+            import os
+
+            model_dir = Path(
+                os.environ.get("JARVIS_EMBEDDING_MODEL", str(_DEFAULT_EMBED_DIR))
+            )
+            if not (model_dir / "model.safetensors").exists():
+                return None
+            from model2vec import StaticModel
+
+            self._embedder = StaticModel.from_pretrained(str(model_dir))
+            return self._embedder
+        except Exception as exc:
+            logger.debug("model2vec embedder unavailable: %s", exc)
+            return None
+
+    def _encode_texts(self, texts: list[str]) -> list[list[float]]:
+        emb = self._get_embedder()
+        if emb is None or not texts:
+            return []
+        vecs = emb.encode(texts)
+        return [[float(x) for x in row] for row in vecs]
+
+    @staticmethod
+    def _serialize_vec(vec: list[float]) -> bytes:
+        try:
+            import sqlite_vec
+
+            return sqlite_vec.serialize_float32(vec)
+        except Exception:
+            import struct
+
+            return struct.pack(f"<{len(vec)}f", *vec)
+
+    def _index_chunk_vectors(self, source_path: str) -> None:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.id, c.title, c.content
+                FROM kb_chunks c
+                LEFT JOIN kb_chunk_vectors v ON v.chunk_id = c.id
+                WHERE c.source_path = ? AND v.chunk_id IS NULL
+                """,
+                (source_path,),
+            ).fetchall()
+        if not rows:
+            return
+        vecs = self._encode_texts([f"{r['title']}\n{r['content']}" for r in rows])
+        if len(vecs) != len(rows):
+            return
+        with self._lock, self._conn:
+            for row, vec in zip(rows, vecs):
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO kb_chunk_vectors (chunk_id, embedding) VALUES (?, ?)",
+                    (int(row["id"]), self._serialize_vec(vec)),
+                )
+
+    def search_kb_chunks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
+        cap = max(1, min(15, int(limit)))
+        fts_hits = super().search_kb_chunks(query, limit=max(cap * 3, 10))
+        q_vecs = self._encode_texts([query])
+        if not q_vecs:
+            return fts_hits[:cap]
+
+        q_blob = self._serialize_vec(q_vecs[0])
+        vec_hits: list[dict[str, Any]] = []
+        with self._lock:
+            if self._vec_enabled:
+                try:
+                    rows = self._conn.execute(
+                        """
+                        SELECT c.id, c.source_path, c.title, c.page_or_ts, c.content, c.updated_at
+                        FROM kb_chunk_vectors v
+                        JOIN kb_chunks c ON c.id = v.chunk_id
+                        ORDER BY vec_distance_cosine(v.embedding, ?) ASC
+                        LIMIT ?
+                        """,
+                        (q_blob, max(cap * 3, 10)),
+                    ).fetchall()
+                    vec_hits = [dict(r) for r in rows]
+                except Exception:
+                    vec_hits = []
+
+            if not vec_hits:
+                try:
+                    import numpy as np
+
+                    q_np = np.asarray(q_vecs[0], dtype=np.float32)
+                    q_norm = float(np.linalg.norm(q_np)) or 1.0
+                    all_rows = self._conn.execute(
+                        """
+                        SELECT c.id, c.source_path, c.title, c.page_or_ts, c.content, c.updated_at, v.embedding
+                        FROM kb_chunk_vectors v
+                        JOIN kb_chunks c ON c.id = v.chunk_id
+                        LIMIT 400
+                        """
+                    ).fetchall()
+                    scored: list[tuple[float, dict[str, Any]]] = []
+                    for r in all_rows:
+                        v_np = np.frombuffer(r["embedding"], dtype=np.float32)
+                        if v_np.size != q_np.size:
+                            continue
+                        sim = float(np.dot(q_np, v_np) / (q_norm * (float(np.linalg.norm(v_np)) or 1.0)))
+                        d = dict(r)
+                        d.pop("embedding", None)
+                        scored.append((sim, d))
+                    scored.sort(key=lambda item: -item[0])
+                    vec_hits = [d for _, d in scored[: max(cap * 3, 10)]]
+                except Exception:
+                    vec_hits = []
+
+        if not vec_hits:
+            return fts_hits[:cap]
+        if not fts_hits:
+            return vec_hits[:cap]
+        return reciprocal_rank_fusion([fts_hits, vec_hits], k=60, limit=cap)
 
     def save_note(self, title: str, body: str, tags: str = "") -> int:
         note_id = super().save_note(title, body, tags)
@@ -69,7 +238,13 @@ class UnifiedDesktopStore(MemoryStore):
         title: str,
         chunks: list[tuple[Any, str]],
     ) -> int:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM kb_chunk_vectors WHERE chunk_id IN (SELECT id FROM kb_chunks WHERE source_path = ?)",
+                (source_path,),
+            )
         count = super().replace_kb_chunks_for_source(source_path, title, chunks)
+        self._index_chunk_vectors(source_path)
         try:
             self.knowledge._conn.execute(
                 "DELETE FROM knowledge_chunks WHERE source = ? AND doc_id = ?",
@@ -107,6 +282,7 @@ class UnifiedDesktopStore(MemoryStore):
         )
         if not added:
             return False
+        self._index_chunk_vectors(source_path)
         try:
             self.knowledge.store(
                 content.strip(),
