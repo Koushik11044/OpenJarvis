@@ -62,13 +62,20 @@ class ActivityRecallWatcher:
         if self._running:
             return
         self._running = True
-        self._thread = threading.Thread(
-            target=self._loop, daemon=True, name="jarvis-activity-recall"
-        )
-        self._thread.start()
+        if self.tracker.last_title:
+            self.record_once(self.tracker.last_title)
+        if hasattr(self.tracker, "add_change_listener"):
+            self.tracker.add_change_listener(self.record_once)
+        else:
+            self._thread = threading.Thread(
+                target=self._loop, daemon=True, name="jarvis-activity-recall"
+            )
+            self._thread.start()
 
     def stop(self) -> None:
         self._running = False
+        if hasattr(self.tracker, "remove_change_listener"):
+            self.tracker.remove_change_listener(self.record_once)
 
     def record_once(self, title: str, url: str = "") -> bool:
         clean = title.strip()

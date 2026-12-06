@@ -202,10 +202,17 @@ class VoiceListener:
                     vad_threshold=0.20,
                 )
             else:
-                self._oww_model = Model(
-                    wakeword_models=[target],
-                    inference_framework="onnx",
-                )
+                try:
+                    self._oww_model = Model(
+                        wakeword_models=[target],
+                        inference_framework="onnx",
+                        vad_threshold=0.20,
+                    )
+                except TypeError:
+                    self._oww_model = Model(
+                        wakeword_models=[target],
+                        inference_framework="onnx",
+                    )
             logger.info("Loaded local CPU wake-word model: %s", target)
         except Exception as exc:
             logger.info(
@@ -215,8 +222,10 @@ class VoiceListener:
             self._oww_model = None
 
     def _audio_worker(self) -> None:
-        self._try_load_wakeword()
         audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=120)
+        oww_attempted = False
+        stream: sd.InputStream | None = None
+        mic_unavailable_warned = False
 
         def callback(indata: np.ndarray, _frames: int, _time_info: object, _status: object) -> None:
             try:
@@ -224,24 +233,72 @@ class VoiceListener:
             except queue.Full:
                 pass
 
-        try:
-            stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=1,
-                dtype="int16",
-                blocksize=FRAME_SAMPLES,
-                device=self.config.mic_device_index,
-                callback=callback,
-            )
-            stream.start()
-            logger.info("Local microphone stream active at %d Hz", SAMPLE_RATE)
-        except Exception as exc:
-            logger.warning("No microphone available (%s). Text HUD remains fully active.", exc)
-            return
+        def _close_stream() -> None:
+            nonlocal stream
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+                stream = None
+
+        def _ensure_stream() -> bool:
+            nonlocal stream, mic_unavailable_warned
+            if stream is not None:
+                return True
+            try:
+                s = sd.InputStream(
+                    samplerate=SAMPLE_RATE,
+                    channels=1,
+                    dtype="int16",
+                    blocksize=FRAME_SAMPLES,
+                    device=self.config.mic_device_index,
+                    callback=callback,
+                )
+                s.start()
+                stream = s
+                mic_unavailable_warned = False
+                logger.info("Local microphone stream active at %d Hz", SAMPLE_RATE)
+                return True
+            except Exception as exc:
+                if not mic_unavailable_warned:
+                    logger.warning("No microphone available (%s). Text HUD remains fully active.", exc)
+                    mic_unavailable_warned = True
+                return False
 
         preroll: deque[np.ndarray] = deque(maxlen=6)  # 0.48s pre-roll so first words never clip
+        ww_hangover = 0
         try:
             while self._running:
+                now_mono = time.monotonic()
+                wants_ww = bool(
+                    self.config.runtime.wake_word_enabled
+                    and not self.config.runtime.dnd_enabled
+                )
+                wants_followup = bool(
+                    now_mono < self._followup_until
+                    and self.bus.state == "idle"
+                    and not self.config.runtime.dnd_enabled
+                )
+                wants_mic = wants_ww or wants_followup or self._ptt_trigger.is_set()
+                if not wants_mic:
+                    if stream is not None:
+                        _close_stream()
+                        preroll.clear()
+                        ww_hangover = 0
+                    self._ptt_trigger.wait(timeout=0.2)
+                    continue
+
+                if wants_ww and self._oww_model is None and not oww_attempted:
+                    oww_attempted = True
+                    self._try_load_wakeword()
+
+                if not _ensure_stream():
+                    self._ptt_trigger.clear()
+                    time.sleep(1.0)
+                    continue
+
                 try:
                     frame = audio_q.get(timeout=0.2)
                     preroll.append(frame)
@@ -288,10 +345,18 @@ class VoiceListener:
                 if 3.0 < rms_idle < 140.0:
                     self._noise_floor = self._noise_floor * 0.96 + rms_idle * 0.04
 
-                # Local CPU Wake-Word check when idle and enabled
+                # Silence RMS gate with short hangover so openWakeWord doesn't burn CPU on dead air
+                gate_rms = max(8.0, self._noise_floor * 1.15)
+                if rms_idle >= gate_rms:
+                    ww_hangover = 6
+                elif ww_hangover > 0:
+                    ww_hangover -= 1
+
+                # Local CPU Wake-Word check when idle, enabled, outside DND, and non-silent
                 if (
                     self._oww_model is not None
-                    and self.config.runtime.wake_word_enabled
+                    and wants_ww
+                    and ww_hangover > 0
                     and self.bus.state == "idle"
                     and (time.monotonic() - self._last_wake_ts) > 1.5
                 ):
@@ -309,6 +374,7 @@ class VoiceListener:
                         logger.info("Wake word triggered: %s", scores)
                         self._oww_model.reset()
                         preroll.clear()
+                        ww_hangover = 0
                         if (
                             self.config.runtime.wake_chime_enabled
                             and not self.config.runtime.dnd_enabled
@@ -322,11 +388,7 @@ class VoiceListener:
                         self._capture_and_dispatch(audio_q, initial_frames=[])
                         self._last_wake_ts = time.monotonic()
         finally:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
+            _close_stream()
 
     def _capture_and_dispatch(
         self,

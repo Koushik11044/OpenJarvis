@@ -10,15 +10,20 @@ from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.smtc_media")
+_SMTC_MANAGER: Any | None = None
 
 
 async def query_active_smtc_media() -> dict[str, Any]:
     """Query Windows 10/11 SMTC for currently playing/paused track across Spotify, Chrome, Brave, VLC, etc."""
+    global _SMTC_MANAGER
     try:
-        import winsdk.windows.media.control as smtc
+        if _SMTC_MANAGER is None:
+            import winsdk.windows.media.control as smtc
 
-        mgr = await smtc.GlobalSystemMediaTransportControlsSessionManager.request_async()
-        session = mgr.get_current_session()
+            _SMTC_MANAGER = (
+                await smtc.GlobalSystemMediaTransportControlsSessionManager.request_async()
+            )
+        session = _SMTC_MANAGER.get_current_session()
         if session is None:
             return {"active": False, "status": "none", "title": "", "artist": "", "source_app": ""}
 
@@ -41,6 +46,7 @@ async def query_active_smtc_media() -> dict[str, Any]:
             "source_app": short_app,
         }
     except Exception as exc:
+        _SMTC_MANAGER = None
         logger.debug("SMTC query unavailable: %s", exc)
         return {"active": False, "status": "unavailable", "title": "", "artist": "", "source_app": ""}
 

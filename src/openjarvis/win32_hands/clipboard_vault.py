@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import re
 import threading
 import time
@@ -107,8 +108,22 @@ class ClipboardVaultWatcher:
         self._running = False
 
     def _loop_worker(self) -> None:
+        get_seq = None
+        try:
+            get_seq = ctypes.windll.user32.GetClipboardSequenceNumber
+            get_seq.restype = ctypes.c_uint32
+        except Exception:
+            get_seq = None
+        last_seq = int(get_seq()) if get_seq is not None else -1
+
         while self._running:
             try:
+                if get_seq is not None:
+                    seq = int(get_seq())
+                    if seq == last_seq:
+                        time.sleep(2.5)
+                        continue
+                    last_seq = seq
                 cur = (pyperclip.paste() or "").strip()
                 if cur and cur != self._last_seen:
                     self._last_seen = cur

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
 from typing import Any
@@ -347,7 +348,6 @@ def create_jarvis_app(
 
     bridge_subs: list[tuple[EventType, Any]] = []
 
-    @app.on_event("startup")
     async def _startup_desktop_runtime() -> None:
         nonlocal trace_store
         if trace_store is None:
@@ -403,7 +403,6 @@ def create_jarvis_app(
             len(registry.all_tools()),
         )
 
-    @app.on_event("shutdown")
     async def _shutdown_desktop_runtime() -> None:
         for ev_type, fn in bridge_subs:
             try:
@@ -441,10 +440,32 @@ def create_jarvis_app(
             except Exception:
                 pass
 
+    prev_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _desktop_lifespan(target_app: FastAPI):
+        async with prev_lifespan(target_app):
+            await _startup_desktop_runtime()
+            try:
+                yield
+            finally:
+                await _shutdown_desktop_runtime()
+
+    app.router.lifespan_context = _desktop_lifespan
     return app
 
 
-app = create_jarvis_app()
+_LAZY_APP: FastAPI | None = None
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy PEP 562 accessor for `uvicorn openjarvis.server.hud_app:app` without double-init on import."""
+    global _LAZY_APP
+    if name == "app":
+        if _LAZY_APP is None:
+            _LAZY_APP = create_jarvis_app()
+        return _LAZY_APP
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
@@ -452,7 +473,7 @@ def main() -> None:
 
     cfg = load_config()
     uvicorn.run(
-        "openjarvis.server.hud_app:app",
+        create_jarvis_app(),
         host=cfg.backend_host,
         port=cfg.backend_port,
         reload=False,
@@ -464,4 +485,4 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ["app", "create_jarvis_app", "main"]
+__all__ = ["app", "create_jarvis_app", "main"]  # noqa: F822 (lazy PEP 562 `app`)

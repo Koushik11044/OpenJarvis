@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -34,6 +35,9 @@ class ProactiveDaemon:
         self.store = store
         self.orchestrator = orchestrator
         self._scheduler = AsyncIOScheduler()
+        self._cached_timer_ver = -1
+        self._next_timer_due: str | None = None
+        self._next_timer_sync_ts = 0.0
 
     def start(self) -> None:
         self._scheduler.add_job(self._check_timers, "interval", seconds=2, id="timers_tick")
@@ -58,6 +62,15 @@ class ProactiveDaemon:
 
     async def _check_timers(self) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
+        now_mono = time.monotonic()
+        store_ver = getattr(self.store, "_timer_version", 0)
+        needs_sync = (
+            store_ver != self._cached_timer_ver
+            or (now_mono - self._next_timer_sync_ts) >= 10.0
+        )
+        if not needs_sync and (self._next_timer_due is None or now_iso < self._next_timer_due):
+            return
+
         due = self.store.get_due_timers(now_iso)
         for timer in due:
             self.store.mark_timer_fired(timer["id"])
@@ -67,6 +80,10 @@ class ProactiveDaemon:
                 message=f"Sir, your timer for '{timer['label']}' is up.",
                 timer_id=int(timer["id"]),
             )
+        active = self.store.get_active_timers()
+        self._next_timer_due = str(active[0]["fire_at"]) if active else None
+        self._cached_timer_ver = getattr(self.store, "_timer_version", 0)
+        self._next_timer_sync_ts = now_mono
 
     async def _check_battery(self) -> None:
         """Alert HUD once per discharge cycle when laptop battery drops to <=20% unplugged."""

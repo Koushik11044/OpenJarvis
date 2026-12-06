@@ -38,6 +38,8 @@ _VK_TAB = 0x09
 _VK_DELETE = 0x2E
 _VK_LWIN = 0x5B
 _VK_RWIN = 0x5C
+_VK_F4 = 0x73
+_BLOCKING_CHORD_VKS = (_VK_SHIFT, _VK_LWIN, _VK_RWIN, _VK_TAB, _VK_DELETE, _VK_F4)
 
 _SMART_TRIGGER_VKS = {
     "right_alt": _VK_RMENU,
@@ -167,6 +169,7 @@ class SmartHoldTrigger:
 
         # Audio capture state
         self._capturing = False
+        self._frames_lock = threading.Lock()
         self._frames: list[np.ndarray] = []
         self._cap_start = 0.0
         self._surface_ctx: dict[str, Any] = {"is_editable": False, "has_selection": False}
@@ -215,7 +218,8 @@ class SmartHoldTrigger:
                 if held < 0.24:
                     self._last_tap_up_time = now
                     self._capturing = False
-                    self._frames = []
+                    with self._frames_lock:
+                        self._frames = []
                     if self._loop:
                         asyncio.run_coroutine_threadsafe(
                             self.bus.set_status(
@@ -257,7 +261,7 @@ class SmartHoldTrigger:
                         self._lctrl_only_since is not None
                         and (now - self._lctrl_only_since) >= 0.035
                     )
-                    block_vks = [_VK_SHIFT, _VK_LWIN, _VK_RWIN, _VK_TAB, _VK_DELETE, 0x34]
+                    block_vks = list(_BLOCKING_CHORD_VKS)
                     if primary_vk != _VK_RCONTROL:
                         block_vks.append(_VK_RCONTROL)
                     blocking_down = any(bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in block_vks)
@@ -270,17 +274,23 @@ class SmartHoldTrigger:
                         using_right_alt=(primary_vk == _VK_RMENU),
                     )
                     self.process_key_state_tick(effective_down, now)
-                elif self._key_down:
-                    self._key_down = False
-                    self._capturing = False
+                    hot = self._key_down or self._capturing or (now - self._last_tap_up_time) < 0.5
+                    sleep_s = 0.018 if hot else 0.045
+                else:
+                    if self._key_down:
+                        self._key_down = False
+                        self._capturing = False
+                    sleep_s = 0.25
             except Exception as exc:
                 logger.debug("Smart-trigger poll tick error: %s", exc)
-            time.sleep(0.018)
+                sleep_s = 0.05
+            time.sleep(sleep_s)
 
     def _begin_capture(self, hands_free: bool = False) -> None:
         if self._capturing:
             return
-        self._frames = []
+        with self._frames_lock:
+            self._frames = []
         self._cap_start = time.monotonic()
         self._capturing = True
         self._surface_ctx = {"is_editable": False, "has_selection": False}
@@ -340,7 +350,8 @@ class SmartHoldTrigger:
                     while self._capturing and (time.monotonic() - self._cap_start) < 60.0:
                         data, _ = stream.read(1280)
                         chunk = data[:, 0].copy()
-                        self._frames.append(chunk)
+                        with self._frames_lock:
+                            self._frames.append(chunk)
                         rms = frame_rms(chunk)
                         if self._loop:
                             asyncio.run_coroutine_threadsafe(
@@ -359,8 +370,9 @@ class SmartHoldTrigger:
             return
         self._capturing = False
         dur = max(0.2, time.monotonic() - self._cap_start)
-        frames_copy = list(self._frames)
-        self._frames = []
+        with self._frames_lock:
+            frames_copy = list(self._frames)
+            self._frames = []
         if self._loop and frames_copy:
             asyncio.run_coroutine_threadsafe(
                 self._dispatch_audio(frames_copy, dur), self._loop

@@ -10,8 +10,6 @@ import tempfile
 import threading
 from typing import TYPE_CHECKING, Any
 
-from google import genai
-from google.genai import types
 import httpx
 
 from openjarvis.win32_hands.config import JarvisConfig
@@ -47,7 +45,7 @@ class STTProvider:
         self.store = store
         self._http: httpx.AsyncClient | None = None
         self._http_loop: asyncio.AbstractEventLoop | None = None
-        self._gemini_client: genai.Client | None = None
+        self._gemini_client: Any | None = None
         self._gemini_client_key: str = ""
 
     def _build_vocab_prompt(self) -> str:
@@ -187,6 +185,9 @@ class STTProvider:
     async def _transcribe_gemini(
         self, wav_bytes: bytes, *, mime_type: str = "audio/wav"
     ) -> str:
+        from google import genai
+        from google.genai import types
+
         if self._gemini_client is None or self._gemini_client_key != self.config.gemini_api_key:
             self._gemini_client = genai.Client(
                 api_key=self.config.gemini_api_key,

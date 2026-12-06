@@ -423,6 +423,7 @@ class MemoryStore:
                 "INSERT INTO timers (label, fire_at, fired, created_at) VALUES (?, ?, 0, ?)",
                 (label.strip(), fire_at_iso, now),
             )
+            self._timer_version = getattr(self, "_timer_version", 0) + 1
             return int(cur.lastrowid)
 
     def get_due_timers(self, now_iso: str) -> list[dict[str, Any]]:
@@ -443,12 +444,15 @@ class MemoryStore:
     def mark_timer_fired(self, timer_id: int) -> None:
         with self._lock, self._conn:
             self._conn.execute("UPDATE timers SET fired = 1 WHERE id = ?", (timer_id,))
+            self._timer_version = getattr(self, "_timer_version", 0) + 1
 
     def cancel_timer(self, timer_id: int) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE timers SET fired = 1 WHERE id = ? AND fired = 0", (timer_id,)
             )
+            if cur.rowcount > 0:
+                self._timer_version = getattr(self, "_timer_version", 0) + 1
             return cur.rowcount > 0
 
     def snooze_timer(self, timer_id: int | None = None, extra_seconds: int = 600) -> dict[str, Any] | None:
@@ -788,6 +792,29 @@ class MemoryStore:
                     (source_path, title, page_or_ts, text, now),
                 )
         return len(chunks)
+
+    def append_kb_chunk(
+        self,
+        source_path: str,
+        title: str,
+        page_or_ts: str,
+        content: str,
+        chunk_index: int = 0,
+    ) -> bool:
+        """Append a single indexed chunk without deleting prior chunks for `source_path`."""
+        text = content.strip()
+        if len(text) < 15:
+            return False
+        now = self._now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kb_chunks (source_path, title, page_or_ts, content, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (source_path, title, page_or_ts, text, now),
+            )
+        return True
 
     def search_kb_chunks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         tokens = re.findall(r"[A-Za-z0-9_]{2,}", query)

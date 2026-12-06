@@ -252,6 +252,17 @@ class ExternalWindowTracker:
         self.last_title: str = ""
         self._running = False
         self._thread: threading.Thread | None = None
+        self._listeners: list[Any] = []
+
+    def add_change_listener(self, callback: Any) -> None:
+        if callback not in self._listeners:
+            self._listeners.append(callback)
+
+    def remove_change_listener(self, callback: Any) -> None:
+        try:
+            self._listeners.remove(callback)
+        except ValueError:
+            pass
 
     def start(self) -> None:
         if self._running:
@@ -273,8 +284,15 @@ class ExternalWindowTracker:
             if hwnd and user32.IsWindowVisible(hwnd):
                 title = _get_hwnd_title(hwnd)
                 if title and not _is_jarvis_title(title):
+                    changed = title != self.last_title
                     self.last_hwnd = hwnd
                     self.last_title = title
+                    if changed and self._listeners:
+                        for cb in list(self._listeners):
+                            try:
+                                cb(title)
+                            except Exception:
+                                pass
         except Exception:
             pass
 

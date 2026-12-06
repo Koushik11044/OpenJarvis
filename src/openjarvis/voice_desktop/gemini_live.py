@@ -10,8 +10,6 @@ import threading
 import time
 from typing import Any
 
-from google import genai
-from google.genai import types
 import mss
 import numpy as np
 from PIL import Image
@@ -95,6 +93,9 @@ class GeminiLiveCopilot:
                 break
 
     async def _session_runner(self) -> None:
+        from google import genai
+        from google.genai import types
+
         client = genai.Client(
             api_key=self.config.gemini_api_key,
             http_options={"api_version": "v1alpha"},
@@ -182,6 +183,8 @@ class GeminiLiveCopilot:
                     self.bus.emit("audio_level", level=min(1.0, rms)), loop
                 )
 
+        from google.genai import types
+
         with sd.InputStream(
             samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=_mic_cb
         ):
@@ -192,6 +195,8 @@ class GeminiLiveCopilot:
                 )
 
     async def _stream_screen_delta_loop(self, session: Any) -> None:
+        from google.genai import types
+
         last_thumb: np.ndarray | None = None
         last_sent_ts = 0.0
 

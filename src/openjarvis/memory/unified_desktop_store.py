@@ -94,6 +94,34 @@ class UnifiedDesktopStore(MemoryStore):
             logger.debug("KnowledgeStore SecondBrain mirror skipped: %s", exc)
         return count
 
+    def append_kb_chunk(
+        self,
+        source_path: str,
+        title: str,
+        page_or_ts: str,
+        content: str,
+        chunk_index: int = 0,
+    ) -> bool:
+        added = super().append_kb_chunk(
+            source_path, title, page_or_ts, content, chunk_index=chunk_index
+        )
+        if not added:
+            return False
+        try:
+            self.knowledge.store(
+                content.strip(),
+                source="second_brain",
+                doc_id=source_path,
+                source_id=f"{source_path}#{chunk_index}",
+                title=title,
+                doc_type="document",
+                chunk_index=chunk_index,
+                metadata={"location": str(page_or_ts)},
+            )
+        except Exception as exc:
+            logger.debug("KnowledgeStore SecondBrain append skipped: %s", exc)
+        return True
+
     def sync_connectors(self, obsidian_vault_path: str = "") -> dict[str, Any]:
         """Run incremental sync across configured OpenJarvis connectors (Obsidian, News RSS, etc.)."""
         synced: dict[str, Any] = {}

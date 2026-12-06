@@ -560,4 +560,105 @@ def test_audit_speed_accuracy_and_security_regressions(
         store.close()
 
 
+def test_wave1_low_gpu_and_idle_loop_regressions(tmp_path: Path) -> None:
+    """Verify Wave 1: lazy hud_app import, VK_F4 fix, incremental scribe, callback recall."""
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    import openjarvis.server.hud_app as hud_app_mod
+    from openjarvis.voice_desktop import smart_trigger as st_mod
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker
+    from openjarvis.win32_hands.meeting_scribe import SystemAudioScribe
+    from openjarvis.win32_hands.proactive import ProactiveDaemon
+    from openjarvis.win32_hands.workspace_recall import ActivityRecallWatcher
+
+    # 1. Importing hud_app does not eagerly build an app singleton at import time
+    assert "app" not in hud_app_mod.__dict__
+    assert hud_app_mod._LAZY_APP is None
+
+    # 2. Smart trigger blocks VK_F4 (0x73), not digit '4' (0x34)
+    assert 0x73 in st_mod._BLOCKING_CHORD_VKS
+    assert 0x34 not in st_mod._BLOCKING_CHORD_VKS
+
+    store = UnifiedDesktopStore(db_path=tmp_path / "wave1.db")
+    try:
+        # 3. Meeting scribe appends incrementally instead of O(N^2) replace per tick
+        replace_calls = 0
+        orig_replace = store.replace_kb_chunks_for_source
+
+        def _counting_replace(*a, **kw):
+            nonlocal replace_calls
+            replace_calls += 1
+            return orig_replace(*a, **kw)
+
+        store.replace_kb_chunks_for_source = _counting_replace  # type: ignore[method-assign]
+
+        class _FakeSTT:
+            def __init__(self) -> None:
+                self._i = 0
+
+            async def transcribe_wav(self, _wav: bytes) -> str:
+                self._i += 1
+                return f"Lecture segment number {self._i} covering virtual memory."
+
+        scribe = SystemAudioScribe(stt=_FakeSTT(), store=store, bus=EventBus())
+        scribe._session_title = "OS Lecture"
+        scribe._session_file = tmp_path / "lecture.md"
+        scribe._session_file.write_text("# OS Lecture\n", encoding="utf-8")
+        scribe._chunk_seq = 0
+        asyncio.run(scribe._transcribe_and_append(b"wav1"))
+        asyncio.run(scribe._transcribe_and_append(b"wav2"))
+        assert replace_calls == 0
+        hits = store.search_kb_chunks("virtual memory", limit=10)
+        assert len(hits) == 2
+
+        # 4. ActivityRecallWatcher uses tracker callback (no duplicate thread)
+        tracker = ExternalWindowTracker()
+        recall = ActivityRecallWatcher(store, tracker)
+        recall.start()
+        assert recall._thread is None
+        assert recall.record_once in tracker._listeners
+        recall.record_once("Visual Studio Code - jarvis")
+        assert recall.record_once("Visual Studio Code - jarvis") is False
+        recall.stop()
+        assert recall.record_once not in tracker._listeners
+
+        # 5. ProactiveDaemon skips redundant get_due_timers queries when idle
+        due_calls = 0
+        orig_due = store.get_due_timers
+
+        def _counting_due(now_iso: str):
+            nonlocal due_calls
+            due_calls += 1
+            return orig_due(now_iso)
+
+        store.get_due_timers = _counting_due  # type: ignore[method-assign]
+
+        class _FakeOrch:
+            def __init__(self) -> None:
+                self.announced: list[str] = []
+
+            async def announce_proactive(self, **kw) -> None:
+                self.announced.append(str(kw.get("message", "")))
+
+        orch = _FakeOrch()
+        daemon = ProactiveDaemon(config=JarvisConfig(), store=store, orchestrator=orch)
+        asyncio.run(daemon._check_timers())
+        asyncio.run(daemon._check_timers())
+        asyncio.run(daemon._check_timers())
+        assert due_calls == 1  # 2nd and 3rd ticks skipped SQLite completely
+
+        past = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        store.create_timer("Tea", past)
+        asyncio.run(daemon._check_timers())
+        assert due_calls == 2
+        assert len(orch.announced) == 1
+    finally:
+        store.close()
+
+
+
 

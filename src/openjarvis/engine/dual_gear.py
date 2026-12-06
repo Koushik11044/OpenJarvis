@@ -116,7 +116,7 @@ class DualGearEngine(InferenceEngine):
         now = time.monotonic()
         if not force and self._ollama_status_cache is not None:
             ts, cached = self._ollama_status_cache
-            if (now - ts) < 5.0:
+            if (now - ts) < 30.0:
                 return dict(cached)
 
         configured = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b").strip() or "qwen2.5:3b"

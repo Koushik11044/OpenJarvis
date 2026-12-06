@@ -6,8 +6,6 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from pypdf import PdfReader
-
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.memory_store import MemoryStore
@@ -41,6 +39,8 @@ def chunk_file_for_second_brain(file_path: Path) -> list[tuple[str, str]]:
     """Extract page-cited or section-cited chunks for SQLite FTS5 BM25 retrieval."""
     ext = file_path.suffix.lower()
     if ext == ".pdf":
+        from pypdf import PdfReader
+
         reader = PdfReader(str(file_path))
         chunks: list[tuple[str, str]] = []
         for idx, page in enumerate(reader.pages[:80]):

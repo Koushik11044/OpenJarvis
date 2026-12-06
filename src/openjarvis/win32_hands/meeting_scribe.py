@@ -100,6 +100,7 @@ class SystemAudioScribe:
             encoding="utf-8",
         )
         self._lines = []
+        self._chunk_seq = 0
         self._running = True
         try:
             self._loop = asyncio.get_running_loop()
@@ -201,14 +202,27 @@ class SystemAudioScribe:
                 return
             ts = datetime.now().strftime("%H:%M:%S")
             self._lines.append((ts, txt))
+            if len(self._lines) > 2000:
+                self._lines = self._lines[-2000:]
+            seq = getattr(self, "_chunk_seq", len(self._lines) - 1)
+            self._chunk_seq = seq + 1
             if self._session_file:
                 with self._session_file.open("a", encoding="utf-8") as f:
                     f.write(f"- **[{ts}]** {txt}\n")
-                self.store.replace_kb_chunks_for_source(
-                    str(self._session_file),
-                    self._session_title,
-                    self._lines,
-                )
+                if hasattr(self.store, "append_kb_chunk"):
+                    self.store.append_kb_chunk(
+                        str(self._session_file),
+                        self._session_title,
+                        ts,
+                        txt,
+                        chunk_index=seq,
+                    )
+                else:
+                    self.store.replace_kb_chunks_for_source(
+                        str(self._session_file),
+                        self._session_title,
+                        self._lines,
+                    )
         except Exception as exc:
             logger.debug("Loopback chunk transcription skipped: %s", exc)
 
