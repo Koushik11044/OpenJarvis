@@ -1202,6 +1202,58 @@ async def test_wave3_brain_mcp_pruner_and_sandbox(
     assert ":free" in DualGearEngine._resolve_openrouter_model("")
 
 
+def test_wave4_hands_cli_extractors_and_mcp_config(tmp_path: Path) -> None:
+    """Verify Wave 4: rg codebase search, markitdown/trafilatura extractors, Windows MCP resolution & mcp_servers.json."""
+    import json
+    from pathlib import Path as _Path
+
+    from openjarvis.win32_hands.config import MCP_CONFIG_PATH
+    from openjarvis.win32_hands.dev_workflow import register_dev_tools
+    from openjarvis.win32_hands.documents import extract_document_text
+    from openjarvis.win32_hands.mcp_bridge import _build_mcp_env
+    from openjarvis.win32_hands.permissions import ToolRegistry
+    from openjarvis.win32_hands.web_info import _extract_readable_html
+
+    # 1. search_codebase uses ripgrep fast path when installed
+    sample_py = tmp_path / "sample_code.py"
+    sample_py.write_text("def wave4_unique_symbol():\n    return 42\n", encoding="utf-8")
+    dreg = ToolRegistry()
+    register_dev_tools(dreg)
+    sc_out = dreg.get("search_codebase").handler(
+        query="wave4_unique_symbol", folder=str(tmp_path)
+    )
+    assert sc_out["ok"] is True and sc_out["count"] == 1
+    if _Path(r"E:\jarvis-stack\bin\rg.exe").exists():
+        assert sc_out.get("engine") == "ripgrep"
+
+    # 2. extract_document_text handles HTML via MarkItDown cleanly
+    sample_html = tmp_path / "notes.html"
+    sample_html.write_text(
+        "<html><body><h1>Wave Four Heading</h1><p>Structured content paragraph.</p></body></html>",
+        encoding="utf-8",
+    )
+    doc_out = extract_document_text(sample_html)
+    assert doc_out["ok"] is True and "Wave Four Heading" in doc_out["content"]
+
+    # 3. _extract_readable_html strips boilerplate & keeps article content
+    article_html = (
+        "<html><head><title>Doc</title><script>alert(1)</script></head>"
+        "<body><nav>Home | About</nav><article><p>Clean readable body text for JARVIS research tests.</p></article></body></html>"
+    )
+    cleaned = _extract_readable_html(article_html, max_chars=2000)
+    assert "Clean readable body text" in cleaned and "alert(1)" not in cleaned
+
+    # 4. mcp_servers.json contains disabled context7, scoped filesystem, and chrome_devtools
+    assert MCP_CONFIG_PATH.exists()
+    mcp_json = json.loads(MCP_CONFIG_PATH.read_text(encoding="utf-8"))
+    servers = mcp_json.get("mcpServers") or {}
+    for srv_key in ("context7", "filesystem", "chrome_devtools"):
+        assert srv_key in servers
+        assert servers[srv_key].get("disabled") is True
+    assert "JARVIS" in " ".join(servers["filesystem"].get("args") or [])
+    assert isinstance(_build_mcp_env({}), dict)
+
+
 
 
 

@@ -167,6 +167,19 @@ def resolve_user_file(raw_path: str) -> Path | None:
     return None
 
 
+_RICH_MARKITDOWN_EXTS = frozenset({".pptx", ".xlsx", ".xls", ".html", ".htm", ".epub", ".rtf"})
+
+
+def _extract_with_markitdown(file_path: Path) -> str:
+    try:
+        from markitdown import MarkItDown
+
+        res = MarkItDown().convert(str(file_path))
+        return (getattr(res, "text_content", "") or "").strip()
+    except Exception:
+        return ""
+
+
 def extract_document_text(
     file_path: Path,
     *,
@@ -188,6 +201,8 @@ def extract_document_text(
             if page_txt:
                 chunks.append(f"--- Page {idx + 1} ---\n{page_txt}")
         joined = "\n\n".join(chunks)[:max_chars]
+        if not joined:
+            joined = _extract_with_markitdown(file_path)[:max_chars]
         return {
             "ok": True,
             "path": str(file_path),
@@ -211,6 +226,8 @@ def extract_document_text(
             if texts:
                 paragraphs.append("".join(texts))
         joined = "\n".join(paragraphs)[:max_chars]
+        if not joined:
+            joined = _extract_with_markitdown(file_path)[:max_chars]
         return {
             "ok": True,
             "path": str(file_path),
@@ -218,6 +235,17 @@ def extract_document_text(
             "paragraphs": len(paragraphs),
             "content": joined,
         }
+
+    if ext in _RICH_MARKITDOWN_EXTS:
+        md_text = _extract_with_markitdown(file_path)
+        if md_text:
+            return {
+                "ok": True,
+                "path": str(file_path),
+                "format": ext.lstrip(".") or "document",
+                "total_chars": len(md_text),
+                "content": md_text[:max_chars],
+            }
 
     raw_text = file_path.read_text(encoding="utf-8", errors="replace")
     return {

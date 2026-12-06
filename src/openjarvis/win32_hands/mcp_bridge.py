@@ -7,6 +7,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import shutil
 from typing import Any
 
 from openjarvis.mcp.client import MCPClient
@@ -63,7 +64,8 @@ def _build_mcp_env(spec: dict[str, Any]) -> dict[str, str]:
 async def _stdio_mcp_exchange(
     spec: dict[str, Any], method: str, params: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    cmd = str(spec.get("command") or "").strip()
+    cmd_raw = str(spec.get("command") or "").strip()
+    cmd = shutil.which(cmd_raw) or cmd_raw if cmd_raw else ""
     args = [str(a) for a in (spec.get("args") or [])]
     if not cmd:
         raise ValueError("MCP server missing 'command'")
@@ -129,10 +131,11 @@ class McpBridgeManager:
         for srv_name, spec in servers.items():
             if not isinstance(spec, dict) or spec.get("disabled"):
                 continue
-            cmd = str(spec.get("command") or "").strip()
-            if not cmd:
+            cmd_raw = str(spec.get("command") or "").strip()
+            if not cmd_raw:
                 errors[srv_name] = "MCP server missing 'command'"
                 continue
+            cmd = shutil.which(cmd_raw) or cmd_raw
             args = [str(a) for a in (spec.get("args") or [])]
             safe_env = _build_mcp_env(spec)
             safe_srv = re.sub(r"[^a-z0-9_]", "_", srv_name.lower())

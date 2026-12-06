@@ -193,15 +193,31 @@ async def search_ddg_items(query: str, limit: int = 5) -> list[dict[str, str]]:
     return await asyncio.to_thread(_search_ddg_sync, query, limit)
 
 
+def _extract_readable_html(html_text: str, max_chars: int = 8000) -> str:
+    raw_html = html_text or ""
+    if raw_html.strip():
+        try:
+            import trafilatura
+
+            extracted = trafilatura.extract(
+                raw_html, include_comments=False, include_tables=True
+            )
+            if extracted and extracted.strip():
+                return re.sub(r"\s+", " ", extracted).strip()[:max_chars]
+        except Exception:
+            pass
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside"]):
+        tag.decompose()
+    return re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:max_chars]
+
+
 async def _fetch_clean_excerpt(client: httpx.AsyncClient, hit: dict[str, str], max_chars: int = 2000) -> dict[str, str]:
     url = hit.get("url", "")
     try:
         resp = await client.get(url, timeout=7.5)
         resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside"]):
-            tag.decompose()
-        prose = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:max_chars]
+        prose = _extract_readable_html(resp.text, max_chars=max_chars)
         return {"title": hit.get("title", ""), "url": url, "excerpt": prose or hit.get("snippet", "")}
     except Exception:
         return {"title": hit.get("title", ""), "url": url, "excerpt": hit.get("snippet", "")}
@@ -281,11 +297,9 @@ def register_web_tools(registry: ToolRegistry) -> None:
             resp.raise_for_status()
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside"]):
-            tag.decompose()
         title = soup.title.get_text(strip=True) if soup.title else url
-        text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
-        return {"url": url, "title": title, "content": text[:8000]}
+        text = _extract_readable_html(resp.text, max_chars=8000)
+        return {"url": url, "title": title, "content": text}
 
     @registry.register(
         name="get_weather",

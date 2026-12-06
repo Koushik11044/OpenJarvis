@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
@@ -71,6 +72,44 @@ def parse_caption_xml(xml_text: str, max_chars: int = 16000) -> str:
     return "\n".join(lines)[:max_chars]
 
 
+def _ytdlp_fallback_meta(watch_url: str) -> dict[str, Any]:
+    try:
+        import yt_dlp
+
+        opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(watch_url, download=False) or {}
+        if not isinstance(info, dict):
+            return {}
+        cap_url = ""
+        for bucket_key in ("subtitles", "automatic_captions"):
+            tracks = info.get(bucket_key) or {}
+            if not isinstance(tracks, dict) or not tracks:
+                continue
+            lang = next((k for k in tracks if str(k).startswith("en")), next(iter(tracks)))
+            for fmt in tracks.get(lang) or []:
+                if isinstance(fmt, dict) and fmt.get("ext") in ("srv1", "ttml", "xml") and fmt.get("url"):
+                    cap_url = str(fmt["url"])
+                    break
+            if cap_url:
+                break
+        return {
+            "title": str(info.get("title") or ""),
+            "author": str(info.get("uploader") or info.get("channel") or ""),
+            "length_sec": int(info.get("duration") or 0),
+            "description": str(info.get("description") or "")[:2500],
+            "cap_url": cap_url,
+        }
+    except Exception:
+        return {}
+
+
 async def fetch_youtube_transcript_and_meta(
     video_id: str, max_chars: int = 16000
 ) -> dict[str, Any]:
@@ -118,6 +157,22 @@ async def fetch_youtube_transcript_and_meta(
                         transcript_text = parse_caption_xml(cap_resp.text, max_chars=max_chars)
                     except Exception as exc:
                         logger.debug("Caption XML parse fallback: %s", exc)
+
+        if not transcript_text:
+            fb = await asyncio.to_thread(_ytdlp_fallback_meta, watch_url)
+            if fb:
+                title = title or fb.get("title", "")
+                author = author or fb.get("author", "")
+                length_sec = length_sec or int(fb.get("length_sec") or 0)
+                short_desc = short_desc or fb.get("description", "")
+                if fb.get("cap_url"):
+                    try:
+                        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as fb_client:
+                            cap_resp = await fb_client.get(fb["cap_url"])
+                        if cap_resp.status_code == 200 and cap_resp.text.strip().startswith("<"):
+                            transcript_text = parse_caption_xml(cap_resp.text, max_chars=max_chars)
+                    except Exception:
+                        pass
 
         return {
             "ok": True,

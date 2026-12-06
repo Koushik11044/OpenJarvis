@@ -429,6 +429,12 @@ def create_jarvis_app(
         proactive.stop()
         await brave.close()
         mcp_manager.close_all()
+        try:
+            from openjarvis.tools.browser import _session as _pw_session
+
+            _pw_session.close()
+        except Exception:
+            pass
         for t in list(getattr(app.state, "_bg_tasks", ())):
             t.cancel()
         try:

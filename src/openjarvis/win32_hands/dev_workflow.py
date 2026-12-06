@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 from openjarvis.win32_hands.cli_compressor import run_compressed_cli
@@ -120,6 +121,82 @@ def register_dev_tools(registry: ToolRegistry) -> None:
         root = Path(folder).expanduser().resolve()
         if not root.exists():
             return {"ok": False, "error": f"Folder not found: {root}"}
+
+        rg_bin = shutil.which("rg") or (
+            r"E:\jarvis-stack\bin\rg.exe"
+            if Path(r"E:\jarvis-stack\bin\rg.exe").exists()
+            else None
+        )
+        if rg_bin:
+            rg_cmd = [
+                rg_bin,
+                "--line-number",
+                "--no-heading",
+                "--color",
+                "never",
+                "--ignore-case",
+                "--fixed-strings",
+                "--max-filesize",
+                "1500K",
+                "--max-count",
+                "5",
+                "-g",
+                "!.git",
+                "-g",
+                "!.venv",
+                "-g",
+                "!venv",
+                "-g",
+                "!node_modules",
+                "-g",
+                "!browser-profile",
+            ]
+            if file_pattern:
+                rg_cmd.extend(["--glob", file_pattern])
+            rg_cmd.extend(["--", query, str(root)])
+            creationflags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if sys.platform == "win32"
+                else 0
+            )
+            try:
+                proc = subprocess.run(
+                    rg_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    creationflags=creationflags,
+                )
+                if proc.returncode in (0, 1):
+                    rg_hits: list[dict[str, Any]] = []
+                    for row in (proc.stdout or "").splitlines():
+                        parts = row.split(":", 2)
+                        # On Windows paths start with drive letter e.g. C:\foo\bar.py:12:text
+                        if len(row) >= 3 and row[1] == ":":
+                            parts = row.split(":", 3)
+                            if len(parts) == 4:
+                                f_str = f"{parts[0]}:{parts[1]}"
+                                l_str, txt_str = parts[2], parts[3]
+                            else:
+                                continue
+                        elif len(parts) == 3:
+                            f_str, l_str, txt_str = parts
+                        else:
+                            continue
+                        try:
+                            lnum = int(l_str)
+                        except ValueError:
+                            continue
+                        rg_hits.append(
+                            {"file": f_str, "line": lnum, "snippet": txt_str.strip()[:180]}
+                        )
+                        if len(rg_hits) >= 30:
+                            break
+                    return {"ok": True, "count": len(rg_hits), "matches": rg_hits, "engine": "ripgrep"}
+            except Exception:
+                pass
 
         needle = query.lower()
         hits: list[dict[str, Any]] = []
