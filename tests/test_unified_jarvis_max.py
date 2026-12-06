@@ -1381,6 +1381,50 @@ async def test_wave5_voice_hybrid_rag_and_ntfy(
     assert "AIzaSy123456" not in sent_payloads[0]["body"]
 
 
+def test_wave6_ambient_sleep_config_and_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 6: AMBIENT_SLEEP_SECONDS config defaults, bounds, and HUD API routes."""
+    from starlette.testclient import TestClient
+
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.server.hud_app import create_jarvis_app
+    from openjarvis.win32_hands.config import JarvisConfig
+
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "wave6-secret")
+    cfg = JarvisConfig(gemini_api_key="", groq_api_key="")
+    assert cfg.runtime.ambient_sleep_seconds == 13.5
+
+    store = UnifiedDesktopStore(db_path=tmp_path / "wave6.db")
+    try:
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        hdrs = {"Authorization": "Bearer wave6-secret"}
+        with TestClient(app) as client:
+            st = client.get("/api/state", headers=hdrs).json()
+            assert st["ambient_sleep_seconds"] == 13.5
+
+            rt = client.post(
+                "/api/runtime",
+                headers=hdrs,
+                json={"ambient_sleep_seconds": 300.0},
+            ).json()
+            assert rt["ambient_sleep_seconds"] == 120.0
+
+            monkeypatch.setattr(JarvisConfig, "save_env_updates", lambda self, upd: None)
+            saved = client.post(
+                "/api/settings",
+                headers=hdrs,
+                json={"updates": {"AMBIENT_SLEEP_SECONDS": "25.5"}},
+            ).json()
+            assert saved["ambient_sleep_seconds"] == 25.5
+    finally:
+        store.close()
+
+
 
 
 

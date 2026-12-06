@@ -73,6 +73,11 @@ class RuntimeSettings(BaseModel):
     ambient_autohide: bool = Field(
         default_factory=lambda: os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
     )
+    ambient_sleep_seconds: float = Field(
+        default_factory=lambda: max(
+            5.0, min(120.0, float(os.getenv("AMBIENT_SLEEP_SECONDS", "13.5")))
+        )
+    )
     obsidian_vault_path: str = Field(
         default_factory=lambda: os.getenv("OBSIDIAN_VAULT_PATH", "").strip()
     )
@@ -223,6 +228,12 @@ class JarvisConfig(BaseModel):
         self.runtime.hud_theme = os.getenv("HUD_THEME", "cyan").strip().lower() or "cyan"
         self.runtime.hold_key_enabled = os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
         self.runtime.ambient_autohide = os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
+        try:
+            self.runtime.ambient_sleep_seconds = max(
+                5.0, min(120.0, float(os.getenv("AMBIENT_SLEEP_SECONDS", "13.5")))
+            )
+        except ValueError:
+            self.runtime.ambient_sleep_seconds = 13.5
         self.runtime.obsidian_vault_path = os.getenv("OBSIDIAN_VAULT_PATH", "").strip()
         self.runtime.offline_mode = self.llm_provider in ("ollama", "local")
 
@@ -262,6 +273,7 @@ class JarvisConfig(BaseModel):
             "HUD_THEME",
             "HOLD_KEY_ENABLED",
             "AMBIENT_AUTOHIDE",
+            "AMBIENT_SLEEP_SECONDS",
             "OBSIDIAN_VAULT_PATH",
             "DEFAULT_BROWSER",
             "WAKE_CHIME_ENABLED",

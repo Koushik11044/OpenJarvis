@@ -132,6 +132,7 @@ class RuntimePatch(BaseModel):
     hud_theme: str | None = None
     hold_key_enabled: bool | None = None
     ambient_autohide: bool | None = None
+    ambient_sleep_seconds: float | None = None
     obsidian_vault_path: str | None = None
     agent_mode: str | None = None
     tts_provider: str | None = None
@@ -335,6 +336,7 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "ambient_autohide": cfg.runtime.ambient_autohide,
+            "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
             "live_copilot_active": st.gemini_live.is_active,
             "keep_awake_enabled": cfg.runtime.keep_awake_enabled,
@@ -545,6 +547,10 @@ def create_hud_bridge_router() -> APIRouter:
             cfg.runtime.hold_key_enabled = patch.hold_key_enabled
         if patch.ambient_autohide is not None:
             cfg.runtime.ambient_autohide = patch.ambient_autohide
+        if patch.ambient_sleep_seconds is not None:
+            cfg.runtime.ambient_sleep_seconds = max(
+                5.0, min(120.0, float(patch.ambient_sleep_seconds))
+            )
         if patch.obsidian_vault_path is not None:
             cfg.runtime.obsidian_vault_path = patch.obsidian_vault_path.strip()
         if patch.agent_mode is not None and hasattr(st.orchestrator, "set_agent_mode"):
@@ -591,6 +597,7 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "ambient_autohide": cfg.runtime.ambient_autohide,
+            "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
             "tts_provider": cfg.tts_provider,
@@ -717,6 +724,7 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "ambient_autohide": cfg.runtime.ambient_autohide,
+            "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
             "has_gemini_key": bool(cfg.gemini_api_key),
@@ -768,6 +776,13 @@ def create_hud_bridge_router() -> APIRouter:
                 cfg.runtime.ambient_autohide = (
                     str(payload.updates["AMBIENT_AUTOHIDE"]).lower() == "true"
                 )
+            if "AMBIENT_SLEEP_SECONDS" in payload.updates:
+                try:
+                    cfg.runtime.ambient_sleep_seconds = max(
+                        5.0, min(120.0, float(payload.updates["AMBIENT_SLEEP_SECONDS"]))
+                    )
+                except ValueError:
+                    pass
             if "OBSIDIAN_VAULT_PATH" in payload.updates:
                 cfg.runtime.obsidian_vault_path = str(
                     payload.updates["OBSIDIAN_VAULT_PATH"]
@@ -797,6 +812,7 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "ambient_autohide": cfg.runtime.ambient_autohide,
+            "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
             "wake_word_threshold": cfg.wake_word_threshold,
             "tts_rate": cfg.tts_rate,
