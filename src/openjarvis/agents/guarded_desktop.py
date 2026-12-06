@@ -49,11 +49,14 @@ _AUTO_VISION_RE = re.compile(
     re.I,
 )
 _ACTION_INTENT_RE = re.compile(
-    r"\b(?:open|launch|play|put\s+on|type|write|move\s+to|go\s+to|switch|click|press|fill|choose|select|scroll|close\s+tab|create\s+a?\s*file|merge|convert|not\s+typed|still\s+not|try\s+again|you\s+do|do\s+the|paste|login|sign\s+in|continue|finish|complete|poster)\b",
+    r"\b(?:open|launch|play|put\s+on|search|find|look\s+up|add\s+to|todo|to-do|remind|type|write|move\s+to|go\s+to|switch|click|press|fill|choose|select|scroll|close\s+tab|create\s+a?\s*file|merge|convert|not\s+done|not\s+typed|still\s+not|try\s+again|you\s+did\s+not|didn'?t|you\s+do|do\s+the|paste|login|sign\s+in|continue|finish|complete|poster)\b",
     re.I,
 )
 _FAKE_ACTION_CLAIM_RE = re.compile(
-    r"\b(?:opening|playing|typing|moving|switching|switched|clicking|filling|scrolling|closing|merging|converting|let\s+me\s+(?:focus|interact|type|open|switch|move|click)|doing\s+that\s+now)\b",
+    r"\b(?:opening|playing|typing|moving|switching|switched|clicking|filling|scrolling|closing|merging|converting|let\s+me\s+(?:focus|interact|type|open|switch|move|click)|doing\s+that\s+now)\b"
+    r"|i\s+(?:have|'ve)\s+(?:opened|typed|searched|clicked|launched|played|filled|added|created|navigated|switched|submitted|saved|sent|updated|closed)\b"
+    r"|\b(?:search\s+results?|page|tab|video|app|window)\s+(?:is|are)\s+now\s+(?:open|opened|displayed|playing|loaded|ready)\b"
+    r"|\bsuccessfully\s+(?:opened|typed|searched|clicked|added|navigated)\b",
     re.I,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"([.!?]+[\s\n]+|\n{2,})")
@@ -67,8 +70,8 @@ Core Operating Rules:
      * Call `list_windows`, `read_window` (UIA + WinRT OCR fallback, auto-launching closed apps), and `act_in_app` (`fill`, `click_text`, `choose`, `scroll`, `type`, `key`, `click_at`) in ONE turn!
      * Exact step syntax inside `act_in_app`: use `{"do": "click_text", "text": "..."}` and `{"do": "key", "key": "return"}`. If `chrome_tabs_and_page` doesn't see a second Chrome profile tab, operate that Chrome `window:<id>` directly via `read_window` + `act_in_app`.
      * NEVER use `run_python_task` when the user wants you to write/type/operate inside an app, and never stop after just opening a URL when asked to work inside it!
-   - Google Chrome tabs & web apps: `chrome_tabs_and_page` or headless `browser_navigate`/`browser_axtree`.
-   - Launching websites / YouTube Nth match: `smart_open_web_or_youtube` (preserve exact spoken phonetic words for songs).
+   - Interactive websites: `agent_browser` (`open` -> `snapshot` -> `fill`/`click @eN` -> `press Enter`, not pixel clicks) or `chrome_tabs_and_page`.
+   - YouTube & URLs: `smart_open_web_or_youtube` (`youtube_search` to show search results; `youtube` ONLY to play).
    - Screen Ink visual highlighting/cards: `point_or_draw_on_screen`, `clear_screen_annotations`; Set-of-Marks: `inspect_screen_set_of_marks`, `invoke_marked_element`; <60ms Offline OCR: `offline_screen_ocr`.
    - Second-Brain / Unified Knowledge SQL / Graph / Connectors: `index_second_brain`, `query_second_brain`, `knowledge_search`, `knowledge_sql`, `kg_query`, `digest_collect`.
    - Multi-Agent Parallel Swarm / Chained DAG Workflows / Code Patching: `run_parallel_subagents`, `run_chained_workflow`, `dispatch_coding_task`, `apply_patch`, `git_status`/`git_diff`.
@@ -178,6 +181,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self._turn_lock = asyncio.Lock()
         self._current_channel: str = "hud"
         self._interrupted = False
+        self._last_turn_tools: list[str] = []
 
     # -- OpenJarvis BaseAgent entrypoint ------------------------------------
 
@@ -329,6 +333,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             "list_windows",
             "read_window",
             "act_in_app",
+            "agent_browser",
             "chrome_tabs_and_page",
             "smart_open_web_or_youtube",
             "desktop_interact",
@@ -564,14 +569,17 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                         except Exception:
                             pass
 
-                recent = self.store.get_recent_messages(limit=10)
+                recent = self.store.get_recent_messages(limit=6)
                 prior = [m for m in recent if m["id"] != msg_id]
                 recent_ctx = "\n".join(str(m["content"]) for m in prior[-3:])
-                conversation: list[dict[str, Any]] = [
-                    {"role": m["role"], "content": m["content"]}
-                    for m in prior
-                    if m["role"] in ("user", "assistant")
-                ]
+                conversation: list[dict[str, Any]] = []
+                for m in prior:
+                    if m["role"] not in ("user", "assistant"):
+                        continue
+                    txt = str(m["content"])
+                    if m["role"] == "assistant" and len(txt) > 450:
+                        txt = txt[:450] + "..."
+                    conversation.append({"role": m["role"], "content": txt})
                 effective_prompt = (
                     f"{user_text}\n\n=== ATTACHED CONTENT ===\n{attachment_context}"
                     if attachment_context
@@ -584,7 +592,13 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 conversation.append(user_turn)
 
                 system_prompt = self._build_system_prompt(user_text, channel=channel)
-                tools = select_relevant_tools(user_text, self.registry, recent_context=recent_ctx)
+                tools = select_relevant_tools(
+                    user_text,
+                    self.registry,
+                    recent_context=recent_ctx,
+                    max_tools=10,
+                    prior_tools=self._last_turn_tools,
+                )
                 if image_bytes:
                     tools = [t for t in tools if t.name != "capture_screen"]
 
@@ -615,9 +629,8 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                             if not resp.tool_calls:
                                 candidate = resp.text or "Done, Sir."
                                 if (
-                                    step == 0
+                                    not used_tool_names
                                     and not anti_hallucination_retried
-                                    and _ACTION_INTENT_RE.search(user_text)
                                     and _FAKE_ACTION_CLAIM_RE.search(candidate)
                                 ):
                                     anti_hallucination_retried = True
@@ -718,6 +731,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     final_text = f"I ran into an issue while processing that request: {exc}"
 
         if used_tool_names:
+            self._last_turn_tools = list(dict.fromkeys(used_tool_names))[:6]
             record_episodic_takeaway(user_text, used_tool_names, self.store)
 
         if self._trace_store is not None:

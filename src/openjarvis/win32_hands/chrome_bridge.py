@@ -19,7 +19,6 @@ from openjarvis.win32_hands.browser import launch_in_browser
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     _find_window_by_query,
-    focus_and_paste_text,
     force_focus_hwnd,
     send_key_chord,
     switch_chrome_tab_via_shortcut,
@@ -235,16 +234,14 @@ def register_chrome_bridge_tools(
             return res
 
         if action == "type_in_tab":
-            if q_clean.lower() not in ("", "active", "current"):
-                await asyncio.to_thread(switch_chrome_tab_via_shortcut, q_clean, tracker)
-                await asyncio.sleep(0.25)
-            return await asyncio.to_thread(
-                focus_and_paste_text,
-                text_or_target,
-                tracker=tracker,
-                target_window="chrome",
-                press_enter=submit,
-            )
+            return {
+                "ok": False,
+                "extension_connected": False,
+                "error": (
+                    "Chrome Bridge extension is not connected (reload chrome://extensions and paste "
+                    "CHROME_BRIDGE_TOKEN). Use `agent_browser` or `smart_open_web_or_youtube(mode='youtube_search')` instead."
+                ),
+            }
 
         if action == "close_tab":
             def _close_chrome_tabs_fallback() -> dict[str, Any]:

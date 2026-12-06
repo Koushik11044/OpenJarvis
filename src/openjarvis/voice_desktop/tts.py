@@ -115,7 +115,12 @@ def _synthesize_winrt_wav_sync(text: str, *, voice_hint: str = "", rate: str = "
         reader.read_bytes(raw)
         return bytes(raw)
 
-    return asyncio.run(_run())
+    coro = _run()
+    try:
+        return asyncio.run(coro)
+    except BaseException:
+        coro.close()
+        raise
 
 
 class NeuralTTS:

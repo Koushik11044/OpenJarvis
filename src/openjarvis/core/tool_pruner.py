@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import re
 from typing import Any
 
@@ -18,6 +19,7 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "summarize_youtube_video",
             "find_and_open_local",
             "open_application",
+            "agent_browser",
             "browser_navigate",
             "browser_extract",
         ),
@@ -65,6 +67,7 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "browser_inspect_page",
             "browser_interact",
             "browser_submit_form",
+            "agent_browser",
             "browser_navigate",
             "browser_click",
             "browser_type",
@@ -393,6 +396,7 @@ def select_relevant_tools(
     recent_context: str = "",
     *,
     max_tools: int = 18,
+    prior_tools: Sequence[str] | None = None,
 ) -> list[Any]:
     """Return only relevant tools from `ToolRegistry` (cutting ~85% schema tokens while keeping follow-ups)."""
     all_registered = (
@@ -425,6 +429,22 @@ def select_relevant_tools(
                     chosen[name] = tool
                     bucket_hits[name] = bucket_hits.get(name, 0) + 1
 
+    prior_set: set[str] = set()
+    if prior_tools and (
+        len(q) <= 80
+        or _FOLLOWUP_CUE_RE.search(q)
+        or recent_context.rstrip().endswith("?")
+    ):
+        for pname in prior_tools:
+            ptool = (
+                registry.get(pname)
+                if hasattr(registry, "get")
+                else by_name.get(pname)
+            )
+            if ptool is not None:
+                prior_set.add(pname)
+                chosen[pname] = ptool
+
     scan_low = scan_text.lower()
     for tool in all_registered:
         desc = getattr(tool, "description", "")
@@ -444,6 +464,7 @@ def select_relevant_tools(
             "read_window",
             "act_in_app",
             "chrome_tabs_and_page",
+            "agent_browser",
             "desktop_interact",
             "smart_open_web_or_youtube",
             "find_and_open_local",
@@ -467,6 +488,7 @@ def select_relevant_tools(
                 bucket_hits.get(tool.name, 0) * 3
                 + len(q_tokens & name_words) * 5
                 + len(q_tokens & desc_words)
+                + (6 if tool.name in prior_set else 0)
             )
             scored.append((-score, idx, tool))
         scored.sort(key=lambda pair: (pair[0], pair[1]))

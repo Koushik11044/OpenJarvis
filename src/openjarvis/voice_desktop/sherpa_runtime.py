@@ -12,6 +12,7 @@ import wave
 import numpy as np
 
 _LOCK = threading.Lock()
+_VAD_INFER_LOCK = threading.Lock()
 _ASR_CACHE: Any | None = None
 _ASR_CHECKED_DIR: Path | None = None
 _TTS_CACHE: Any | None = None
@@ -142,12 +143,25 @@ def _get_silero_vad() -> Any | None:
 
 
 def is_speech_silero(pcm_float32: np.ndarray) -> bool | None:
-    """Optional Silero VAD check on a 16kHz mono float32 frame; returns None when unavailable."""
+    """Optional Silero VAD check on a 16kHz mono float32 frame (chunked to 512 samples); returns None when unavailable."""
     vad = _get_silero_vad()
     if vad is None:
         return None
     try:
-        return bool(vad.is_speech(np.asarray(pcm_float32, dtype=np.float32)))
+        arr = np.asarray(pcm_float32, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return False
+        with _VAD_INFER_LOCK:
+            if arr.size < 512:
+                win = np.zeros(512, dtype=np.float32)
+                win[: arr.size] = arr
+                return bool(vad.is_speech(win))
+            for idx in range(0, arr.size - 511, 512):
+                if vad.is_speech(arr[idx : idx + 512]):
+                    return True
+            if arr.size % 512 != 0:
+                return bool(vad.is_speech(arr[-512:]))
+            return False
     except Exception:
         return None
 

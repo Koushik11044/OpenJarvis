@@ -136,9 +136,10 @@ class GroqEngine(_OpenAICompatibleEngine):
                 url = f"{self._api_prefix}/chat/completions"
                 resp = self._client.post(url, json=payload)
                 if resp.status_code == 413:
-                    raise EngineConnectionError(
-                        f"groq payload too large for '{candidate}' ({resp.status_code}); shift to long-context engine"
+                    last_exc = EngineConnectionError(
+                        f"groq payload too large for '{candidate}' ({resp.status_code}); trying fallback"
                     )
+                    continue
                 if resp.status_code in (400, 404, 429):
                     body_low = resp.text.lower()
                     if resp.status_code == 429 or "tool_use_failed" in body_low:

@@ -34,6 +34,7 @@ from openjarvis.voice_desktop.listener import VoiceListener
 from openjarvis.voice_desktop.smart_trigger import SmartHoldTrigger
 from openjarvis.voice_desktop.stt import STTProvider
 from openjarvis.voice_desktop.tts import NeuralTTS
+from openjarvis.win32_hands.agent_browser_tool import register_agent_browser_tools
 from openjarvis.win32_hands.app_hands import register_app_hands_tools
 from openjarvis.win32_hands.browser import BraveController, register_browser_tools
 from openjarvis.win32_hands.bus import EventBus
@@ -217,6 +218,7 @@ def create_jarvis_app(
     register_productivity_tools(registry, store, config=desktop_config)
     register_ntfy_alert_tools(registry, desktop_config)
     register_browser_tools(registry, brave)
+    register_agent_browser_tools(registry, desktop_config)
     register_chrome_bridge_tools(registry, chrome_hub, window_tracker, desktop_config)
     register_youtube_intel_tools(registry, chrome_hub)
     register_clipboard_vault_tools(registry, store)

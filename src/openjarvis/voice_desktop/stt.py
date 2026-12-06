@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import threading
@@ -21,6 +22,34 @@ if TYPE_CHECKING:
 logger = logging.getLogger("jarvis.stt")
 _FW_LOCK = threading.Lock()
 _FW_CACHE: Any | None = None
+
+_PHANTOM_CAPTIONS_RE = re.compile(
+    r"(?:thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|subtitles\s+by|amara\.org|please\s+subscribe)",
+    re.I,
+)
+_SILENCE_HALLUCINATIONS = frozenset({"thank you", "thanks", "you", "bye", "okay"})
+
+
+def clean_stt_transcript(
+    text: str,
+    *,
+    wav_bytes: bytes = b"",
+    max_no_speech_prob: float = 0.0,
+) -> str:
+    """Filter Whisper silence hallucinations and noise artifacts while preserving real short replies."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    norm = re.sub(r"[\s.,!?;:\"'`~…-]+", " ", cleaned).strip().lower()
+    if not norm:
+        return ""
+    if _PHANTOM_CAPTIONS_RE.search(norm):
+        return ""
+    if norm in _SILENCE_HALLUCINATIONS and (
+        max_no_speech_prob >= 0.50 or (bool(wav_bytes) and len(wav_bytes) < 26000)
+    ):
+        return ""
+    return cleaned
 
 
 def _get_cached_faster_whisper() -> Any | None:
@@ -91,33 +120,48 @@ class STTProvider:
 
             if self.config.gemini_api_key:
                 try:
-                    return await self._transcribe_gemini(wav_bytes, mime_type=mime_type)
+                    gem_txt = await self._transcribe_gemini(wav_bytes, mime_type=mime_type)
+                    gem_clean = clean_stt_transcript(gem_txt, wav_bytes=wav_bytes)
+                    if gem_clean:
+                        return gem_clean
                 except Exception as exc:
                     logger.warning("Gemini audio STT failed: %s", exc)
 
             if self.config.openai_api_key:
                 try:
-                    return await self._transcribe_openai(
+                    oai_txt = await self._transcribe_openai(
                         wav_bytes, filename=filename, mime_type=mime_type
                     )
+                    oai_clean = clean_stt_transcript(oai_txt, wav_bytes=wav_bytes)
+                    if oai_clean:
+                        return oai_clean
                 except Exception as exc:
                     logger.warning("OpenAI STT failed: %s", exc)
 
         # OpenJarvis local Faster-Whisper offline engine (when offline or cloud keys unavailable)
         if mime_type == "audio/wav":
-            fw_txt = await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes)
+            fw_txt = clean_stt_transcript(
+                await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes),
+                wav_bytes=wav_bytes,
+            )
             if fw_txt:
                 return fw_txt
 
         # Local sherpa-onnx Moonshine CPU fallback (100% offline ONNX weights on E:\)
         if mime_type == "audio/wav":
-            sh_txt = await asyncio.to_thread(self._transcribe_sherpa, wav_bytes)
+            sh_txt = clean_stt_transcript(
+                await asyncio.to_thread(self._transcribe_sherpa, wav_bytes),
+                wav_bytes=wav_bytes,
+            )
             if sh_txt:
                 return sh_txt
 
         # Zero-Internet Survival Mode: built-in Windows .NET System.Speech offline recognizer
         if mime_type == "audio/wav":
-            offline_txt = await asyncio.to_thread(self._transcribe_windows_offline, wav_bytes)
+            offline_txt = clean_stt_transcript(
+                await asyncio.to_thread(self._transcribe_windows_offline, wav_bytes),
+                wav_bytes=wav_bytes,
+            )
             if offline_txt:
                 return offline_txt
 
@@ -153,12 +197,29 @@ class STTProvider:
             headers={"Authorization": f"Bearer {self.config.groq_api_key}"},
             data={
                 "model": "whisper-large-v3-turbo",
+                "language": "en",
+                "temperature": "0",
+                "response_format": "verbose_json",
                 "prompt": self._build_vocab_prompt(),
             },
             files={"file": (filename, wav_bytes, mime_type)},
         )
         resp.raise_for_status()
-        return (resp.json().get("text") or "").strip()
+        payload = resp.json()
+        segments = payload.get("segments") or []
+        probs = [
+            float(s.get("no_speech_prob", 0.0))
+            for s in segments
+            if isinstance(s, dict) and s.get("no_speech_prob") is not None
+        ]
+        if probs and min(probs) >= 0.65:
+            return ""
+        max_prob = max(probs) if probs else 0.0
+        return clean_stt_transcript(
+            payload.get("text") or "",
+            wav_bytes=wav_bytes,
+            max_no_speech_prob=max_prob,
+        )
 
     @staticmethod
     def _transcribe_windows_offline(wav_bytes: bytes) -> str:

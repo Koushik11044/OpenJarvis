@@ -30,7 +30,18 @@ class _BrowserSession:
                 "playwright not installed. Install with: uv sync --extra browser"
             )
         self._playwright = sync_playwright().start()
-        self._browser = self._playwright.chromium.launch(headless=True)
+        launch_kw: dict[str, Any] = {"headless": True}
+        for candidate in (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ):
+            if Path(candidate).exists():
+                launch_kw["executable_path"] = candidate
+                break
+        self._browser = self._playwright.chromium.launch(**launch_kw)
         self._page = self._browser.new_page()
 
     @property

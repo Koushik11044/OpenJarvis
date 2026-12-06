@@ -203,8 +203,9 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         description=(
             "Primary 1-step web & YouTube launcher (defaults to the user's real Google Chrome; pass browser='brave' "
             "or 'edge' ONLY if the user explicitly asks for Brave or Edge; 'google' means Google Chrome). "
-            "Modes: 'direct_url' opens a website/URL directly; 'youtube' finds & opens the best or Nth matching "
-            "YouTube video immediately; 'web_search_open' searches the web and opens the best/Nth matching page; "
+            "Modes: 'direct_url' opens a website/URL directly; 'youtube_search' opens YouTube search results for a query "
+            "WITHOUT auto-playing (use this whenever asked to search YouTube); 'youtube' finds & plays the #1 or Nth "
+            "YouTube video immediately (ONLY when asked to play); 'web_search_open' searches the web and opens a match; "
             "'google_search' opens a Google search results tab."
         ),
         parameters={
@@ -212,8 +213,8 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["direct_url", "youtube", "web_search_open", "google_search"],
-                    "description": "Action mode.",
+                    "enum": ["direct_url", "youtube", "youtube_search", "web_search_open", "google_search"],
+                    "description": "Action mode ('youtube_search' shows search results; 'youtube' plays a video).",
                 },
                 "query_or_url": {
                     "type": "string",
@@ -249,6 +250,11 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
             g_url = f"https://www.google.com/search?q={quote_plus(q)}"
             res = launch_in_browser(g_url, browser, cfg)
             return {**res, "mode": "google_search", "query": q}
+
+        if mode == "youtube_search":
+            search_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+            res = launch_in_browser(search_url, browser, cfg)
+            return {**res, "mode": "youtube_search", "status": "opened_search", "query": q}
 
         if mode == "youtube":
             videos = await resolve_youtube_videos(q, max_results=max(rank, 3))

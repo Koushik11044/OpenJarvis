@@ -26,6 +26,28 @@ _VK_MEDIA: dict[str, int] = {
     "volume_up": 0xAF,
 }
 
+_STACK_FD_PATH = Path(r"E:\jarvis-stack\bin\fd.exe")
+
+
+def _find_fd_binary() -> str | None:
+    """Locate `fd.exe` on `E:\\jarvis-stack\\bin` or `PATH`."""
+    if _STACK_FD_PATH.exists():
+        return str(_STACK_FD_PATH)
+    return shutil.which("fd")
+
+
+def _build_local_file_entry(fpath: Path) -> dict[str, Any] | None:
+    try:
+        st = fpath.stat()
+        return {
+            "path": str(fpath),
+            "size_kb": round(st.st_size / 1024, 1),
+            "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="minutes"),
+        }
+    except OSError:
+        return None
+
+
 _KNOWN_APPS: dict[str, str] = {
     "brave": r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
     "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -333,28 +355,62 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         needle = query.lower().strip()
         matches: list[dict[str, Any]] = []
         limit = max(1, min(50, max_results))
+        existing_roots = [r for r in roots if r.exists()]
 
-        for root in roots:
-            if not root.exists():
-                continue
+        fd_bin = _find_fd_binary() if needle and existing_roots else None
+        if fd_bin:
+            try:
+                cmd = [
+                    fd_bin,
+                    "--type",
+                    "f",
+                    "--ignore-case",
+                    "--fixed-strings",
+                    "--max-results",
+                    str(limit),
+                    "--exclude",
+                    ".git",
+                    "--exclude",
+                    "node_modules",
+                    "--exclude",
+                    ".venv",
+                    "--exclude",
+                    "__pycache__",
+                    "--",
+                    needle,
+                    *[str(r) for r in existing_roots],
+                ]
+                proc = subprocess.run(  # noqa: S603
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+                if proc.returncode in (0, 1):
+                    for line in (proc.stdout or "").splitlines():
+                        p_str = line.strip()
+                        if not p_str:
+                            continue
+                        entry = _build_local_file_entry(Path(p_str))
+                        if entry is not None:
+                            matches.append(entry)
+                        if len(matches) >= limit:
+                            break
+                    return {"count": len(matches), "files": matches}
+            except Exception:
+                matches.clear()
+
+        for root in existing_roots:
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
                 for fname in filenames:
                     if needle in fname.lower():
-                        fpath = Path(dirpath) / fname
-                        try:
-                            st = fpath.stat()
-                            matches.append(
-                                {
-                                    "path": str(fpath),
-                                    "size_kb": round(st.st_size / 1024, 1),
-                                    "modified": datetime.fromtimestamp(st.st_mtime).isoformat(
-                                        timespec="minutes"
-                                    ),
-                                }
-                            )
-                        except OSError:
-                            continue
+                        entry = _build_local_file_entry(Path(dirpath) / fname)
+                        if entry is not None:
+                            matches.append(entry)
                         if len(matches) >= limit:
                             return {"count": len(matches), "files": matches}
 

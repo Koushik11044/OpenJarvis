@@ -451,11 +451,25 @@ class VoiceListener:
                     self._loop,
                 )
 
-                if rms >= speech_rms_threshold:
+                try:
+                    from openjarvis.voice_desktop.sherpa_runtime import is_speech_silero
+
+                    silero_speech = is_speech_silero(chunk.astype(np.float32) / 32768.0)
+                except Exception:
+                    silero_speech = None
+
+                if silero_speech is True:
+                    is_voiced = rms >= max(10.0, noise_floor * 0.85)
+                elif silero_speech is False:
+                    is_voiced = rms >= (speech_rms_threshold * 1.8)
+                else:
+                    is_voiced = rms >= speech_rms_threshold
+
+                if is_voiced:
                     if not speech_detected:
                         voiced_frames += 1
                         rolling_lead.append(chunk)
-                        if voiced_frames >= 1:
+                        if voiced_frames >= 2:
                             speech_detected = True
                             frames.extend(rolling_lead)
                             rolling_lead.clear()

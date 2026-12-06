@@ -1425,6 +1425,211 @@ def test_wave6_ambient_sleep_config_and_api(
         store.close()
 
 
+def test_live_reliability_repos_and_voice_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify wired repos (Silero VAD, agent-browser, fd) & live session bugfixes."""
+    import asyncio
+    import numpy as np
+
+    from openjarvis.agents.guarded_desktop import GuardedDesktopOrchestrator
+    from openjarvis.core.tool_pruner import (
+        all_pruner_bucket_tool_names,
+        select_relevant_tools,
+    )
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.server.hud_app import create_jarvis_app
+    from openjarvis.voice_desktop.sherpa_runtime import (
+        is_sherpa_available,
+        is_speech_silero,
+    )
+    from openjarvis.voice_desktop.stt import STTProvider, clean_stt_transcript
+    from openjarvis.win32_hands.agent_browser_tool import find_agent_browser_binary
+    import openjarvis.win32_hands.browser as browser_mod
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.llm_compat import LLMResponse, ToolCallRequest
+    from openjarvis.win32_hands.permissions import ToolRegistry
+    from openjarvis.win32_hands.windows_os import _find_fd_binary, register_windows_tools
+
+    # 1. Silero VAD handles 1280-sample frames via 512-sample chunking without aborting
+    avail = is_sherpa_available()
+    frame_1280 = np.zeros(1280, dtype=np.float32)
+    silero_res = is_speech_silero(frame_1280)
+    if avail.get("silero_vad"):
+        assert silero_res is False
+    else:
+        assert silero_res is None
+
+    # 2. STT hallucination filter & Groq language='en' + verbose_json gating
+    assert clean_stt_transcript("Thanks for watching!") == ""
+    assert clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 1000) == ""
+    assert (
+        clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 32000, max_no_speech_prob=0.8)
+        == ""
+    )
+    assert (
+        clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 32000, max_no_speech_prob=0.1)
+        == "Thank you."
+    )
+    assert clean_stt_transcript("Open notepad.") == "Open notepad."
+
+    captured_groq: list[dict] = []
+
+    class _FakeSTTResp:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeSTTClient:
+        def __init__(self, payload: dict) -> None:
+            self._payload = payload
+
+        async def post(self, url: str, *, headers=None, data=None, files=None):
+            captured_groq.append(dict(data or {}))
+            return _FakeSTTResp(self._payload)
+
+    stt = STTProvider(
+        JarvisConfig(llm_provider="groq", groq_api_key="gsk-test", gemini_api_key="")
+    )
+    monkeypatch.setattr(
+        stt,
+        "_get_http",
+        lambda: _FakeSTTClient(
+            {
+                "text": "Thank you.",
+                "segments": [{"no_speech_prob": 0.92}],
+            }
+        ),
+    )
+    assert asyncio.run(stt.transcribe_wav(b"\x00" * 32000)) == ""
+    assert captured_groq[0]["language"] == "en"
+    assert captured_groq[0]["temperature"] == "0"
+    assert captured_groq[0]["response_format"] == "verbose_json"
+
+    # 3. fd.exe fast local file search on tmp_path
+    sample_dir = tmp_path / "fd_probe"
+    sample_dir.mkdir()
+    target_doc = sample_dir / "sram_verify_notes.md"
+    target_doc.write_text("# Notes", encoding="utf-8")
+    wreg = ToolRegistry()
+    register_windows_tools(wreg)
+    if _find_fd_binary():
+        fd_res = wreg.get("search_local_files").handler(
+            query="sram_verify", folder=str(sample_dir), max_results=10
+        )
+        assert fd_res["count"] == 1
+        assert fd_res["files"][0]["path"].endswith("sram_verify_notes.md")
+
+    # 4. agent-browser registration, 1:1 parity, risky click gate, youtube_search & Chrome bridge fix
+    assert find_agent_browser_binary() is not None
+    store = UnifiedDesktopStore(db_path=tmp_path / "live_rel.db")
+    try:
+        app = create_jarvis_app(
+            custom_config=JarvisConfig(gemini_api_key="", groq_api_key=""),
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        reg = app.state.registry
+        ab_tool = reg.get("agent_browser")
+        assert ab_tool is not None
+        assert "agent_browser" in all_pruner_bucket_tool_names()
+
+        risky = asyncio.run(ab_tool.handler(action="click", target="Confirm Payment"))
+        assert risky["ok"] is False and risky["requires_confirmation"] is True
+
+        launched_urls: list[str] = []
+        monkeypatch.setattr(
+            browser_mod,
+            "launch_in_browser",
+            lambda url, browser, cfg: launched_urls.append(url)
+            or {"ok": True, "url": url, "browser": "chrome"},
+        )
+        yt_search = asyncio.run(
+            reg.get("smart_open_web_or_youtube").handler(
+                mode="youtube_search", query_or_url="antigravity"
+            )
+        )
+        assert yt_search["ok"] is True
+        assert yt_search["mode"] == "youtube_search"
+        assert "youtube.com/results?search_query=antigravity" in launched_urls[0]
+
+        disconnected = asyncio.run(
+            reg.get("chrome_tabs_and_page").handler(
+                action="type_in_tab", tab_query="youtube", text_or_target="antigravity"
+            )
+        )
+        assert disconnected["ok"] is False
+        assert disconnected["extension_connected"] is False
+
+        # 5. prior_tools preserves manage_todos on ambiguous follow-up ('submit a report, review report')
+        pruned_followup = select_relevant_tools(
+            "I need to submit a report, review report.",
+            reg,
+            recent_context="Your to-do list is currently empty, Sir. Would you like to add anything?",
+            max_tools=10,
+            prior_tools=["manage_todos"],
+        )
+        assert any(t.name == "manage_todos" for t in pruned_followup)
+
+        # 6. Anti-hallucination catches past-tense claims when 0 tools executed
+        seen_calls: list[list[dict]] = []
+
+        class _FakeLLM:
+            def active_provider_name(self) -> str:
+                return "fake"
+
+            def _sync_env_and_engine(self):
+                return None
+
+            async def complete(
+                self, *, system_prompt: str, conversation: list[dict], tools=None
+            ):
+                seen_calls.append(list(conversation))
+                if len(seen_calls) == 1:
+                    return LLMResponse(
+                        text='I have opened YouTube and searched for "antigravity".',
+                        tool_calls=[],
+                    )
+                if len(seen_calls) == 2:
+                    return LLMResponse(
+                        text="",
+                        tool_calls=[
+                            ToolCallRequest(
+                                call_id="c1",
+                                name="smart_open_web_or_youtube",
+                                args={
+                                    "mode": "youtube_search",
+                                    "query_or_url": "antigravity",
+                                },
+                            )
+                        ],
+                    )
+                return LLMResponse(
+                    text="Opened YouTube search for antigravity, Sir.", tool_calls=[]
+                )
+
+        orch = GuardedDesktopOrchestrator(
+            config=JarvisConfig(gemini_api_key="", groq_api_key=""),
+            store=store,
+            registry=reg,
+            llm=_FakeLLM(),
+        )
+        reply = asyncio.run(
+            orch.handle_user_input("search youtube for antigravity", speak_reply=False)
+        )
+        assert len(seen_calls) == 3
+        assert any("results?search_query=antigravity" in u for u in launched_urls)
+        assert "antigravity" in reply.lower()
+        assert "smart_open_web_or_youtube" in orch._last_turn_tools
+    finally:
+        store.close()
+
+
 
 
 
