@@ -10,12 +10,13 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import is_dataclass, replace as _dc_replace
 from typing import Any, Dict, List
 
 import httpx
 
 from openjarvis.core.registry import EngineRegistry
-from openjarvis.core.types import Message
+from openjarvis.core.types import Message, Role
 from openjarvis.engine._base import EngineConnectionError, InferenceEngine
 from openjarvis.engine._stubs import StreamChunk
 from openjarvis.engine.cloud import CloudEngine
@@ -98,6 +99,157 @@ def _decode_image_b64(raw_b64: str) -> bytes:
 
 
 _THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
+
+
+def _compact_local_tools(tools: Any) -> Any:
+    """Trim verbose tool/parameter descriptions to cut local KV & prefill bloat while preserving schemas."""
+    if not isinstance(tools, list) or not tools:
+        return tools
+    compacted: list[Any] = []
+    for item in tools:
+        if not isinstance(item, dict):
+            compacted.append(item)
+            continue
+        item_copy = dict(item)
+        fn = item_copy.get("function")
+        if isinstance(fn, dict):
+            fn_copy = dict(fn)
+            desc = fn_copy.get("description")
+            if isinstance(desc, str) and len(desc) > 160:
+                fn_copy["description"] = desc[:157].rstrip() + "..."
+            params = fn_copy.get("parameters")
+            if isinstance(params, dict) and isinstance(params.get("properties"), dict):
+                params_copy = dict(params)
+                props_copy: dict[str, Any] = {}
+                for k, prop in params["properties"].items():
+                    if isinstance(prop, dict):
+                        p_copy = dict(prop)
+                        pdesc = p_copy.get("description")
+                        if isinstance(pdesc, str) and len(pdesc) > 80:
+                            p_copy["description"] = pdesc[:77].rstrip() + "..."
+                        props_copy[k] = p_copy
+                    else:
+                        props_copy[k] = prop
+                params_copy["properties"] = props_copy
+                fn_copy["parameters"] = params_copy
+            item_copy["function"] = fn_copy
+        compacted.append(item_copy)
+    return compacted
+
+
+def _msg_role(msg: Any) -> str:
+    raw = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", "")
+    return str(getattr(raw, "value", raw) or "").lower()
+
+
+def _msg_content(msg: Any) -> str:
+    if isinstance(msg, dict):
+        return str(msg.get("content") or "")
+    return str(getattr(msg, "content", None) or "")
+
+
+def _with_msg_content(msg: Any, text: str) -> Any:
+    if isinstance(msg, dict):
+        return {**msg, "content": text}
+    if is_dataclass(msg):
+        return _dc_replace(msg, content=text)
+    return msg
+
+
+def _msg_chars(msg: Any) -> int:
+    tcalls = msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
+    tc_len = 0
+    if tcalls:
+        for tc in tcalls:
+            tc_len += len(str(tc)) + 40
+    return len(_msg_content(msg)) + tc_len + 24
+
+
+def _fit_messages_for_local(
+    messages: Sequence[Message] | Sequence[dict[str, Any]],
+    *,
+    tools: Any = None,
+    max_tokens: int | None = None,
+) -> list[Any]:
+    """Fit messages cleanly within `LOCAL_LLM_CTX_SIZE` without orphaning tool messages."""
+    raw_ctx = os.environ.get("LOCAL_LLM_CTX_SIZE", "8192").strip() or "8192"
+    try:
+        n_ctx = max(2048, int(raw_ctx))
+    except ValueError:
+        n_ctx = 8192
+    reserve = max(512, min(1536, int(max_tokens or 1024))) + 400
+    tool_tokens = 0
+    if tools:
+        try:
+            tool_tokens = len(json.dumps(tools, ensure_ascii=False, default=str)) // 3
+        except Exception:
+            tool_tokens = len(str(tools)) // 3
+    char_budget = max(2400, (n_ctx - reserve - tool_tokens) * 3)
+
+    msgs = list(messages)
+    if sum(_msg_chars(m) for m in msgs) <= char_budget:
+        return msgs
+
+    # Pass 1: compact verbose tool outputs (keep latest tool result larger than older ones)
+    tool_indices = [i for i, m in enumerate(msgs) if _msg_role(m) == Role.TOOL.value]
+    last_tool_idx = tool_indices[-1] if tool_indices else -1
+    suffix = "...[truncated for local ctx]"
+    latest_cap = max(800, min(3000, char_budget // 2))
+    for i in tool_indices:
+        cap = latest_cap if i == last_tool_idx else 500
+        txt = _msg_content(msgs[i])
+        if len(txt) > cap:
+            keep = max(100, cap - len(suffix))
+            msgs[i] = _with_msg_content(msgs[i], txt[:keep] + suffix)
+
+    if sum(_msg_chars(m) for m in msgs) <= char_budget:
+        return msgs
+
+    # Pass 2: preserve system message (capped) + trailing turns inside budget
+    has_sys = bool(msgs and _msg_role(msgs[0]) == Role.SYSTEM.value)
+    head: list[Any] = []
+    used = 0
+    if has_sys:
+        sys_msg = msgs[0]
+        sys_txt = _msg_content(sys_msg)
+        sys_cap = max(800, char_budget // 2)
+        if len(sys_txt) > sys_cap:
+            sys_msg = _with_msg_content(sys_msg, sys_txt[: sys_cap - len(suffix)] + suffix)
+        head = [sys_msg]
+        used = _msg_chars(sys_msg)
+
+    body = msgs[1:] if has_sys else msgs
+    if not body:
+        return head
+
+    start_idx = len(body)
+    for i in range(len(body) - 1, -1, -1):
+        c = _msg_chars(body[i])
+        if used + c > char_budget and start_idx < len(body):
+            break
+        used += c
+        start_idx = i
+
+    # Ensure tool message isn't separated from its preceding assistant tool_calls message
+    while start_idx > 0 and _msg_role(body[start_idx]) == Role.TOOL.value:
+        start_idx -= 1
+
+    # If still over budget after keeping at least final turn, trim oversized non-system messages
+    tail = body[start_idx:]
+    total_tail = sum(_msg_chars(m) for m in tail)
+    avail_tail = max(800, char_budget - used + total_tail)
+    if total_tail > avail_tail and tail:
+        per_cap = max(400, avail_tail // len(tail))
+        trimmed_tail: list[Any] = []
+        for m in tail:
+            txt = _msg_content(m)
+            if len(txt) > per_cap:
+                trimmed_tail.append(_with_msg_content(m, txt[: per_cap - len(suffix)] + suffix))
+            else:
+                trimmed_tail.append(m)
+        tail = trimmed_tail
+
+    return head + tail
 
 
 def _strip_think_tags(text: str) -> str:
@@ -601,12 +753,18 @@ class DualGearEngine(InferenceEngine):
                         raise EngineConnectionError(
                             "LOCAL_LLM_BASE_URL is empty. Configure a local OpenAI-compatible server URL in Settings."
                         )
+                    local_kw = {k: v for k, v in kwargs.items() if k != "num_ctx"}
+                    if "tools" in local_kw and local_kw["tools"] is not None:
+                        local_kw["tools"] = _compact_local_tools(local_kw["tools"])
+                    fitted_msgs = _fit_messages_for_local(
+                        messages, tools=local_kw.get("tools"), max_tokens=max_tokens
+                    )
                     res = self._local.generate(
-                        messages,
+                        fitted_msgs,
                         model=self._resolve_local_model(),
                         temperature=temperature,
                         max_tokens=max_tokens,
-                        **{k: v for k, v in kwargs.items() if k != "num_ctx"},
+                        **local_kw,
                     )
                     if isinstance(res, dict) and res.get("content"):
                         res["content"] = _strip_think_tags(str(res["content"]))
@@ -727,12 +885,18 @@ class DualGearEngine(InferenceEngine):
                             "LOCAL_LLM_BASE_URL is empty. Configure a local OpenAI-compatible server URL in Settings."
                         )
                     local_model = await asyncio.to_thread(self._resolve_local_model)
+                    local_kw = {k: v for k, v in kwargs.items() if k != "num_ctx"}
+                    if "tools" in local_kw and local_kw["tools"] is not None:
+                        local_kw["tools"] = _compact_local_tools(local_kw["tools"])
+                    fitted_msgs = _fit_messages_for_local(
+                        messages, tools=local_kw.get("tools"), max_tokens=max_tokens
+                    )
                     async for ch in self._local.stream_full(
-                        messages,
+                        fitted_msgs,
                         model=local_model,
                         temperature=temperature,
                         max_tokens=max_tokens,
-                        **{k: v for k, v in kwargs.items() if k != "num_ctx"},
+                        **local_kw,
                     ):
                         emitted = True
                         yield ch

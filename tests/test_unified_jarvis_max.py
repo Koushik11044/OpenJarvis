@@ -2294,6 +2294,70 @@ def test_chrome_profile_directory_override(
         store.close()
 
 
+def test_local_context_budget_and_tool_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_compact_local_tools` and `_fit_messages_for_local` prevent local ctx overflow."""
+    from openjarvis.engine.dual_gear import _compact_local_tools, _fit_messages_for_local
+
+    long_desc = "D" * 300
+    long_prop_desc = "P" * 200
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "mcp_windows_mcp_snapshot",
+                "description": long_desc,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "enum": ["fast", "full"],
+                            "description": long_prop_desc,
+                        }
+                    },
+                    "required": ["mode"],
+                },
+            },
+        }
+    ]
+    compacted = _compact_local_tools(tools)
+    assert len(compacted[0]["function"]["description"]) <= 160
+    assert len(compacted[0]["function"]["parameters"]["properties"]["mode"]["description"]) <= 80
+    assert compacted[0]["function"]["parameters"]["properties"]["mode"]["enum"] == ["fast", "full"]
+    assert compacted[0]["function"]["parameters"]["required"] == ["mode"]
+    assert len(tools[0]["function"]["description"]) == 300
+
+    monkeypatch.setenv("LOCAL_LLM_CTX_SIZE", "4096")
+    msgs = [
+        Message(role=Role.SYSTEM, content="S" * 1500),
+        Message(role=Role.USER, content="First turn " + ("U" * 5000)),
+        Message(
+            role=Role.ASSISTANT,
+            content="",
+            tool_calls=[ToolCall(id="tc_old", name="snapshot", arguments="{}")],
+        ),
+        Message(role=Role.TOOL, tool_call_id="tc_old", content="T" * 9000),
+        Message(role=Role.USER, content="Second turn: click Chrome profile"),
+        Message(
+            role=Role.ASSISTANT,
+            content="",
+            tool_calls=[ToolCall(id="tc_new", name="click", arguments="{}")],
+        ),
+        Message(role=Role.TOOL, tool_call_id="tc_new", content="L" * 9000),
+    ]
+    fitted = _fit_messages_for_local(msgs, tools=compacted, max_tokens=512)
+    total_chars = sum(len(m.text) for m in fitted)
+    assert total_chars < 9500
+    assert fitted[0].role == Role.SYSTEM
+    assert fitted[-1].role == Role.TOOL
+    assert fitted[-2].role == Role.ASSISTANT
+    for idx, m in enumerate(fitted):
+        if m.role == Role.TOOL:
+            assert idx > 0 and fitted[idx - 1].role == Role.ASSISTANT
+
+
 
 
 
