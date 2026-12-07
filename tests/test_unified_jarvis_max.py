@@ -2358,6 +2358,52 @@ def test_local_context_budget_and_tool_compaction(
             assert idx > 0 and fitted[idx - 1].role == Role.ASSISTANT
 
 
+def test_error_turns_excluded_from_llm_history(tmp_path: Path) -> None:
+    """Verify failed error turns are omitted from LLM prompt history on subsequent turns."""
+    import asyncio
+    from openjarvis.win32_hands.llm_compat import LLMResponse
+
+    cfg = JarvisConfig(llm_provider="groq", groq_api_key="gsk_test_fake_1234567890")
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "err_hist.db",
+        profile_path=tmp_path / "err_hist.md",
+    )
+    try:
+        store.add_message("user", "earlier clean question", channel="text")
+        store.add_message("assistant", "Earlier clean reply.", channel="text")
+        store.add_message("user", "open youtube", channel="text")
+        store.add_message(
+            "assistant",
+            "I ran into an issue while processing that request: HTTP 400 exceed_context_size_error",
+            channel="text",
+        )
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        orch = app.state.orchestrator
+        seen_conv: list[dict[str, Any]] = []
+
+        async def _fake_complete(**kwargs: Any) -> LLMResponse:
+            seen_conv.extend(kwargs.get("conversation") or [])
+            return LLMResponse(text="Clean reply, Sir.", tool_calls=[])
+
+        orch.llm.complete = _fake_complete  # type: ignore[method-assign]
+        reply = asyncio.run(
+            orch._run_turn("check active window", channel="text", speak_reply=False)
+        )
+        assert reply == "Clean reply, Sir."
+        contents = [str(m.get("content", "")) for m in seen_conv]
+        assert "earlier clean question" in contents
+        assert "Earlier clean reply." in contents
+        assert "check active window" in contents
+        assert "open youtube" not in contents
+        assert not any("I ran into an issue" in c for c in contents)
+    finally:
+        store.close()
+
+
 
 
 

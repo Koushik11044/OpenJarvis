@@ -670,15 +670,21 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
                 recent = self.store.get_recent_messages(limit=6)
                 prior = [m for m in recent if m["id"] != msg_id]
-                recent_ctx = "\n".join(str(m["content"]) for m in prior[-3:])
                 conversation: list[dict[str, Any]] = []
                 for m in prior:
                     if m["role"] not in ("user", "assistant"):
                         continue
                     txt = str(m["content"])
+                    if m["role"] == "assistant" and txt.startswith(
+                        "I ran into an issue while processing that request:"
+                    ):
+                        if conversation and conversation[-1]["role"] == "user":
+                            conversation.pop()
+                        continue
                     if m["role"] == "assistant" and len(txt) > 450:
                         txt = txt[:450] + "..."
                     conversation.append({"role": m["role"], "content": txt})
+                recent_ctx = "\n".join(str(m["content"]) for m in conversation[-3:])
                 effective_prompt = (
                     f"{user_text}\n\n=== ATTACHED CONTENT ===\n{attachment_context}"
                     if attachment_context
