@@ -23,7 +23,7 @@ logger = logging.getLogger("jarvis.gemini_live")
 _LIVE_MODEL_CANDIDATES = (
     "gemini-3.1-flash-live-preview",
     "gemini-2.5-flash-native-audio-latest",
-    "gemini-3.8-live",
+    "gemini-2.5-flash-native-audio-preview-09-2025",
 )
 
 
@@ -52,7 +52,7 @@ class GeminiLiveCopilot:
         self.bus = bus
         self._active = False
         self._task: asyncio.Task[None] | None = None
-        self._out_q: queue.Queue[bytes | None] = queue.Queue()
+        self._out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
         self._active_model = ""
 
     @property
@@ -114,48 +114,74 @@ class GeminiLiveCopilot:
             ),
         )
 
-        for model_id in _LIVE_MODEL_CANDIDATES:
-            if not self._active:
-                break
-            try:
-                async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
-                    self._active_model = model_id
-                    await self.bus.set_status(
-                        "listening",
-                        f"LIVE CO-PILOT ({model_id}) — Watching Screen & Mic",
-                        dnd=self.config.runtime.dnd_enabled,
-                        tts=self.config.runtime.tts_enabled,
-                        wake_word=self.config.runtime.wake_word_enabled,
-                    )
-                    play_thread = threading.Thread(
-                        target=self._speaker_worker, daemon=True, name="jarvis-live-spk"
-                    )
-                    play_thread.start()
-
-                    await asyncio.gather(
-                        self._stream_mic_loop(session),
-                        self._stream_screen_delta_loop(session),
-                        self._receive_loop(session),
-                    )
+        try:
+            for model_id in _LIVE_MODEL_CANDIDATES:
+                if not self._active:
                     break
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                logger.warning("Gemini Live model '%s' ended/failed (%s); trying next...", model_id, exc)
-                continue
+                session_q: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+                self._out_q = session_q
+                play_thread: threading.Thread | None = None
+                try:
+                    async with client.aio.live.connect(model=model_id, config=live_cfg) as session:
+                        self._active_model = model_id
+                        await self.bus.set_status(
+                            "listening",
+                            f"LIVE CO-PILOT ({model_id}) — Watching Screen & Mic",
+                            dnd=self.config.runtime.dnd_enabled,
+                            tts=self.config.runtime.tts_enabled,
+                            wake_word=self.config.runtime.wake_word_enabled,
+                        )
+                        play_thread = threading.Thread(
+                            target=self._speaker_worker,
+                            args=(session_q,),
+                            daemon=True,
+                            name="jarvis-live-spk",
+                        )
+                        play_thread.start()
 
-        self._active = False
-        self.config.runtime.live_copilot_active = False
-        self._out_q.put(None)
+                        await asyncio.gather(
+                            self._stream_mic_loop(session),
+                            self._stream_screen_delta_loop(session),
+                            self._receive_loop(session),
+                        )
+                        break
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    logger.warning("Gemini Live model '%s' ended/failed (%s); trying next...", model_id, exc)
+                    continue
+                finally:
+                    try:
+                        session_q.put_nowait(None)
+                    except queue.Full:
+                        pass
+                    if play_thread is not None and play_thread.is_alive():
+                        await asyncio.to_thread(play_thread.join, 1.5)
+        finally:
+            self._active = False
+            self.config.runtime.live_copilot_active = False
+            try:
+                self._out_q.put_nowait(None)
+            except queue.Full:
+                pass
+            await self.bus.emit("audio_level", source="mic", level=0.0)
+            await self.bus.set_status(
+                "idle",
+                "Ready",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
 
-    def _speaker_worker(self) -> None:
+    def _speaker_worker(self, out_q: queue.Queue[bytes | None] | None = None) -> None:
         import sounddevice as sd
 
+        q = out_q or self._out_q
         try:
             with sd.OutputStream(samplerate=24000, channels=1, dtype="int16") as out:
                 while self._active:
                     try:
-                        chunk = self._out_q.get(timeout=0.4)
+                        chunk = q.get(timeout=0.4)
                     except queue.Empty:
                         continue
                     if chunk is None:
@@ -173,26 +199,42 @@ class GeminiLiveCopilot:
         loop = asyncio.get_running_loop()
 
         def _mic_cb(indata: np.ndarray, _frames: int, _time: Any, _status: Any) -> None:
+            if not self._active or loop.is_closed():
+                return
             raw = indata[:, 0].copy().tobytes()
             rms = float(np.sqrt(np.mean(indata[:, 0].astype(np.float32) ** 2))) / 4500.0
-            loop.call_soon_threadsafe(
-                lambda: mic_q.put_nowait(raw) if not mic_q.full() else None
-            )
-            if rms > 0.06:
-                asyncio.run_coroutine_threadsafe(
-                    self.bus.emit("audio_level", level=min(1.0, rms)), loop
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: mic_q.put_nowait(raw) if not mic_q.full() else None
                 )
+                if rms > 0.06:
+                    asyncio.run_coroutine_threadsafe(
+                        self.bus.emit("audio_level", source="mic", level=min(1.0, rms)), loop
+                    )
+            except RuntimeError:
+                pass
 
         from google.genai import types
 
-        with sd.InputStream(
-            samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=_mic_cb
-        ):
-            while self._active:
-                pcm_bytes = await mic_q.get()
-                await session.send_realtime_input(
-                    audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
-                )
+        try:
+            with sd.InputStream(
+                samplerate=16000,
+                channels=1,
+                dtype="int16",
+                blocksize=1600,
+                device=self.config.mic_device_index,
+                callback=_mic_cb,
+            ):
+                while self._active:
+                    try:
+                        pcm_bytes = await asyncio.wait_for(mic_q.get(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    await session.send_realtime_input(
+                        audio=types.Blob(data=pcm_bytes, mime_type="audio/pcm;rate=16000")
+                    )
+        finally:
+            await self.bus.emit("audio_level", source="mic", level=0.0)
 
     async def _stream_screen_delta_loop(self, session: Any) -> None:
         from google.genai import types
@@ -222,7 +264,9 @@ class GeminiLiveCopilot:
 
     async def _receive_loop(self, session: Any) -> None:
         while self._active:
+            got_any = False
             async for resp in session.receive():
+                got_any = True
                 sc = getattr(resp, "server_content", None)
                 if sc is None:
                     continue
@@ -234,5 +278,10 @@ class GeminiLiveCopilot:
                     for part in mt.parts:
                         inline = getattr(part, "inline_data", None)
                         if inline and inline.data:
-                            self._out_q.put(inline.data)
-                            await self.bus.emit("audio_level", level=0.45)
+                            try:
+                                self._out_q.put_nowait(inline.data)
+                            except queue.Full:
+                                pass
+                            await self.bus.emit("audio_level", source="tts", level=0.45)
+            if not got_any:
+                break

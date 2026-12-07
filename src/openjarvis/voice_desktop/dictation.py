@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 from difflib import SequenceMatcher
 import logging
 from pathlib import Path
@@ -24,6 +25,7 @@ from openjarvis.voice_desktop.stt import STTProvider
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     focus_and_paste_text,
+    force_focus_hwnd,
     safe_copy_selection_sync,
 )
 from openjarvis.voice_desktop.audio_utils import (
@@ -36,7 +38,7 @@ from openjarvis.voice_desktop.audio_utils import (
 logger = logging.getLogger("jarvis.dictation")
 
 _FILLER_RE = re.compile(
-    r"(?:^|\b)(?:um+|uh+|erm+|hmm+|like,\s+you\s+know,)(?:\s*,?\s*)",
+    r"(?:^|\b)(?:(?:um+|uh+|erm+|hmm+)\b|like,\s+you\s+know,)(?:\s*,?\s*)",
     re.I,
 )
 _SELF_CORRECTION_RE = re.compile(
@@ -158,7 +160,7 @@ def heuristic_cleanup_dictation(
         term = str(entry.get("term") or "").strip()
         if len(term) >= 2:
             pat = re.compile(rf"\b{re.escape(term)}\b", re.I)
-            text = pat.sub(term, text)
+            text = pat.sub(lambda _: term, text)
 
     text = re.sub(r"\s{2,}", " ", text).strip(" ,")
     if text and text[0].islower():
@@ -286,12 +288,19 @@ class DictationController:
             logger.debug("Dictation LLM polish skipped, using fast heuristic: %s", exc)
             return cleaned
 
-    def _schedule_post_paste_autolearn(self, pasted_text: str) -> None:
+    def _schedule_post_paste_autolearn(self, pasted_text: str, *, target_hwnd: int = 0) -> None:
         if len(pasted_text) < 4 or len(pasted_text) > 600:
             return
 
         async def _check_later() -> None:
             await asyncio.sleep(6.0)
+            if target_hwnd:
+                try:
+                    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                    if fg and fg != target_hwnd:
+                        return
+                except Exception:
+                    pass
             after_val = await asyncio.to_thread(_read_focused_uia_value_sync)
             if not after_val or after_val == pasted_text:
                 return
@@ -341,9 +350,10 @@ class DictationController:
                 focus_and_paste_text,
                 polished,
                 tracker=self.tracker,
+                target_hwnd=target_hwnd,
                 press_enter=False,
             )
-            self._schedule_post_paste_autolearn(polished)
+            self._schedule_post_paste_autolearn(polished, target_hwnd=target_hwnd)
         return {"ok": True, "session_id": sid, "raw": raw_txt, "pasted": polished}
 
     async def paste_last_transcript(self) -> dict[str, Any]:
@@ -411,9 +421,12 @@ class DictationController:
 
         sample_rate = 16000
         block_size = 1280
+        local_frames: list[np.ndarray] = []
         heard_speech = False
         silent_blocks = 0
         noise_floor = 35.0
+        target_hwnd = self._target_hwnd
+        target_title = self._target_title
 
         try:
             with sd.InputStream(
@@ -426,11 +439,15 @@ class DictationController:
                 while self._recording and (time.monotonic() - self._started_at) < 45.0:
                     data, _ = stream.read(block_size)
                     chunk = data[:, 0].copy()
-                    self._frames.append(chunk)
+                    local_frames.append(chunk)
                     rms = frame_rms(chunk)
-                    if self._loop:
+                    if self._loop and not self._loop.is_closed():
                         asyncio.run_coroutine_threadsafe(
-                            self.bus.emit("audio_level", level=round(mic_meter_level(rms), 3)),
+                            self.bus.emit(
+                                "audio_level",
+                                source="mic",
+                                level=round(mic_meter_level(rms), 3),
+                            ),
                             self._loop,
                         )
                     if rms >= adaptive_speech_threshold(noise_floor):
@@ -441,20 +458,43 @@ class DictationController:
                         if silent_blocks >= 18:
                             break
                     else:
-                        noise_floor = noise_floor * 0.92 + min(rms, 90.0) * 0.08
+                        if rms >= 5.0:
+                            noise_floor = noise_floor * 0.92 + min(rms, 90.0) * 0.08
         except Exception as exc:
             logger.warning("Dictation mic stream error: %s", exc)
         finally:
             self._recording = False
             dur = max(0.2, time.monotonic() - self._started_at)
-            if self._loop:
-                asyncio.run_coroutine_threadsafe(self._finalize_and_paste(dur), self._loop)
+            if self._loop and not self._loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.bus.emit("audio_level", source="mic", level=0.0),
+                        self._loop,
+                    )
+                except RuntimeError:
+                    pass
+                asyncio.run_coroutine_threadsafe(
+                    self._finalize_and_paste(
+                        local_frames if heard_speech else [],
+                        dur,
+                        target_hwnd=target_hwnd,
+                        target_title=target_title,
+                    ),
+                    self._loop,
+                )
 
-    async def _finalize_and_paste(self, duration_sec: float) -> None:
+    async def _finalize_and_paste(
+        self,
+        frames: list[np.ndarray],
+        duration_sec: float,
+        *,
+        target_hwnd: int = 0,
+        target_title: str = "",
+    ) -> None:
         try:
-            if not self._frames:
+            if not frames:
                 return
-            wav_bytes = pcm16_to_wav(self._frames, sample_rate=16000, normalize=True)
+            wav_bytes = pcm16_to_wav(frames, sample_rate=16000, normalize=True)
 
             await self.bus.set_status(
                 "thinking",
@@ -465,8 +505,8 @@ class DictationController:
             )
             await self.process_wav_and_paste(
                 wav_bytes,
-                target_hwnd=self._target_hwnd,
-                target_title=self._target_title,
+                target_hwnd=target_hwnd or self._target_hwnd,
+                target_title=target_title or self._target_title,
                 duration_sec=duration_sec,
             )
         finally:
@@ -484,9 +524,21 @@ class DictationController:
         self.tracker._sample_once()
         target_hwnd = self.tracker.last_hwnd
         target_title = self.tracker.last_title
+        prev_clip = ""
+        try:
+            prev_clip = pyperclip.paste() or ""
+        except Exception:
+            prev_clip = ""
 
+        if target_hwnd:
+            await asyncio.to_thread(force_focus_hwnd, target_hwnd)
         selected = await asyncio.to_thread(safe_copy_selection_sync)
         if not selected:
+            if prev_clip:
+                try:
+                    pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
             return {"ok": False, "reason": "empty_selection"}
 
         await self.bus.set_status(
@@ -496,6 +548,7 @@ class DictationController:
             tts=self.config.runtime.tts_enabled,
             wake_word=self.config.runtime.wake_word_enabled,
         )
+        pasted_ok = False
         try:
             custom_rule = self.store.match_writing_context_for_window(target_title)
             extra = f" App-specific style rule: {custom_rule}" if custom_rule else ""
@@ -526,10 +579,18 @@ class DictationController:
                 focus_and_paste_text,
                 rewritten,
                 tracker=self.tracker,
+                target_hwnd=target_hwnd,
                 press_enter=False,
+                prev_clipboard=prev_clip,
             )
+            pasted_ok = True
             return {"ok": True, "original_chars": len(selected), "rewritten_chars": len(rewritten)}
         finally:
+            if not pasted_ok and prev_clip:
+                try:
+                    pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
             await self.bus.set_status(
                 "idle",
                 "Ready",

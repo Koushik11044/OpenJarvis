@@ -148,12 +148,14 @@ class SmartHoldTrigger:
         tracker: ExternalWindowTracker,
         dictation: DictationController,
         on_agent_command: Callable[[str], Coroutine[Any, Any, Any]],
+        on_barge_in: Callable[[], Coroutine[Any, Any, Any]] | None = None,
     ) -> None:
         self.config = config
         self.bus = bus
         self.tracker = tracker
         self.dictation = dictation
         self.on_agent_command = on_agent_command
+        self.on_barge_in = on_barge_in
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._poll_thread: threading.Thread | None = None
@@ -169,6 +171,7 @@ class SmartHoldTrigger:
 
         # Audio capture state
         self._capturing = False
+        self._capture_id = 0
         self._frames_lock = threading.Lock()
         self._frames: list[np.ndarray] = []
         self._cap_start = 0.0
@@ -277,9 +280,11 @@ class SmartHoldTrigger:
                     hot = self._key_down or self._capturing or (now - self._last_tap_up_time) < 0.5
                     sleep_s = 0.018 if hot else 0.045
                 else:
-                    if self._key_down:
+                    if self._key_down or self._capturing or self._hands_free_locked:
                         self._key_down = False
                         self._capturing = False
+                        self._hands_free_locked = False
+                        self._ignore_next_release = False
                     sleep_s = 0.25
             except Exception as exc:
                 logger.debug("Smart-trigger poll tick error: %s", exc)
@@ -289,20 +294,32 @@ class SmartHoldTrigger:
     def _begin_capture(self, hands_free: bool = False) -> None:
         if self._capturing:
             return
+        self._capture_id += 1
+        my_id = self._capture_id
         with self._frames_lock:
             self._frames = []
         self._cap_start = time.monotonic()
         self._capturing = True
         self._surface_ctx = {"is_editable": False, "has_selection": False}
         self._surface_ready.clear()
+        if self._loop is not None and self.on_barge_in is not None and not self._loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(self.on_barge_in(), self._loop)
+            except RuntimeError:
+                pass
 
         def _probe_surface() -> None:
             try:
                 self.tracker._sample_once()
-                self._target_hwnd = self.tracker.last_hwnd
-                self._target_title = self.tracker.last_title
-                self._surface_ctx = inspect_focused_surface_sync()
-                if self._loop and self._capturing and self._surface_ctx.get("is_editable"):
+                hwnd = self.tracker.last_hwnd
+                title = self.tracker.last_title
+                ctx = inspect_focused_surface_sync()
+                if self._capture_id != my_id:
+                    return
+                self._target_hwnd = hwnd
+                self._target_title = title
+                self._surface_ctx = ctx
+                if self._loop and self._capturing and ctx.get("is_editable"):
                     asyncio.run_coroutine_threadsafe(
                         self.bus.set_status(
                             "dictating",
@@ -316,17 +333,19 @@ class SmartHoldTrigger:
                         self._loop,
                     )
             finally:
-                self._surface_ready.set()
+                if self._capture_id == my_id:
+                    self._surface_ready.set()
 
         def _cap_worker() -> None:
             import sounddevice as sd
 
+            local_frames: list[np.ndarray] = []
             detail = (
                 "Hands-free active (tap Right Alt to finish)..."
                 if hands_free
                 else "Hold Right Alt & speak (release to finish)..."
             )
-            if self._loop and self._capturing:
+            if self._loop and self._capturing and self._capture_id == my_id:
                 asyncio.run_coroutine_threadsafe(
                     self.bus.set_status(
                         "listening",
@@ -338,8 +357,8 @@ class SmartHoldTrigger:
                     self._loop,
                 )
 
+            timed_out = False
             try:
-                # Open mic immediately (0ms delay) instead of blocking behind UIAutomation COM attach
                 with sd.InputStream(
                     samplerate=16000,
                     channels=1,
@@ -347,19 +366,59 @@ class SmartHoldTrigger:
                     blocksize=1280,
                     device=self.config.mic_device_index,
                 ) as stream:
-                    while self._capturing and (time.monotonic() - self._cap_start) < 60.0:
+                    tail_deadline: float | None = None
+                    while self._capture_id == my_id:
+                        now_loop = time.monotonic()
+                        if (now_loop - self._cap_start) >= 60.0:
+                            timed_out = True
+                            break
+                        if not self._capturing:
+                            if tail_deadline is None:
+                                tail_deadline = now_loop + 0.14
+                            elif now_loop >= tail_deadline:
+                                break
                         data, _ = stream.read(1280)
                         chunk = data[:, 0].copy()
+                        local_frames.append(chunk)
                         with self._frames_lock:
-                            self._frames.append(chunk)
+                            if self._capture_id == my_id:
+                                self._frames.append(chunk)
                         rms = frame_rms(chunk)
-                        if self._loop:
+                        if self._loop and not self._loop.is_closed():
                             asyncio.run_coroutine_threadsafe(
-                                self.bus.emit("audio_level", level=round(mic_meter_level(rms), 3)),
+                                self.bus.emit(
+                                    "audio_level",
+                                    source="mic",
+                                    level=round(mic_meter_level(rms), 3),
+                                ),
                                 self._loop,
                             )
             except Exception as exc:
                 logger.debug("Hold-to-talk mic error: %s", exc)
+            finally:
+                if self._loop and not self._loop.is_closed():
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            self.bus.emit("audio_level", source="mic", level=0.0),
+                            self._loop,
+                        )
+                    except RuntimeError:
+                        pass
+                if timed_out and self._capture_id == my_id:
+                    self._hands_free_locked = False
+                    self._capturing = False
+                    if self._loop and local_frames and not self._loop.is_closed():
+                        dur = max(0.2, time.monotonic() - self._cap_start)
+                        asyncio.run_coroutine_threadsafe(
+                            self._dispatch_audio(
+                                local_frames,
+                                dur,
+                                surface_ctx=dict(self._surface_ctx),
+                                target_hwnd=self._target_hwnd,
+                                target_title=self._target_title,
+                            ),
+                            self._loop,
+                        )
 
         if self._loop is not None:
             threading.Thread(target=_probe_surface, daemon=True, name="jarvis-smart-uia").start()
@@ -370,14 +429,23 @@ class SmartHoldTrigger:
             return
         self._capturing = False
         dur = max(0.2, time.monotonic() - self._cap_start)
+        # Wait briefly (up to 180ms) for _cap_worker's short release tail to land
+        time.sleep(0.16)
         with self._frames_lock:
             frames_copy = list(self._frames)
             self._frames = []
-        if self._loop and frames_copy:
+        if self._loop and frames_copy and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(
-                self._dispatch_audio(frames_copy, dur), self._loop
+                self._dispatch_audio(
+                    frames_copy,
+                    dur,
+                    surface_ctx=dict(self._surface_ctx),
+                    target_hwnd=self._target_hwnd,
+                    target_title=self._target_title,
+                ),
+                self._loop,
             )
-        elif self._loop:
+        elif self._loop and not self._loop.is_closed():
             asyncio.run_coroutine_threadsafe(
                 self.bus.set_status(
                     "idle",
@@ -389,10 +457,26 @@ class SmartHoldTrigger:
                 self._loop,
             )
 
-    async def _dispatch_audio(self, frames: list[np.ndarray], duration_sec: float) -> None:
+    async def _dispatch_audio(
+        self,
+        frames: list[np.ndarray],
+        duration_sec: float,
+        *,
+        surface_ctx: dict[str, Any] | None = None,
+        target_hwnd: int | None = None,
+        target_title: str | None = None,
+    ) -> None:
         try:
             pcm = np.concatenate(frames)
-            if pcm.size < 1600 or frame_rms(pcm) < 6.0:  # Ignore <100ms accidental tap or pure electrical silence
+            if pcm.size < 1600:
+                return
+            win = 1280
+            if pcm.size >= win:
+                blocks = pcm[: pcm.size - (pcm.size % win)].reshape(-1, win).astype(np.float32)
+                p92_rms = float(np.percentile(np.sqrt(np.mean(blocks * blocks, axis=1)), 92))
+            else:
+                p92_rms = frame_rms(pcm)
+            if p92_rms < 25.0:
                 return
             wav_bytes = pcm16_to_wav(pcm, sample_rate=16000, normalize=True)
 
@@ -405,14 +489,18 @@ class SmartHoldTrigger:
             )
 
             await asyncio.to_thread(self._surface_ready.wait, 0.35)
+            snap_ctx = surface_ctx if (surface_ctx and self._surface_ready.is_set()) else self._surface_ctx
+            snap_hwnd = self._target_hwnd if not target_hwnd else target_hwnd
+            snap_title = self._target_title if not target_title else target_title
+
             raw_txt = await self.dictation.stt.transcribe_wav(wav_bytes)
             if not raw_txt.strip():
                 return
 
             intent, payload_txt = classify_smart_voice_intent(
                 raw_txt,
-                is_editable=bool(self._surface_ctx.get("is_editable")),
-                has_selection=bool(self._surface_ctx.get("has_selection")),
+                is_editable=bool(snap_ctx.get("is_editable")),
+                has_selection=bool(snap_ctx.get("has_selection")),
             )
             if intent == "rewrite":
                 await self.bus.emit("voice_transcript", text=raw_txt)
@@ -420,8 +508,8 @@ class SmartHoldTrigger:
             elif intent == "dictate":
                 await self.dictation.process_wav_and_paste(
                     wav_bytes,
-                    target_hwnd=self._target_hwnd,
-                    target_title=self._target_title,
+                    target_hwnd=snap_hwnd,
+                    target_title=snap_title,
                     duration_sec=duration_sec,
                     raw_text=raw_txt,
                 )

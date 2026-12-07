@@ -449,14 +449,21 @@ def unicode_strokes(ch: str) -> list[tuple[int, bool]]:
     return [(u, False) for u in units] + [(u, True) for u in units]
 
 
-def _release_held_modifiers_for_clean_chord() -> None:
-    """Release physical/logical Shift or Alt if still held from a global shortcut (e.g. Ctrl+Shift+R / Ctrl+Alt+V)."""
+_CLIPBOARD_LOCK = threading.Lock()
+
+
+def _release_held_modifiers_for_clean_chord(*, include_ctrl: bool = False) -> None:
+    """Release physical/logical modifiers if still held from a global shortcut (e.g. Right Alt / Ctrl+Shift+R)."""
     user32 = ctypes.windll.user32
     to_release: list[INPUT] = []
-    for mod_vk in (0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5):
+    vks: tuple[int, ...] = (0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5)
+    if include_ctrl:
+        vks = (*vks, 0x11, 0xA2, 0xA3)
+    for mod_vk in vks:
         try:
             if user32.GetAsyncKeyState(mod_vk) & 0x8000:
-                to_release.append(_make_key_input(vk=mod_vk, flags=_KEYEVENTF_KEYUP))
+                ext = _KEYEVENTF_EXTENDEDKEY if _is_extended_vk(mod_vk) else 0
+                to_release.append(_make_key_input(vk=mod_vk, flags=ext | _KEYEVENTF_KEYUP))
         except Exception:
             pass
     if to_release:
@@ -494,7 +501,7 @@ def send_key_chord(chord: str) -> bool:
 
 def type_text_unicode(text: str, *, char_delay: float = 0.006) -> int:
     """Physically type arbitrary Unicode text via SendInput KEYEVENTF_UNICODE without touching clipboard."""
-    _release_held_modifiers_for_clean_chord()
+    _release_held_modifiers_for_clean_chord(include_ctrl=True)
     count = 0
     for ch in text:
         if ch == "\r":
@@ -605,31 +612,32 @@ def window_at_point_hwnd(x: float, y: float) -> int:
 
 def safe_copy_selection_sync() -> str:
     """Copy highlighted text from the active window via Ctrl+C without returning stale clipboard contents."""
-    seq_fn = getattr(getattr(ctypes, "windll", None), "user32", None)
-    get_seq = getattr(seq_fn, "GetClipboardSequenceNumber", None)
-    seq_before = int(get_seq()) if get_seq else 0
+    with _CLIPBOARD_LOCK:
+        seq_fn = getattr(getattr(ctypes, "windll", None), "user32", None)
+        get_seq = getattr(seq_fn, "GetClipboardSequenceNumber", None)
+        seq_before = int(get_seq()) if get_seq else 0
 
-    _release_held_modifiers_for_clean_chord()
-    time.sleep(0.015)
-    send_key_chord("ctrl+c")
+        _release_held_modifiers_for_clean_chord()
+        time.sleep(0.015)
+        send_key_chord("ctrl+c")
 
-    if get_seq and seq_before:
-        deadline = time.monotonic() + 0.18
-        changed = False
-        while time.monotonic() < deadline:
-            time.sleep(0.015)
-            if int(get_seq()) != seq_before:
-                changed = True
-                break
-        if not changed:
+        if get_seq and seq_before:
+            deadline = time.monotonic() + 0.18
+            changed = False
+            while time.monotonic() < deadline:
+                time.sleep(0.015)
+                if int(get_seq()) != seq_before:
+                    changed = True
+                    break
+            if not changed:
+                return ""
+        else:
+            time.sleep(0.085)
+
+        try:
+            return (pyperclip.paste() or "").strip()
+        except Exception:
             return ""
-    else:
-        time.sleep(0.085)
-
-    try:
-        return (pyperclip.paste() or "").strip()
-    except Exception:
-        return ""
 
 
 def focus_and_paste_text(
@@ -637,10 +645,12 @@ def focus_and_paste_text(
     *,
     tracker: ExternalWindowTracker,
     target_window: str = "",
+    target_hwnd: int = 0,
     press_enter: bool = False,
     enforce_hands_off: bool = False,
+    prev_clipboard: str | None = None,
 ) -> dict[str, Any]:
-    hwnd, title = (0, "")
+    hwnd, title = (int(target_hwnd or 0), tracker.last_title if target_hwnd else "")
     if target_window.strip():
         hwnd, title = _find_window_by_query(target_window)
     if not hwnd:
@@ -671,29 +681,32 @@ def focus_and_paste_text(
             "error": f"HANDS_OFF safety guard refuses to type into '{blocked}'.",
         }
 
-    if not force_focus_hwnd(hwnd):
-        return {"ok": False, "error": f"Could not focus window '{title}'."}
+    with _CLIPBOARD_LOCK:
+        if not force_focus_hwnd(hwnd):
+            return {"ok": False, "error": f"Could not focus window '{title}'."}
 
-    prev_clip = ""
-    try:
-        prev_clip = pyperclip.paste()
-    except Exception:
-        prev_clip = ""
+        if prev_clipboard is not None:
+            prev_clip = prev_clipboard
+        else:
+            try:
+                prev_clip = pyperclip.paste()
+            except Exception:
+                prev_clip = ""
 
-    pyperclip.copy(text)
-    time.sleep(0.045)
-    send_key_chord("ctrl+v")
-    # Give Electron / Chromium / Word 180ms to consume WM_PASTE before restoring previous clipboard
-    time.sleep(0.18)
-    if press_enter:
-        send_key_chord("enter")
-        time.sleep(0.04)
+        pyperclip.copy(text)
+        time.sleep(0.045)
+        send_key_chord("ctrl+v")
+        # Give Electron / Chromium / Word 180ms to consume WM_PASTE before restoring previous clipboard
+        time.sleep(0.18)
+        if press_enter:
+            send_key_chord("enter")
+            time.sleep(0.04)
 
-    if prev_clip and prev_clip != text:
-        try:
-            pyperclip.copy(prev_clip)
-        except Exception:
-            pass
+        if prev_clip and prev_clip != text:
+            try:
+                pyperclip.copy(prev_clip)
+            except Exception:
+                pass
 
     return {
         "ok": True,

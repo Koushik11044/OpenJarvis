@@ -1834,6 +1834,93 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
     assert os.environ.get("LLM_PROVIDER") == "ollama"
 
 
+def test_phase2_voice_vad_agc_dictation_and_live_fixes() -> None:
+    """Verify Phase 2: Silero VAD reset/chunking, 92nd-pct AGC, VITS numbers, STT, dictation & TTS offline."""
+    import asyncio
+    import numpy as np
+
+    from openjarvis.voice_desktop.audio_utils import normalize_pcm16_for_stt
+    from openjarvis.voice_desktop.dictation import heuristic_cleanup_dictation
+    from openjarvis.voice_desktop.gemini_live import _LIVE_MODEL_CANDIDATES
+    from openjarvis.voice_desktop.sherpa_runtime import (
+        _verbalize_numbers_for_vits,
+        is_sherpa_available,
+        is_speech_silero,
+        reset_silero_vad,
+        synthesize_wav_sherpa,
+    )
+    from openjarvis.voice_desktop.stt import clean_stt_transcript
+    from openjarvis.voice_desktop.tts import NeuralTTS
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.config import JarvisConfig
+
+    # 1. Silero VAD residual reset + non-overlapping 512 consumption
+    reset_silero_vad()
+    avail = is_sherpa_available()
+    vad_out = is_speech_silero(np.zeros(1280, dtype=np.float32))
+    if avail.get("silero_vad"):
+        assert vad_out is False
+    reset_silero_vad()
+
+    # 2. 92nd-percentile AGC preserves 0.4s speech in a 2.5s quiet clip
+    quiet = np.zeros(40000, dtype=np.int16)
+    t = np.linspace(0, 0.4, 6400, dtype=np.float32)
+    quiet[5000 : 5000 + 6400] = (900.0 * np.sin(2 * np.pi * 320 * t)).astype(np.int16)
+    norm = normalize_pcm16_for_stt(quiet)
+    assert int(np.max(np.abs(norm))) > 1500
+    assert int(np.max(np.abs(norm))) <= 900 * 6 + 100
+
+    # 3. VITS-VCTK number verbalization
+    assert _verbalize_numbers_for_vits("Volume set to 40%.") == "Volume set to forty percent."
+    if avail.get("vctk_tts"):
+        wav = synthesize_wav_sherpa("Volume set to 40%.")
+        assert wav.startswith(b"RIFF")
+
+    # 4. STT clean_stt_transcript preserves short real replies with low no_speech_prob
+    assert (
+        clean_stt_transcript("Okay.", wav_bytes=b"\x00" * 12000, max_no_speech_prob=0.05)
+        == "Okay."
+    )
+    assert (
+        clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 12000, max_no_speech_prob=0.80)
+        == ""
+    )
+
+    # 5. Dictation _FILLER_RE preserves 'umbrella'/'umpire' and backslash dict terms
+    cleaned = heuristic_cleanup_dictation(
+        "um, bring the umbrella and check the umpire at c:\\tools",
+        custom_terms=[{"term": "C:\\Tools"}],
+    )
+    assert "umbrella" in cleaned.lower()
+    assert "umpire" in cleaned.lower()
+    assert not cleaned.lower().startswith("um")
+    assert "C:\\Tools" in cleaned
+
+    # 6. NeuralTTS skips cloud edge_tts when offline_mode=True
+    tts_cfg = JarvisConfig(tts_provider="edge")
+    tts_cfg.runtime.offline_mode = True
+    tts = NeuralTTS(tts_cfg, EventBus())
+    edge_called = {"flag": False}
+
+    async def _fake_mp3(_t: str) -> bytes:
+        edge_called["flag"] = True
+        return b""
+
+    tts._synthesize_mp3 = _fake_mp3  # type: ignore[method-assign]
+    tts._speak_windows_offline_blocking = lambda *_a, **_k: None  # type: ignore[method-assign]
+    q: asyncio.Queue[str | None] = asyncio.Queue()
+    asyncio.run(q.put("Hello."))
+    asyncio.run(q.put(None))
+    # Force offline path using _synthesize_winrt_pcm returning empty then offline
+    tts._synthesize_winrt_pcm = lambda _t: asyncio.sleep(0, result=b"")  # type: ignore[method-assign]
+    tts._play_mp3_blocking = lambda *_a, **_k: None  # type: ignore[instance-attribute]
+    asyncio.run(tts.speak_stream(q))
+    assert edge_called["flag"] is False
+
+    # 7. Valid Gemini Live model candidates
+    assert "gemini-3.8-live" not in _LIVE_MODEL_CANDIDATES
+
+
 
 
 

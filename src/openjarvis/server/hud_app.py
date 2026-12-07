@@ -197,6 +197,7 @@ def create_jarvis_app(
         on_agent_command=lambda txt: orchestrator.handle_user_input(
             txt, channel="voice", speak_reply=True
         ),
+        on_barge_in=orchestrator.interrupt,
     )
     meeting_scribe = SystemAudioScribe(stt=stt, store=store, bus=bus)
     smtc_watcher = SmtcMediaWatcher(bus)
@@ -278,6 +279,11 @@ def create_jarvis_app(
             txt, channel="voice", speak_reply=True
         ),
         on_barge_in=orchestrator.interrupt,
+        is_external_mic_busy=lambda: (
+            bool(smart_trigger._capturing)
+            or bool(dictation._recording)
+            or bool(desktop_config.runtime.live_copilot_active)
+        ),
     )
     if enable_hardware_loops:
         orchestrator.on_voice_turn_done = voice.arm_followup_window

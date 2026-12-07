@@ -34,7 +34,7 @@ def clean_stt_transcript(
     text: str,
     *,
     wav_bytes: bytes = b"",
-    max_no_speech_prob: float = 0.0,
+    max_no_speech_prob: float | None = None,
 ) -> str:
     """Filter Whisper silence hallucinations and noise artifacts while preserving real short replies."""
     cleaned = (text or "").strip()
@@ -45,10 +45,12 @@ def clean_stt_transcript(
         return ""
     if _PHANTOM_CAPTIONS_RE.search(norm):
         return ""
-    if norm in _SILENCE_HALLUCINATIONS and (
-        max_no_speech_prob >= 0.50 or (bool(wav_bytes) and len(wav_bytes) < 26000)
-    ):
-        return ""
+    if norm in _SILENCE_HALLUCINATIONS:
+        if max_no_speech_prob is not None:
+            if max_no_speech_prob >= 0.50:
+                return ""
+        elif bool(wav_bytes) and len(wav_bytes) < 8000:
+            return ""
     return cleaned
 
 
@@ -121,9 +123,7 @@ class STTProvider:
             if self.config.gemini_api_key:
                 try:
                     gem_txt = await self._transcribe_gemini(wav_bytes, mime_type=mime_type)
-                    gem_clean = clean_stt_transcript(gem_txt, wav_bytes=wav_bytes)
-                    if gem_clean:
-                        return gem_clean
+                    return clean_stt_transcript(gem_txt, wav_bytes=wav_bytes)
                 except Exception as exc:
                     logger.warning("Gemini audio STT failed: %s", exc)
 
@@ -132,9 +132,7 @@ class STTProvider:
                     oai_txt = await self._transcribe_openai(
                         wav_bytes, filename=filename, mime_type=mime_type
                     )
-                    oai_clean = clean_stt_transcript(oai_txt, wav_bytes=wav_bytes)
-                    if oai_clean:
-                        return oai_clean
+                    return clean_stt_transcript(oai_txt, wav_bytes=wav_bytes)
                 except Exception as exc:
                     logger.warning("OpenAI STT failed: %s", exc)
 
@@ -167,12 +165,19 @@ class STTProvider:
 
         return ""
 
-    @staticmethod
-    def _transcribe_faster_whisper(wav_bytes: bytes) -> str:
+    def _transcribe_faster_whisper(self, wav_bytes: bytes) -> str:
         try:
             fw = _get_cached_faster_whisper()
             if fw is not None:
-                res = fw.transcribe(wav_bytes, format="wav")
+                try:
+                    res = fw.transcribe(
+                        wav_bytes,
+                        format="wav",
+                        language="en",
+                        hotwords=self._build_vocab_prompt(),
+                    )
+                except TypeError:
+                    res = fw.transcribe(wav_bytes, format="wav")
                 return (getattr(res, "text", "") or "").strip()
         except Exception as exc:
             logger.debug("Faster-Whisper fallback skipped: %s", exc)
@@ -206,19 +211,25 @@ class STTProvider:
         )
         resp.raise_for_status()
         payload = resp.json()
-        segments = payload.get("segments") or []
-        probs = [
-            float(s.get("no_speech_prob", 0.0))
+        segments = [s for s in (payload.get("segments") or []) if isinstance(s, dict)]
+        text_probs = [
+            float(s["no_speech_prob"])
             for s in segments
-            if isinstance(s, dict) and s.get("no_speech_prob") is not None
+            if s.get("no_speech_prob") is not None and (s.get("text") or "").strip()
         ]
+        all_probs = [
+            float(s["no_speech_prob"])
+            for s in segments
+            if s.get("no_speech_prob") is not None
+        ]
+        probs = text_probs or all_probs
         if probs and min(probs) >= 0.65:
             return ""
-        max_prob = max(probs) if probs else 0.0
+        seg_prob: float | None = min(probs) if probs else None
         return clean_stt_transcript(
             payload.get("text") or "",
             wav_bytes=wav_bytes,
-            max_no_speech_prob=max_prob,
+            max_no_speech_prob=seg_prob,
         )
 
     @staticmethod
@@ -234,8 +245,8 @@ class STTProvider:
                 "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
                 "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
                 f"$rec.SetInputToWaveFile('{str(tmp_path).replace(chr(39), chr(39)*2)}'); "
-                "$res = $rec.Recognize(); "
-                "if ($res) { [Console]::Out.Write($res.Text) }; "
+                "$chunks = @(); while ($r = $rec.Recognize()) { if ($r.Text) { $chunks += $r.Text } }; "
+                "if ($chunks.Count -gt 0) { [Console]::Out.Write(($chunks -join ' ')) }; "
                 "$rec.Dispose()"
             )
             proc = subprocess.run(  # noqa: S603

@@ -130,6 +130,7 @@ class NeuralTTS:
         self.config = config
         self.bus = bus
         self._stop_flag = threading.Event()
+        self._interrupt_gen = 0
         self._play_lock = asyncio.Lock()
 
     def _prefers_winrt(self) -> bool:
@@ -154,6 +155,7 @@ class NeuralTTS:
 
     async def stop(self) -> None:
         """Immediately interrupt ongoing speech playback (barge-in)."""
+        self._interrupt_gen += 1
         self._stop_flag.set()
         await self.bus.emit("audio_level", source="tts", level=0.0)
 
@@ -185,10 +187,14 @@ class NeuralTTS:
 
     async def speak_stream(self, sentence_queue: asyncio.Queue[str | None]) -> None:
         """Synthesize sentence N+1 in parallel while playing sentence N over one persistent stream."""
+        my_gen = self._interrupt_gen
         async with self._play_lock:
+            if my_gen != self._interrupt_gen:
+                return
             self._stop_flag.clear()
             loop = asyncio.get_running_loop()
-            use_winrt = self._prefers_winrt()
+            offline = bool(self.config.runtime.offline_mode)
+            use_winrt = self._prefers_winrt() or offline
             use_sherpa = self._prefers_sherpa()
             audio_q: asyncio.Queue[tuple[str, bytes | str] | None] = asyncio.Queue(maxsize=4)
 
@@ -227,13 +233,14 @@ class NeuralTTS:
                                 logger.debug("WinRT TTS skipped (%s); trying Edge/SAPI", exc)
 
                         mp3_bytes = b""
-                        try:
-                            mp3_bytes = await self._synthesize_mp3(cleaned)
-                        except Exception as exc:
-                            logger.warning(
-                                "Edge-TTS unavailable (%s); falling back to offline Windows voice",
-                                exc,
-                            )
+                        if not offline:
+                            try:
+                                mp3_bytes = await self._synthesize_mp3(cleaned)
+                            except Exception as exc:
+                                logger.warning(
+                                    "Edge-TTS unavailable (%s); falling back to offline Windows voice",
+                                    exc,
+                                )
                         if self._stop_flag.is_set():
                             break
                         if mp3_bytes:
@@ -268,7 +275,9 @@ class NeuralTTS:
                 else:
                     await asyncio.to_thread(self._consume_and_play_sync, audio_q, loop)
             finally:
+                self._stop_flag.set()
                 prod_task.cancel()
+                await asyncio.gather(prod_task, return_exceptions=True)
                 await self.bus.emit("audio_level", source="tts", level=0.0)
 
     def _consume_and_play_sync(
@@ -313,7 +322,10 @@ class NeuralTTS:
         finally:
             if active_stream is not None:
                 try:
-                    active_stream.stop()
+                    if self._stop_flag.is_set():
+                        active_stream.abort()
+                    else:
+                        active_stream.stop()
                     active_stream.close()
                 except Exception:
                     pass
@@ -361,10 +373,14 @@ class NeuralTTS:
             chunk = samples[offset : offset + frame_size]
             stream.write(chunk)
             rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) / 9000.0
-            asyncio.run_coroutine_threadsafe(
-                self.bus.emit("audio_level", source="tts", level=round(min(1.0, rms), 3)),
-                loop,
-            )
+            if not loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.bus.emit("audio_level", source="tts", level=round(min(1.0, rms), 3)),
+                        loop,
+                    )
+                except RuntimeError:
+                    pass
 
     def _play_wav_blocking(self, wav_bytes: bytes, loop: asyncio.AbstractEventLoop) -> None:
         samples, sr = self._decode_wav_bytes(wav_bytes)
@@ -407,8 +423,10 @@ class NeuralTTS:
                 capture_output=True,
                 timeout=12,
                 check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
-            self._play_wav_blocking(tmp_path.read_bytes(), loop)
+            if not self._stop_flag.is_set():
+                self._play_wav_blocking(tmp_path.read_bytes(), loop)
         except Exception as exc:
             logger.warning("Offline Windows TTS fallback failed: %s", exc)
         finally:

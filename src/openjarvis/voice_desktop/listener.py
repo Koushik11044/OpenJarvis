@@ -20,7 +20,6 @@ from openjarvis.voice_desktop.audio_utils import (
     adaptive_speech_threshold,
     frame_rms,
     mic_meter_level,
-    normalize_pcm16_for_stt,
     pcm16_to_wav,
 )
 
@@ -96,12 +95,14 @@ class VoiceListener:
         stt: STTProvider,
         on_utterance: Callable[[str], Coroutine[None, None, str]],
         on_barge_in: Callable[[], Coroutine[None, None, None]],
+        is_external_mic_busy: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.bus = bus
         self.stt = stt
         self.on_utterance = on_utterance
         self.on_barge_in = on_barge_in
+        self.is_external_mic_busy = is_external_mic_busy
 
         self._running = False
         self._ptt_trigger = threading.Event()
@@ -112,6 +113,7 @@ class VoiceListener:
         self._oww_model = None
         self._last_wake_ts = 0.0
         self._followup_until = 0.0
+        self._followup_ready_at = 0.0
         self._noise_floor = 35.0
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -131,16 +133,21 @@ class VoiceListener:
         """Open a brief hands-free conversational follow-up window right after JARVIS speaks."""
         secs = duration if duration is not None else self.config.followup_window_seconds
         if secs > 0 and not self.config.runtime.dnd_enabled:
-            self._followup_until = time.monotonic() + float(secs)
+            now = time.monotonic()
+            self._followup_ready_at = now + 0.30
+            self._followup_until = self._followup_ready_at + float(secs)
         else:
+            self._followup_ready_at = 0.0
             self._followup_until = 0.0
 
     def cancel_followup_window(self) -> None:
+        self._followup_ready_at = 0.0
         self._followup_until = 0.0
 
     async def trigger_push_to_talk(self) -> dict[str, str]:
         """Toggle Push-to-Talk: starts capture if idle, finishes early if already listening."""
-        if self._capturing:
+        if self._capturing or self._ptt_trigger.is_set():
+            self._ptt_trigger.clear()
             self._stop_capture.set()
             return {"status": "stopping_capture"}
         await self.on_barge_in()
@@ -223,7 +230,7 @@ class VoiceListener:
 
     def _audio_worker(self) -> None:
         audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=120)
-        oww_attempted = False
+        oww_next_retry = 0.0
         stream: sd.InputStream | None = None
         mic_unavailable_warned = False
 
@@ -272,26 +279,29 @@ class VoiceListener:
         try:
             while self._running:
                 now_mono = time.monotonic()
+                ext_busy = bool(self.is_external_mic_busy and self.is_external_mic_busy())
                 wants_ww = bool(
                     self.config.runtime.wake_word_enabled
                     and not self.config.runtime.dnd_enabled
+                    and not ext_busy
                 )
                 wants_followup = bool(
                     now_mono < self._followup_until
                     and self.bus.state == "idle"
                     and not self.config.runtime.dnd_enabled
+                    and not ext_busy
                 )
-                wants_mic = wants_ww or wants_followup or self._ptt_trigger.is_set()
+                wants_mic = (wants_ww or wants_followup or self._ptt_trigger.is_set()) and not ext_busy
                 if not wants_mic:
                     if stream is not None:
                         _close_stream()
                         preroll.clear()
                         ww_hangover = 0
-                    self._ptt_trigger.wait(timeout=0.2)
+                    self._ptt_trigger.wait(timeout=0.12)
                     continue
 
-                if wants_ww and self._oww_model is None and not oww_attempted:
-                    oww_attempted = True
+                if wants_ww and self._oww_model is None and now_mono >= oww_next_retry:
+                    oww_next_retry = now_mono + 30.0
                     self._try_load_wakeword()
 
                 if not _ensure_stream():
@@ -317,15 +327,17 @@ class VoiceListener:
                     preroll.clear()
                     continue
 
-                # Conversational follow-up window (no "Hey Jarvis" needed right after spoken reply)
+                # Conversational follow-up window (respecting 300ms post-TTS echo cooldown)
                 now_mono = time.monotonic()
                 if (
-                    now_mono < self._followup_until
+                    self._followup_ready_at <= now_mono < self._followup_until
                     and self.bus.state == "idle"
                     and not self.config.runtime.dnd_enabled
+                    and not ext_busy
                 ):
                     remaining = max(1.2, self._followup_until - now_mono)
                     self._followup_until = 0.0
+                    self._followup_ready_at = 0.0
                     preroll.clear()
                     while not audio_q.empty():
                         try:
@@ -342,15 +354,20 @@ class VoiceListener:
                     continue
 
                 rms_idle = frame_rms(frame)
-                if 3.0 < rms_idle < 140.0:
+                if self.bus.state == "idle" and 3.0 < rms_idle < 80.0:
                     self._noise_floor = self._noise_floor * 0.96 + rms_idle * 0.04
 
-                # Silence RMS gate with short hangover so openWakeWord doesn't burn CPU on dead air
+                # Silence RMS gate with short hangover; reset openWakeWord state on close
                 gate_rms = max(8.0, self._noise_floor * 1.15)
                 if rms_idle >= gate_rms:
                     ww_hangover = 6
                 elif ww_hangover > 0:
                     ww_hangover -= 1
+                    if ww_hangover == 0 and self._oww_model is not None:
+                        try:
+                            self._oww_model.reset()
+                        except Exception:
+                            pass
 
                 # Local CPU Wake-Word check when idle, enabled, outside DND, and non-silent
                 if (
@@ -360,12 +377,7 @@ class VoiceListener:
                     and self.bus.state == "idle"
                     and (time.monotonic() - self._last_wake_ts) > 1.5
                 ):
-                    ww_frame = (
-                        normalize_pcm16_for_stt(frame, target_rms=2400.0, max_gain=6.0, min_active_rms=22.0)
-                        if rms_idle >= 22.0
-                        else frame
-                    )
-                    scores = self._oww_model.predict(ww_frame)
+                    scores = self._oww_model.predict(frame)
                     triggered = any(
                         float(score) >= self.config.wake_word_threshold
                         for score in scores.values()
@@ -380,12 +392,7 @@ class VoiceListener:
                             and not self.config.runtime.dnd_enabled
                         ):
                             _play_wake_earcon()
-                            while not audio_q.empty():
-                                try:
-                                    audio_q.get_nowait()
-                                except queue.Empty:
-                                    break
-                        self._capture_and_dispatch(audio_q, initial_frames=[])
+                        self._capture_and_dispatch(audio_q, initial_frames=list(preroll))
                         self._last_wake_ts = time.monotonic()
         finally:
             _close_stream()
@@ -400,8 +407,15 @@ class VoiceListener:
     ) -> None:
         if not self._loop:
             return
-        self._capturing = True
         self._stop_capture.clear()
+        self._capturing = True
+
+        try:
+            from openjarvis.voice_desktop.sherpa_runtime import reset_silero_vad
+
+            reset_silero_vad()
+        except Exception:
+            pass
 
         asyncio.run_coroutine_threadsafe(
             self.bus.set_status(
@@ -414,8 +428,8 @@ class VoiceListener:
             self._loop,
         )
 
-        frames: list[np.ndarray] = list(initial_frames or [])
-        rolling_lead: deque[np.ndarray] = deque(maxlen=6)
+        frames: list[np.ndarray] = []
+        rolling_lead: deque[np.ndarray] = deque(list(initial_frames or ()), maxlen=6)
 
         prev_vol: float | None = None
         if self.config.runtime.auto_duck_audio:
@@ -459,7 +473,7 @@ class VoiceListener:
                     silero_speech = None
 
                 if silero_speech is True:
-                    is_voiced = rms >= max(10.0, noise_floor * 0.85)
+                    is_voiced = rms >= max(18.0, noise_floor * 1.25)
                 elif silero_speech is False:
                     is_voiced = rms >= (speech_rms_threshold * 1.8)
                 else:
@@ -482,51 +496,73 @@ class VoiceListener:
                     if silence_frames >= max_silence_after_speech:
                         break
                 else:
-                    noise_floor = noise_floor * 0.92 + min(rms, 90.0) * 0.08
+                    if rms >= 5.0:
+                        noise_floor = noise_floor * 0.92 + min(rms, 90.0) * 0.08
                     rolling_lead.append(chunk)
                     voiced_frames = 0
         finally:
             self._noise_floor = noise_floor
             self._capturing = False
+            try:
+                from openjarvis.voice_desktop.sherpa_runtime import reset_silero_vad
+
+                reset_silero_vad()
+            except Exception:
+                pass
             _restore_master_volume(prev_vol)
-            asyncio.run_coroutine_threadsafe(
-                self.bus.emit("audio_level", source="mic", level=0.0),
-                self._loop,
-            )
+            if not self._loop.is_closed():
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.bus.emit("audio_level", source="mic", level=0.0),
+                        self._loop,
+                    )
+                except RuntimeError:
+                    pass
 
         if not frames or not speech_detected:
-            asyncio.run_coroutine_threadsafe(
-                self.bus.set_status(
-                    "idle",
-                    "Ready" if is_followup else "No speech detected",
-                    dnd=self.config.runtime.dnd_enabled,
-                    tts=self.config.runtime.tts_enabled,
-                    wake_word=self.config.runtime.wake_word_enabled,
-                ),
-                self._loop,
-            )
+            if not self._loop.is_closed():
+                asyncio.run_coroutine_threadsafe(
+                    self.bus.set_status(
+                        "idle",
+                        "Ready" if is_followup else "No speech detected",
+                        dnd=self.config.runtime.dnd_enabled,
+                        tts=self.config.runtime.tts_enabled,
+                        wake_word=self.config.runtime.wake_word_enabled,
+                    ),
+                    self._loop,
+                )
             return
 
         wav_bytes = pcm16_to_wav(frames)
         asyncio.run_coroutine_threadsafe(self._transcribe_and_run(wav_bytes), self._loop)
 
     async def _transcribe_and_run(self, wav_bytes: bytes) -> None:
-        await self.bus.set_status(
-            "thinking",
-            "Transcribing speech...",
-            dnd=self.config.runtime.dnd_enabled,
-            tts=self.config.runtime.tts_enabled,
-            wake_word=self.config.runtime.wake_word_enabled,
-        )
-        transcript = await self.stt.transcribe_wav(wav_bytes)
-        if not transcript:
+        try:
             await self.bus.set_status(
-                "idle",
-                "Could not hear clearly",
+                "thinking",
+                "Transcribing speech...",
                 dnd=self.config.runtime.dnd_enabled,
                 tts=self.config.runtime.tts_enabled,
                 wake_word=self.config.runtime.wake_word_enabled,
             )
-            return
-        await self.bus.emit("voice_transcript", text=transcript)
-        await self.on_utterance(transcript)
+            transcript = await self.stt.transcribe_wav(wav_bytes)
+            if not transcript:
+                await self.bus.set_status(
+                    "idle",
+                    "Could not hear clearly",
+                    dnd=self.config.runtime.dnd_enabled,
+                    tts=self.config.runtime.tts_enabled,
+                    wake_word=self.config.runtime.wake_word_enabled,
+                )
+                return
+            await self.bus.emit("voice_transcript", text=transcript)
+            await self.on_utterance(transcript)
+        except Exception as exc:
+            logger.exception("Voice transcription/utterance failed: %s", exc)
+            await self.bus.set_status(
+                "idle",
+                "Ready",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )

@@ -40,7 +40,7 @@ def normalize_pcm16_for_stt(
     min_active_rms: float = 18.0,
     sample_rate: int = 16000,
 ) -> np.ndarray:
-    """Remove DC offset and gently apply AGC + soft peak limiting so soft speech transcribes crisply."""
+    """Remove DC offset and gently apply AGC + soft peak limiting without wiping short speech."""
     if pcm.size == 0:
         return pcm.astype(np.int16, copy=False)
 
@@ -52,14 +52,17 @@ def normalize_pcm16_for_stt(
         trim = arr.size - (arr.size % win)
         blocks = arr[:trim].reshape(-1, win)
         block_rms = np.sqrt(np.mean(blocks * blocks, axis=1))
-        active_rms = float(np.percentile(block_rms, 75))
+        active_rms = float(np.percentile(block_rms, 92))
+        peak_rms = float(np.max(block_rms))
     else:
         active_rms = float(np.sqrt(np.mean(arr * arr)))
+        peak_rms = active_rms
 
-    if active_rms < min_active_rms:
+    if peak_rms < min_active_rms:
         return np.zeros(arr.shape, dtype=np.int16)
 
-    gain = min(max_gain, max(1.0, float(target_rms) / max(active_rms, 1.0)))
+    effective_rms = max(active_rms, peak_rms * 0.65, 1.0)
+    gain = min(max_gain, max(1.0, float(target_rms) / effective_rms))
     if gain > 1.05:
         arr *= gain
 
