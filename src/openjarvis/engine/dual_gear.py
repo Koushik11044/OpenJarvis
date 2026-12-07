@@ -283,6 +283,7 @@ class DualGearEngine(InferenceEngine):
         self._thought_sigs: Dict[str, bytes] = {}
         self._native_gemini_calls: set[str] = set()
         self._dead_gemini_models: set[str] = set()
+        self._litellm_bridge: Any = None
         self.reload_from_env()
 
     def reload_from_env(self) -> None:
@@ -328,6 +329,14 @@ class DualGearEngine(InferenceEngine):
         self._thought_sigs.clear()
         self._native_gemini_calls.clear()
         self._dead_gemini_models.clear()
+        self._litellm_bridge = None
+
+    def _get_litellm_bridge(self) -> Any:
+        if self._litellm_bridge is None:
+            from openjarvis.engine.litellm_router import LiteLLMRouterBridge
+
+            self._litellm_bridge = LiteLLMRouterBridge()
+        return self._litellm_bridge
 
     def ollama_status(self, *, force: bool = False) -> Dict[str, Any]:
         """Return cached local Ollama reachability and installed model list."""
@@ -416,6 +425,8 @@ class DualGearEngine(InferenceEngine):
     def _provider_order(self, *, multimodal: bool = False) -> list[str]:
         pref = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
         has_local = self._local is not None
+        if pref == "litellm":
+            return ["litellm", "local", "ollama"] if has_local else ["litellm", "ollama"]
         if pref == "local":
             return ["local", "ollama"] if has_local else ["local"]
         if pref == "hybrid":
@@ -710,6 +721,15 @@ class DualGearEngine(InferenceEngine):
         provider_errors: list[str] = []
         for provider in self._provider_order(multimodal=multimodal):
             try:
+                if provider == "litellm":
+                    return self._get_litellm_bridge().generate(
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        tools=kwargs.get("tools"),
+                        tool_choice=kwargs.get("tool_choice"),
+                        multimodal=multimodal,
+                    )
                 if provider == "groq" and self._groq is not None:
                     groq_model = self._resolve_groq_model(model)
                     return self._groq.generate(
@@ -821,7 +841,20 @@ class DualGearEngine(InferenceEngine):
         for provider in self._provider_order(multimodal=multimodal):
             emitted = False
             try:
-                if provider == "groq" and self._groq is not None and not multimodal:
+                if provider == "litellm":
+                    async for ch in self._get_litellm_bridge().stream_full(
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        tools=kwargs.get("tools"),
+                        tool_choice=kwargs.get("tool_choice"),
+                        multimodal=multimodal,
+                    ):
+                        emitted = True
+                        yield ch
+                    if emitted:
+                        return
+                elif provider == "groq" and self._groq is not None and not multimodal:
                     groq_model = self._resolve_groq_model(model)
                     async for ch in self._groq.stream_full(
                         messages,

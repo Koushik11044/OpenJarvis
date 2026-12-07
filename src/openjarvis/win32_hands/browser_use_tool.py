@@ -29,6 +29,25 @@ def _build_browser_use_llm(cfg: JarvisConfig) -> tuple[Any, bool, str]:
     prov = (cfg.llm_provider or "groq").strip().lower()
     use_hybrid_local = prov == "hybrid" and bool(cfg.local_llm_base_url)
 
+    if prov == "litellm":
+        if cfg.groq_api_key:
+            model = cfg.groq_model or "openai/gpt-oss-120b"
+            return (
+                ChatOpenAI(
+                    model,
+                    base_url="https://api.groq.com/openai/v1",
+                    api_key=cfg.groq_api_key,
+                    temperature=0.2,
+                ),
+                False,
+                f"groq:{model}",
+            )
+        if cfg.gemini_api_key:
+            model = cfg.gemini_model or "gemini-3.5-flash-lite"
+            if model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+                model = "gemini-3.5-flash-lite"
+            return ChatGoogle(model, api_key=cfg.gemini_api_key), True, f"gemini:{model}"
+
     if prov == "local" or use_hybrid_local or (prov == "ollama" and cfg.local_llm_base_url and not cfg.ollama_base_url):
         base = normalize_openai_base_url(cfg.local_llm_base_url or "http://127.0.0.1:8080/v1")
         model = (cfg.local_llm_model or "").strip() or "Qwen3-4B-Q4_K_M"

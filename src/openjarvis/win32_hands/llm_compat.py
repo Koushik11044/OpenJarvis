@@ -139,6 +139,8 @@ class LLMRouter:
 
     def active_provider_name(self) -> str:
         pref = self.config.llm_provider
+        if pref == "litellm":
+            return "litellm (Groq→Gemini→MX330)"
         if pref == "local":
             lbl = self.config.local_llm_model or "server"
             return f"local ({lbl})"
@@ -297,8 +299,30 @@ class LLMRouter:
                     args=parsed_args if isinstance(parsed_args, dict) else {},
                 )
             )
+        cleaned_text = _strip_think_blocks(str(raw.get("content") or ""))
+        if not parsed_calls and cleaned_text:
+            stripped_json = cleaned_text.strip()
+            if stripped_json.startswith("```"):
+                stripped_json = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", stripped_json, flags=re.S).strip()
+            if stripped_json.startswith("{") and '"name"' in stripped_json and '"arguments"' in stripped_json:
+                try:
+                    obj = json.loads(stripped_json)
+                except (json.JSONDecodeError, TypeError):
+                    obj = None
+                if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+                    cand_name = obj["name"].strip()
+                    valid_names = {t.name for t in tools} if tools else set()
+                    raw_args = obj.get("arguments")
+                    cand_args = raw_args if isinstance(raw_args, dict) else {}
+                    if cand_name in valid_names:
+                        parsed_calls.append(
+                            ToolCallRequest(call_id="tc_recovered_0", name=cand_name, args=cand_args)
+                        )
+                        cleaned_text = ""
+                    else:
+                        cleaned_text = ""
         return LLMResponse(
-            text=_strip_think_blocks(str(raw.get("content") or "")),
+            text=cleaned_text,
             tool_calls=parsed_calls,
         )
 

@@ -33,6 +33,48 @@ _UI_GUARD_MCP_RE = re.compile(
     r"(?:click|type|move|drag|scroll|shortcut|hotkey|key|app|clipboard)",
     re.I,
 )
+_CLICK_MCP_RE = re.compile(r"(?:click|move|drag)", re.I)
+
+
+def _extract_xy_pairs(kwargs: dict[str, Any]) -> list[tuple[int, int]]:
+    pairs: list[tuple[int, int]] = []
+    if "x" in kwargs and "y" in kwargs:
+        try:
+            pairs.append((int(kwargs["x"]), int(kwargs["y"])))
+        except (TypeError, ValueError):
+            pass
+    for key in ("loc", "to_loc", "coordinates", "point"):
+        val = kwargs.get(key)
+        if isinstance(val, (list, tuple)) and len(val) >= 2:
+            try:
+                pairs.append((int(val[0]), int(val[1])))
+            except (TypeError, ValueError):
+                pass
+    return pairs
+
+
+def _validate_virtual_screen_coords(kwargs: dict[str, Any]) -> str | None:
+    """Reject out-of-bounds desktop click coordinates so models inspect first instead of hallucinating."""
+    pairs = _extract_xy_pairs(kwargs)
+    if not pairs:
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+    except Exception:
+        return None
+    if vw <= 0 or vh <= 0:
+        return None
+    for x, y in pairs:
+        if x < vx or x > (vx + vw) or y < vy or y > (vy + vh):
+            return (
+                f"Coordinates ({x}, {y}) are outside screen bounds "
+                f"({vx}..{vx + vw}, {vy}..{vy + vh}). Call Snapshot/State-Tool first to read real element coordinates."
+            )
+    return None
 
 
 def _classify_mcp_tier(raw_tname: str, srv_name: str = "") -> PermissionTier:
@@ -282,6 +324,10 @@ class McpBridgeManager:
                         }
                 except Exception:
                     pass
+            if "windows" in srv_name.lower() and _CLICK_MCP_RE.search(remote_tool_name):
+                bounds_err = _validate_virtual_screen_coords(kwargs)
+                if bounds_err:
+                    return {"ok": False, "error": bounds_err}
             try:
                 return await asyncio.to_thread(client.call_tool, remote_tool_name, kwargs)
             except Exception as exc:

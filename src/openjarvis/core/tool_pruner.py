@@ -109,6 +109,7 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "browser_submit_form",
             "agent_browser",
             "browser_use_task",
+            "open_url",
             "browser_navigate",
             "browser_click",
             "browser_type",

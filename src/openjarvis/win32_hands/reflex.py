@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Any
+from urllib.parse import quote_plus
 
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
@@ -63,6 +65,64 @@ _SNOOZE_RE = re.compile(
     r"^(?:please\s+)?snooze(?:\s+(?:that|timer|alarm|reminder))?(?:\s+for\s+(\d+)\s*(minute|minutes|min|mins|second|seconds|sec|secs))?[.!?]*$",
     re.I,
 )
+_OPEN_SITE_RE = re.compile(
+    r"^(?:please\s+)?(?:open|launch|go\s+to|visit)\s+(?:the\s+)?([A-Za-z0-9._-]{2,40}?)(?:\s+(?:website|site|homepage))?(?:\s+(?:on|in)\s+(google\s+chrome|chrome|brave|edge))?[.!?]*$",
+    re.I,
+)
+_SEARCH_WEB_RE = re.compile(
+    r"^(?:please\s+)?search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+(google(?:\s+chrome)?|chrome|youtube|yt)[.!?]*$",
+    re.I,
+)
+_COMMON_SITE_MAP: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+    "reddit": "https://www.reddit.com",
+    "netflix": "https://www.netflix.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "spotify": "https://open.spotify.com",
+    "canva": "https://www.canva.com",
+    "calendar": "https://calendar.google.com",
+    "docs": "https://docs.google.com",
+    "drive": "https://drive.google.com",
+    "maps": "https://maps.google.com",
+    "linkedin": "https://www.linkedin.com",
+    "instagram": "https://www.instagram.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+}
+_COMMON_APP_NAMES: tuple[str, ...] = (
+    "chrome",
+    "google chrome",
+    "brave",
+    "edge",
+    "notepad",
+    "calculator",
+    "explorer",
+    "paint",
+    "terminal",
+    "vscode",
+    "settings",
+    "task manager",
+)
+
+
+def _normalize_single_open_typo(text: str) -> str:
+    """Fix glued/typoed single-clause open commands like 'openyoutbe' -> 'open youtube'."""
+    m = re.match(r"^(?:please\s+)?open\s*([A-Za-z0-9]{3,20})[.!?]*$", text.strip(), re.I)
+    if not m:
+        return text
+    cand = m.group(1).lower()
+    vocab = list(_COMMON_SITE_MAP.keys()) + list(_COMMON_APP_NAMES)
+    if cand in _COMMON_SITE_MAP or cand in _COMMON_APP_NAMES:
+        return f"open {cand}"
+    matches = difflib.get_close_matches(cand, vocab, n=1, cutoff=0.75)
+    if matches:
+        return f"open {matches[0]}"
+    return text
 
 
 def _unit_multiplier(unit: str) -> int:
@@ -104,7 +164,7 @@ class LocalReflexEngine:
     async def try_execute(self, text: str) -> str | None:
         """Execute locally if `text` is an unambiguous single-step desktop command; else return None."""
         self.last_tool_name = None
-        q = text.strip()
+        q = _normalize_single_open_typo(text.strip())
         q_low = q.lower()
         if (
             not q
@@ -278,10 +338,63 @@ class LocalReflexEngine:
                         return f"Playing '{song}' on YouTube, Sir."
                     return f"Opened YouTube search results for '{song}', Sir."
 
+        # 11b) Direct Web / Site Launch & Web Search (<50ms, uses configured Chrome profile)
+        m_search = _SEARCH_WEB_RE.match(q)
+        if m_search:
+            query = m_search.group(1).strip()
+            eng = m_search.group(2).strip().lower()
+            target_url = (
+                f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+                if eng.startswith("y")
+                else f"https://www.google.com/search?q={quote_plus(query)}"
+            )
+            if self.registry.get("open_url"):
+                approved, out = await self._call("open_url", {"url": target_url, "browser": "chrome"})
+                if approved and out.get("ok"):
+                    site_lbl = "YouTube" if eng.startswith("y") else "Google"
+                    return f"Opened {site_lbl} search for '{query}', Sir."
+            if self.registry.get("smart_open_web_or_youtube"):
+                mode = "youtube_search" if eng.startswith("y") else "google_search"
+                approved, out = await self._call(
+                    "smart_open_web_or_youtube",
+                    {"mode": mode, "query_or_url": query, "browser": "chrome"},
+                )
+                if approved and out.get("ok"):
+                    return f"Opened search for '{query}', Sir."
+
+        m_site = _OPEN_SITE_RE.match(q)
+        if m_site:
+            raw_site = m_site.group(1).strip().lower()
+            raw_browser = (m_site.group(2) or "default").strip().lower()
+            browser_arg = "chrome" if "chrome" in raw_browser else raw_browser
+            site_url = _COMMON_SITE_MAP.get(raw_site)
+            if site_url is None and "." in raw_site and not raw_site.endswith("."):
+                site_url = raw_site
+            elif site_url is None:
+                close = difflib.get_close_matches(raw_site, list(_COMMON_SITE_MAP.keys()), n=1, cutoff=0.78)
+                if close:
+                    site_url = _COMMON_SITE_MAP[close[0]]
+            if site_url:
+                if self.registry.get("open_url"):
+                    approved, out = await self._call("open_url", {"url": site_url, "browser": browser_arg})
+                    if approved and out.get("ok"):
+                        return f"Opened {site_url} in {out.get('browser', browser_arg)}, Sir."
+                if self.registry.get("smart_open_web_or_youtube"):
+                    approved, out = await self._call(
+                        "smart_open_web_or_youtube",
+                        {"mode": "direct_url", "query_or_url": site_url, "browser": browser_arg},
+                    )
+                    if approved and out.get("ok"):
+                        return f"Opened {site_url}, Sir."
+
         # 12) Direct Desktop App Launch (single-clause, non-URL/file/web-site only)
         m_app = _OPEN_APP_RE.match(q)
         if m_app and self.registry.get("open_application"):
             app_name = m_app.group(1).strip()
+            if app_name.lower() in ("google chrome", "chrome", "brave", "edge"):
+                approved, out = await self._call("open_application", {"app_name": app_name})
+                if approved and out.get("ok"):
+                    return f"Opened {app_name}, Sir."
             app_words = set(re.findall(r"[a-z0-9]+", app_name.lower()))
             skip_words = {
                 "tab",

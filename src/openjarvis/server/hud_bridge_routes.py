@@ -559,6 +559,7 @@ def create_hud_bridge_router() -> APIRouter:
         if patch.tts_provider is not None and patch.tts_provider.lower() in ("winrt", "edge", "sherpa"):
             cfg.tts_provider = patch.tts_provider.lower()
         if patch.llm_provider is not None and patch.llm_provider.lower() in (
+            "litellm",
             "groq",
             "gemini",
             "ollama",

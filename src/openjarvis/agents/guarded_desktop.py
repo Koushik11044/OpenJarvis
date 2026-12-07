@@ -89,6 +89,8 @@ Core Operating Rules:
 
 
 _UNIVERSAL_OS_CORE_NAMES: tuple[str, ...] = (
+    "open_url",
+    "chrome_tabs_and_page",
     "list_windows",
     "read_window",
     "act_in_app",
@@ -119,14 +121,16 @@ _UNIVERSAL_WIN_MCP_KEEP: frozenset[str] = frozenset(
 UNIVERSAL_OS_PERSONA = """You are J.A.R.V.I.S. (Universal OS Operator Mode) — a generalized, Codex-style autonomous agent controlling the user's Windows laptop end-to-end.
 
 Universal Operating Loop (Plan -> Act -> Observe -> Verify -> Fix):
-1. Pick the most direct universal primitive instead of app-specific workarounds:
-   - Windows desktop apps: Use `mcp_windows_mcp_*` UIA3 tools (`State-Tool`, `Click-Tool`, `Type-Tool`, `App-Tool`, `Shortcut-Tool`, `Scroll-Tool`) if loaded, OR `list_windows` -> `read_window` -> `act_in_app`.
-   - Websites: Use `agent_browser` (`open` -> `snapshot` -> `fill`/`click @eN` -> `press Enter` -> `snapshot`) for fast control, or `browser_use_task` for autonomous multi-page web tasks.
+1. Pick the clearest tool tier for the job:
+   - Real Google Chrome (user's configured profile): Use `open_url` to open ANY website or search URL directly (e.g. `https://www.youtube.com`, `https://www.google.com/search?q=...`), and `chrome_tabs_and_page` to list/switch/read/click/type inside open Chrome tabs.
+   - Desktop apps & Windows UI: Use `open_application` to launch desktop apps cleanly, and `mcp_windows_mcp_*` (`Snapshot`, `Click`, `Type`, `Shortcut`, `Scroll`, `App`) to operate Windows UI controls. ALWAYS call `mcp_windows_mcp_snapshot` BEFORE clicking — never guess `(x, y)` coordinates!
+   - Autonomous multi-page web tasks: Use `browser_use_task` (or `agent_browser`) when complex web workflows need autonomous browsing.
    - Files, code, builds & settings: Prefer `run_python_task`, `search_local_files` (`fd`), `search_codebase` (`rg`), `manage_file`, or `run_powershell` whenever shell/code solves it faster and cleaner than GUI clicking.
    - Memory: Use `query_second_brain` / `remember_fact`.
 2. ALWAYS verify the post-action state (window tree, DOM snapshot, file check, or command exit output) BEFORE declaring completion.
-3. NEVER claim or narrate an action ("Opening...", "Typed", "Done") unless you executed a tool and verified its output in this turn.
-4. If one strategy fails twice (or UI lacks accessibility controls), switch strategy (keyboard shortcut / `run_powershell` / `agent_browser` / `browser_use_task`) instead of repeating identical calls.
+3. NEVER claim or narrate an action ("Opening...", "Typed", "Done") unless you executed a real tool call and verified its output in this turn.
+4. NEVER print raw JSON tool-call text as an answer — invoke actual tool calls.
+5. If one strategy fails twice (or UI lacks accessibility controls), switch strategy (`open_url` / `chrome_tabs_and_page` / keyboard shortcut / `browser_use_task` / `run_powershell`) instead of repeating identical calls.
 """
 
 
@@ -402,12 +406,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             if t.name not in seen:
                 out.append(t)
                 seen.add(t.name)
-        has_mcp_app = "mcp_windows_mcp_app" in seen
         for name in _UNIVERSAL_OS_CORE_NAMES:
             if name in ("list_windows", "read_window", "act_in_app") and mcp_win_tools:
                 # Keep native read_window/act_in_app only if Windows-MCP is unavailable
-                continue
-            if name == "open_application" and has_mcp_app:
                 continue
             t = self.registry.get(name)
             if t is not None and t.name not in seen:

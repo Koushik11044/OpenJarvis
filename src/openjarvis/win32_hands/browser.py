@@ -207,6 +207,35 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
     cfg = controller.config
 
     @registry.register(
+        name="open_url",
+        description=(
+            "Open a website URL or web search URL directly inside the user's real browser window "
+            "(defaults to Google Chrome with the configured profile)."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Site keyword or HTTP/HTTPS URL (e.g. 'youtube', 'https://www.google.com/search?q=antigravity').",
+                },
+                "browser": {
+                    "type": "string",
+                    "enum": ["default", "chrome", "brave", "edge"],
+                    "description": "Target browser ('default' or 'chrome' uses Google Chrome).",
+                },
+            },
+            "required": ["url"],
+        },
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    async def open_url(url: str, browser: str = "default") -> dict[str, Any]:
+        cleaned = (url or "").strip()
+        if not cleaned:
+            return {"ok": False, "error": "url is required for open_url."}
+        return launch_in_browser(cleaned, browser, cfg)
+
+    @registry.register(
         name="smart_open_web_or_youtube",
         description=(
             "Primary 1-step web & YouTube launcher (defaults to the user's real Google Chrome; pass browser='brave' "

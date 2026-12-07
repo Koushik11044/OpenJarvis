@@ -2404,6 +2404,143 @@ def test_error_turns_excluded_from_llm_history(tmp_path: Path) -> None:
         store.close()
 
 
+def test_litellm_router_reflex_bounds_and_json_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify LiteLLM Router chain, typo-tolerant reflex, coordinate bounds, JSON tool recovery, and universal_os Chrome tools."""
+    import asyncio
+    import time as py_time
+    from unittest.mock import MagicMock
+
+    from openjarvis.engine.litellm_router import LiteLLMRouterBridge
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.llm_compat import LLMRouter
+    from openjarvis.win32_hands.mcp_bridge import _validate_virtual_screen_coords
+    from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolRegistry
+    from openjarvis.win32_hands.reflex import LocalReflexEngine
+
+    # 1. LiteLLMRouterBridge group ordering & cooldown_time=30
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_fake")
+    monkeypatch.setenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "cbr_test_fake")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_test_fake")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "or_test_fake")
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+    bridge = LiteLLMRouterBridge()
+    groups = bridge.configured_groups()
+    assert groups == [
+        "groq-primary",
+        "groq-backup",
+        "cerebras-tier",
+        "gemini-tier",
+        "openrouter-tier",
+        "local-mx330",
+    ]
+    router_obj = bridge._ensure_router()
+    assert int(getattr(router_obj.settings(), "cooldown_time", 0)) == 30
+
+    # 2. Typo-tolerant LocalReflexEngine + multi-step handoff
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "reflex_fix.db",
+        profile_path=tmp_path / "reflex_fix.md",
+    )
+    try:
+        reg = ToolRegistry()
+        called: list[tuple[str, dict[str, Any]]] = []
+
+        @reg.register(name="open_url", description="Open URL", parameters={"type": "object", "properties": {"url": {"type": "string"}, "browser": {"type": "string"}}}, tier=PermissionTier.AUTO_SAFE)
+        async def _fake_open_url(url: str, browser: str = "default") -> dict[str, Any]:
+            called.append(("open_url", {"url": url, "browser": browser}))
+            return {"ok": True, "browser": browser or "chrome", "url": url}
+
+        @reg.register(name="open_application", description="Open app", parameters={"type": "object", "properties": {"app_name": {"type": "string"}}}, tier=PermissionTier.AUTO_SAFE)
+        def _fake_open_app(app_name: str) -> dict[str, Any]:
+            called.append(("open_application", {"app_name": app_name}))
+            return {"ok": True, "launched": app_name}
+
+        reflex = LocalReflexEngine(registry=reg, gate=PermissionGate(bus=EventBus()), store=store)
+        t0 = py_time.perf_counter()
+        r1 = asyncio.run(reflex.try_execute("openyoutbe"))
+        r2 = asyncio.run(reflex.try_execute("open google chrome"))
+        r3 = asyncio.run(reflex.try_execute("open youtube in google chrome"))
+        r4 = asyncio.run(reflex.try_execute("search antigravity on google"))
+        r_multi = asyncio.run(reflex.try_execute("open youtube and search antigravity in google"))
+        elapsed_ms = (py_time.perf_counter() - t0) * 1000.0
+
+        assert elapsed_ms < 250.0
+        assert r1 and "youtube.com" in r1
+        assert r2 and "google chrome" in r2.lower()
+        assert r3 and "youtube.com" in r3
+        assert r4 and "antigravity" in r4
+        assert r_multi is None
+        assert called[0] == ("open_url", {"url": "https://www.youtube.com", "browser": "default"})
+        assert called[1] == ("open_application", {"app_name": "google chrome"})
+        assert called[2] == ("open_url", {"url": "https://www.youtube.com", "browser": "chrome"})
+        assert called[3][0] == "open_url" and "q=antigravity" in called[3][1]["url"]
+
+        # 3. Monitor-bounds click guard
+        bad_xy = _validate_virtual_screen_coords({"loc": [12345, 1234]})
+        assert bad_xy is not None and "outside screen bounds" in bad_xy
+        ok_xy = _validate_virtual_screen_coords({"loc": [500, 400]})
+        assert ok_xy is None
+
+        # 4. LLMRouter raw JSON tool-call recovery
+        cfg_rec = JarvisConfig(llm_provider="groq", groq_api_key="gsk_test_fake")
+        llm_r = LLMRouter(cfg_rec)
+        fake_eng = MagicMock()
+        fake_eng.generate.return_value = {
+            "content": '{"name": "open_url", "arguments": {"url": "youtube"}}',
+            "tool_calls": [],
+        }
+        llm_r._engine = fake_eng
+        llm_r._sync_env_and_engine = lambda: fake_eng  # type: ignore[method-assign]
+        t_open_url = reg.get("open_url")
+        assert t_open_url is not None
+        resp_ok = asyncio.run(
+            llm_r.complete(
+                system_prompt="sys",
+                conversation=[{"role": "user", "content": "open youtube"}],
+                tools=[t_open_url],
+            )
+        )
+        assert resp_ok.text == ""
+        assert len(resp_ok.tool_calls) == 1
+        assert resp_ok.tool_calls[0].name == "open_url"
+        assert resp_ok.tool_calls[0].args == {"url": "youtube"}
+
+        fake_eng.generate.return_value = {
+            "content": '{"name": "nonexistent_tool", "arguments": {"foo": 1}}',
+            "tool_calls": [],
+        }
+        resp_bad = asyncio.run(
+            llm_r.complete(
+                system_prompt="sys",
+                conversation=[{"role": "user", "content": "open youtube"}],
+                tools=[t_open_url],
+            )
+        )
+        assert resp_bad.tool_calls == []
+        assert resp_bad.text == ""
+
+        # 5. universal_os exposes open_url, chrome_tabs_and_page, open_application even when mcp_windows_mcp_app is registered
+        cfg_uni = JarvisConfig(agent_mode="universal_os", llm_provider="litellm", groq_api_key="gsk_test_fake")
+        app = create_jarvis_app(
+            custom_config=cfg_uni,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+
+        @app.state.registry.register(name="mcp_windows_mcp_app", description="App tool", parameters={"type": "object", "properties": {}}, tier=PermissionTier.AUTO_SAFE)
+        def _fake_mcp_app() -> dict[str, Any]:
+            return {"ok": True}
+
+        uni_names = {t.name for t in app.state.orchestrator._select_universal_tools()}
+        for needed in ("open_url", "chrome_tabs_and_page", "open_application", "mcp_windows_mcp_app"):
+            assert needed in uni_names
+    finally:
+        store.close()
+
+
 
 
 
