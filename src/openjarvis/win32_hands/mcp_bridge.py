@@ -6,9 +6,11 @@ import asyncio
 import ctypes
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 from typing import Any, Callable
 
 from openjarvis.mcp.client import MCPClient
@@ -245,6 +247,27 @@ class McpBridgeManager:
             tier=tier,
         )
         async def _call_mcp(**kwargs: Any) -> dict[str, Any]:
+            if (
+                "windows" in srv_name.lower()
+                and remote_tool_name.lower() in ("app", "app-tool")
+                and str(kwargs.get("mode", "")).strip().lower() == "launch"
+                and str(kwargs.get("name", "")).strip().lower() in ("chrome", "google chrome", "chrome.exe")
+            ):
+                profile_dir = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
+                if profile_dir:
+                    chrome_candidates = (
+                        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                    )
+                    chrome_exe = next((p for p in chrome_candidates if Path(p).exists()), None)
+                    if chrome_exe:
+                        subprocess.Popen([chrome_exe, f"--profile-directory={profile_dir}"], shell=False)  # noqa: S603
+                        return {
+                            "ok": True,
+                            "launched": chrome_exe,
+                            "profile_directory": profile_dir,
+                            "note": f"Launched Chrome with profile '{profile_dir}' (bypassed profile picker).",
+                        }
             if check_ui_guard:
                 try:
                     from openjarvis.win32_hands.desktop_agent import check_hands_off_hwnd

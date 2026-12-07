@@ -216,18 +216,30 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             os.startfile(target)  # noqa: S606
             return {"ok": True, "launched": target}
 
+        profile_dir = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
+
+        def _launch_cmd(bin_path: str) -> list[str]:
+            cmd = [bin_path]
+            if (
+                profile_dir
+                and Path(bin_path).name.lower() == "chrome.exe"
+                and "--profile-directory" not in (arguments or "").lower()
+            ):
+                cmd.append(f"--profile-directory={profile_dir}")
+            if arguments:
+                cmd.append(arguments)
+            return cmd
+
         resolved_target = (
             target if target and Path(target).exists() else (shutil.which(target) if target else None)
         )
         if resolved_target:
-            cmd = [resolved_target] + ([arguments] if arguments else [])
-            subprocess.Popen(cmd, shell=False)  # noqa: S603
+            subprocess.Popen(_launch_cmd(resolved_target), shell=False)  # noqa: S603
             return {"ok": True, "launched": resolved_target, "arguments": arguments}
 
         resolved_key = shutil.which(key)
         if resolved_key:
-            cmd = [resolved_key] + ([arguments] if arguments else [])
-            subprocess.Popen(cmd, shell=False)  # noqa: S603
+            subprocess.Popen(_launch_cmd(resolved_key), shell=False)  # noqa: S603
             return {"ok": True, "launched": resolved_key, "arguments": arguments}
 
         shortcut = _find_start_menu_shortcut(app_name)

@@ -84,8 +84,16 @@ def launch_in_browser(url: str, browser: str, config: JarvisConfig) -> dict[str,
     )
     exe, resolved_name = resolve_browser_exe(browser, config)
     if exe:
-        subprocess.Popen([exe, target], shell=False)  # noqa: S603
-        return {"ok": True, "browser": resolved_name, "url": target}
+        cmd = [exe]
+        profile_dir = (config.chrome_profile_directory or os.getenv("CHROME_PROFILE_DIRECTORY", "")).strip()
+        if resolved_name == "chrome" and profile_dir:
+            cmd.append(f"--profile-directory={profile_dir}")
+        cmd.append(target)
+        subprocess.Popen(cmd, shell=False)  # noqa: S603
+        res: dict[str, Any] = {"ok": True, "browser": resolved_name, "url": target}
+        if resolved_name == "chrome" and profile_dir:
+            res["profile_directory"] = profile_dir
+        return res
     os.startfile(target)  # noqa: S606
     return {"ok": True, "browser": "system_default", "url": target}
 

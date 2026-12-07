@@ -143,6 +143,12 @@ class JarvisConfig(BaseModel):
     default_browser: str = Field(
         default_factory=lambda: os.getenv("DEFAULT_BROWSER", "chrome").strip().lower()
     )
+    chrome_profile_directory: str = Field(
+        default_factory=lambda: os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
+    )
+    chrome_profile_name: str = Field(
+        default_factory=lambda: os.getenv("CHROME_PROFILE_NAME", "").strip()
+    )
     followup_window_seconds: float = Field(
         default_factory=lambda: float(os.getenv("FOLLOWUP_WINDOW_SECONDS", "4.5"))
     )
@@ -225,6 +231,8 @@ class JarvisConfig(BaseModel):
         mic_raw = os.getenv("MIC_DEVICE_INDEX", "").strip()
         self.mic_device_index = int(mic_raw) if mic_raw.lstrip("-").isdigit() else None
         self.default_browser = os.getenv("DEFAULT_BROWSER", "chrome").strip().lower()
+        self.chrome_profile_directory = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
+        self.chrome_profile_name = os.getenv("CHROME_PROFILE_NAME", "").strip()
         self.runtime.auto_duck_audio = os.getenv("AUTO_DUCK_AUDIO", "true").lower() == "true"
         self.runtime.hud_opacity = max(70, min(100, int(os.getenv("HUD_OPACITY", "94"))))
         self.runtime.edge_halo_enabled = os.getenv("EDGE_HALO_ENABLED", "true").lower() == "true"
@@ -283,6 +291,8 @@ class JarvisConfig(BaseModel):
             "AMBIENT_SLEEP_SECONDS",
             "OBSIDIAN_VAULT_PATH",
             "DEFAULT_BROWSER",
+            "CHROME_PROFILE_DIRECTORY",
+            "CHROME_PROFILE_NAME",
             "WAKE_CHIME_ENABLED",
             "MORNING_BRIEFING_HOUR",
             "NTFY_TOPIC_URL",

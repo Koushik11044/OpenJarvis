@@ -365,9 +365,18 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         )
 
         persona = UNIVERSAL_OS_PERSONA if self.agent_mode == "universal_os" else JARVIS_PERSONA
+        chrome_pref = (self.config.chrome_profile_name or self.config.chrome_profile_directory or "").strip()
+        chrome_dir = (self.config.chrome_profile_directory or "").strip()
+        chrome_rule = (
+            f"\nChrome Profile Preference: Always use Google Chrome profile '{chrome_pref}' "
+            f"(--profile-directory='{chrome_dir}'). If Chrome's 'Who's using Chrome?' picker is open, "
+            f"click '{chrome_pref}' — never Work or other profiles."
+            if chrome_pref
+            else ""
+        )
         return (
             f"{persona}\n"
-            f"Time: {now_local} | Default Browser: {self.config.default_browser} | DND: {self.config.runtime.dnd_enabled} | AgentMode: {self.agent_mode}\n"
+            f"Time: {now_local} | Default Browser: {self.config.default_browser} | DND: {self.config.runtime.dnd_enabled} | AgentMode: {self.agent_mode}{chrome_rule}\n"
             f"{fg_line}"
             f"Active Timers: {timers_block}{voice_rule}\n\n"
             f"=== USER PROFILE ===\n{profile_md}\n\n"

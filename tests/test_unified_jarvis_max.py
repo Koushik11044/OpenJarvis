@@ -2229,6 +2229,71 @@ def test_universal_os_codex_mode_hybrid_and_browser_use(
         store.close()
 
 
+def test_chrome_profile_directory_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--profile-directory` override in `launch_in_browser`, `open_application`, and prompt."""
+    import subprocess
+    from openjarvis.win32_hands import browser as browser_mod
+    from openjarvis.win32_hands import windows_os as win_os_mod
+    from openjarvis.win32_hands.permissions import ToolRegistry
+
+    spawned: list[list[str]] = []
+
+    class _FakeProc:
+        pid = 1234
+
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda cmd, **kw: spawned.append(list(cmd)) or _FakeProc(),
+    )
+    monkeypatch.setattr(
+        browser_mod,
+        "resolve_browser_exe",
+        lambda _pref, _cfg: (r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome"),
+    )
+
+    cfg = JarvisConfig(
+        chrome_profile_directory="Profile 1",
+        chrome_profile_name="Personal Account",
+    )
+    launch_res = browser_mod.launch_in_browser("https://example.com", "chrome", cfg)
+    assert launch_res["ok"] is True
+    assert launch_res.get("profile_directory") == "Profile 1"
+    assert spawned[-1] == [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "--profile-directory=Profile 1",
+        "https://example.com",
+    ]
+
+    monkeypatch.setenv("CHROME_PROFILE_DIRECTORY", "Profile 1")
+    fake_chrome = tmp_path / "chrome.exe"
+    fake_chrome.write_text("", encoding="utf-8")
+    monkeypatch.setitem(win_os_mod._KNOWN_APPS, "chrome", str(fake_chrome))
+    reg = ToolRegistry()
+    win_os_mod.register_windows_tools(reg)
+    app_res = reg.get("open_application").handler(app_name="chrome")
+    assert app_res["ok"] is True
+    assert spawned[-1] == [str(fake_chrome), "--profile-directory=Profile 1"]
+
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "chrome_prompt.db",
+        profile_path=tmp_path / "chrome_prompt.md",
+    )
+    try:
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        prompt = app.state.orchestrator._build_system_prompt("open chrome", channel="text")
+        assert "--profile-directory='Profile 1'" in prompt
+        assert "Personal Account" in prompt
+    finally:
+        store.close()
+
+
 
 
 

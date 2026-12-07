@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from typing import Any
 from urllib.parse import urlparse
@@ -165,11 +166,17 @@ def register_browser_use_tools(registry: ToolRegistry, config: JarvisConfig) -> 
 
         try:
             llm, allow_vision, label = _build_browser_use_llm(config)
-            exe, _ = resolve_browser_exe("default", config)
+            exe, resolved_name = resolve_browser_exe("default", config)
             browser_kw: dict[str, Any] = {"headless": bool(headless)}
             if exe:
                 browser_kw["executable_path"] = exe
-            browser = Browser("chromium", **browser_kw)
+            profile_dir = (
+                config.chrome_profile_directory or os.getenv("CHROME_PROFILE_DIRECTORY", "")
+            ).strip()
+            if resolved_name == "chrome" and profile_dir:
+                browser = Browser("chrome", profile=profile_dir, **browser_kw)
+            else:
+                browser = Browser("chromium", **browser_kw)
             is_local_backend = label.startswith(("local:", "ollama:"))
             run_timeout = 120.0 if is_local_backend else 180.0
             agent_kwargs: dict[str, Any] = {
