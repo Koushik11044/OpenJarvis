@@ -563,6 +563,7 @@ def create_hud_bridge_router() -> APIRouter:
             "gemini",
             "ollama",
             "local",
+            "hybrid",
             "openai",
             "openrouter",
             "auto",
@@ -898,7 +899,7 @@ def create_hud_bridge_router() -> APIRouter:
             "ok": True,
             "openjarvis_rust": RUST_AVAILABLE,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
-            "available_agents": sorted(AgentRegistry.keys()),
+            "available_agents": sorted(set(AgentRegistry.keys()) | {"universal_os"}),
             "engine": st.orchestrator.llm.active_provider_name(),
             "ollama": ollama_st,
             "tool_count": len(all_tools),
@@ -921,7 +922,7 @@ def create_hud_bridge_router() -> APIRouter:
             event="agent_mode_changed",
             agent_mode=getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
         )
-        return {**res, "available_agents": sorted(AgentRegistry.keys())}
+        return {**res, "available_agents": sorted(set(AgentRegistry.keys()) | {"universal_os"})}
 
     @router.post("/api/openjarvis/connectors/sync")
     async def sync_connectors_api(

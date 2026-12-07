@@ -358,7 +358,11 @@ def test_local_ollama_unlimited_mode_and_runtime_toggle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify local Ollama discovery, offline_mode DualGear routing, and HUD runtime toggle."""
-    cfg = JarvisConfig(llm_provider="groq", ollama_model="qwen2.5:3b")
+    cfg = JarvisConfig(
+        llm_provider="groq",
+        ollama_model="qwen2.5:3b",
+        agent_mode="jarvis_desktop",
+    )
     store = UnifiedDesktopStore(
         db_path=tmp_path / "ollama_test.db",
         profile_path=tmp_path / "PROFILE.md",
@@ -2121,6 +2125,108 @@ def test_phase4_rag_threshold_isolation_and_fts_stopwords(
         assert mem_hits == []
     finally:
         vec_store.close()
+
+
+def test_universal_os_codex_mode_hybrid_and_browser_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify universal_os 7-primitive mode, local/hybrid LLM routing, Windows-MCP tiers & browser_use_task."""
+    import asyncio
+
+    from fastapi.testclient import TestClient
+
+    from openjarvis.core.tool_pruner import all_pruner_bucket_tool_names
+    from openjarvis.engine.dual_gear import _strip_think_tags
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.server.hud_app import create_jarvis_app
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.llm_compat import LLMRouter, _strip_think_blocks
+    from openjarvis.win32_hands.mcp_bridge import _classify_mcp_tier
+    from openjarvis.win32_hands.permissions import PermissionTier
+
+    # 1. local & hybrid provider routing + <think> stripping
+    cfg_local = JarvisConfig(
+        llm_provider="local",
+        local_llm_base_url="http://127.0.0.1:8080/v1",
+        local_llm_model="Qwen3-4B-Q4_K_M",
+        groq_api_key="gsk-test",
+        gemini_api_key="gem-test",
+    )
+    router = LLMRouter(cfg_local)
+    eng = router._sync_env_and_engine()
+    assert eng._provider_order(multimodal=False) == ["local", "ollama"]
+    assert "local (Qwen3-4B-Q4_K_M)" == router.active_provider_name()
+
+    cfg_hybrid = JarvisConfig(
+        llm_provider="hybrid",
+        local_llm_base_url="http://127.0.0.1:8080/v1",
+        local_llm_model="Qwen3-4B-Q4_K_M",
+        groq_api_key="gsk-test",
+        gemini_api_key="gem-test",
+    )
+    h_router = LLMRouter(cfg_hybrid)
+    h_eng = h_router._sync_env_and_engine()
+    assert h_eng._provider_order(multimodal=False) == ["local", "groq", "gemini", "ollama"]
+    assert h_eng._provider_order(multimodal=True) == ["gemini", "local", "ollama"]
+    assert _strip_think_tags("<think>internal plan</think>\nDone cleanly.") == "Done cleanly."
+    assert _strip_think_blocks("<think>cut off mid thought") == ""
+
+    # 2. Windows-MCP safety tier classification
+    assert _classify_mcp_tier("State-Tool", "windows_mcp") == PermissionTier.AUTO_READ
+    assert _classify_mcp_tier("Click-Tool", "windows_mcp") == PermissionTier.AUTO_SAFE
+    assert _classify_mcp_tier("Shell-Tool", "windows_mcp") == PermissionTier.CONFIRM
+    assert _classify_mcp_tier("Powershell-Tool", "windows_mcp") == PermissionTier.CONFIRM
+
+    # 3. universal_os tool surface + browser_use_task 1:1 parity + risky task guard + mode API
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "uni.db",
+        profile_path=tmp_path / "uni_prof.md",
+    )
+    try:
+        app = create_jarvis_app(
+            custom_config=cfg_local,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        reg = app.state.registry
+        assert reg.get("browser_use_task") is not None
+        assert "browser_use_task" in all_pruner_bucket_tool_names()
+
+        risky_bu = asyncio.run(
+            reg.get("browser_use_task").handler(task="Checkout and confirm payment now")
+        )
+        assert risky_bu["ok"] is False and risky_bu["requires_confirmation"] is True
+        bad_url = asyncio.run(
+            reg.get("browser_use_task").handler(
+                task="Read page", start_url="file:///c:/windows/win.ini"
+            )
+        )
+        assert bad_url["ok"] is False
+
+        with TestClient(app) as client:
+            sw = client.post(
+                "/api/openjarvis/agent-mode",
+                json={"agent_mode": "universal_os"},
+            ).json()
+            assert sw["ok"] is True and sw["agent_mode"] == "universal_os"
+            assert "universal_os" in sw["available_agents"]
+
+            uni_names = {t.name for t in app.state.orchestrator._select_universal_tools()}
+            for expected in (
+                "agent_browser",
+                "browser_use_task",
+                "run_powershell",
+                "run_python_task",
+                "search_local_files",
+                "search_codebase",
+                "manage_file",
+            ):
+                assert expected in uni_names
+            assert "smart_open_web_or_youtube" not in uni_names
+            assert "summarize_youtube_video" not in uni_names
+            assert "get_weather" not in uni_names
+    finally:
+        store.close()
 
 
 

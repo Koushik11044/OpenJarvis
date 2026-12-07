@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
 from pathlib import Path
@@ -18,7 +19,28 @@ from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.mcp_bridge")
 
-_SAFE_READ_PREFIX = re.compile(r"^(?:get|list|read|search|query|fetch|inspect)_?", re.I)
+_SAFE_READ_PREFIX = re.compile(
+    r"^(?:get|list|read|search|query|fetch|inspect|state|snapshot|scrape|wait|displayinventory|screenshot)_?",
+    re.I,
+)
+_CONFIRM_MCP_RE = re.compile(
+    r"(?:shell|powershell|cmd|bash|exec|delete|remove|rm|kill|shutdown|format)",
+    re.I,
+)
+_UI_GUARD_MCP_RE = re.compile(
+    r"(?:click|type|move|drag|scroll|shortcut|hotkey|key|app|clipboard)",
+    re.I,
+)
+
+
+def _classify_mcp_tier(raw_tname: str, srv_name: str = "") -> PermissionTier:
+    if _CONFIRM_MCP_RE.search(raw_tname):
+        return PermissionTier.CONFIRM
+    if _SAFE_READ_PREFIX.match(raw_tname):
+        return PermissionTier.AUTO_READ
+    if "windows" in srv_name.lower() and _UI_GUARD_MCP_RE.search(raw_tname):
+        return PermissionTier.AUTO_SAFE
+    return PermissionTier.CONFIRM
 _WIN_SAFE_PASSTHROUGH = [
     "SYSTEMDRIVE",
     "SYSTEMROOT",
@@ -60,7 +82,11 @@ def load_mcp_config(config_path: Path | None = None) -> dict[str, dict[str, Any]
 
 
 def _build_mcp_env(spec: dict[str, Any]) -> dict[str, str]:
-    extra_env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+    extra_env = {
+        "PYTHONIOENCODING": "utf-8",
+        "NO_COLOR": "1",
+        **{str(k): str(v) for k, v in (spec.get("env") or {}).items()},
+    }
     return build_safe_env(passthrough=_WIN_SAFE_PASSTHROUGH, extra=extra_env)
 
 
@@ -162,7 +188,7 @@ class McpBridgeManager:
 
             try:
                 client, specs = await asyncio.wait_for(
-                    asyncio.to_thread(_connect_and_list), timeout=12.0
+                    asyncio.to_thread(_connect_and_list), timeout=25.0
                 )
                 self._clients[srv_name] = client
                 for t in specs:
@@ -175,12 +201,8 @@ class McpBridgeManager:
                         "type": "object",
                         "properties": {},
                     }
-                    tier = (
-                        PermissionTier.AUTO_READ
-                        if _SAFE_READ_PREFIX.match(raw_tname)
-                        else PermissionTier.CONFIRM
-                    )
-                    self._bind_mcp_tool(full_name, desc, schema, tier, client, raw_tname)
+                    tier = _classify_mcp_tier(raw_tname, srv_name)
+                    self._bind_mcp_tool(full_name, desc, schema, tier, client, raw_tname, srv_name)
                     self.loaded_tools.append(full_name)
             except Exception as exc:
                 for leftover in holder:
@@ -188,7 +210,7 @@ class McpBridgeManager:
                         await asyncio.to_thread(leftover.close)
                     except Exception:
                         pass
-                errors[srv_name] = str(exc)
+                errors[srv_name] = str(exc) or type(exc).__name__
 
         if self.on_reload is not None:
             try:
@@ -212,7 +234,10 @@ class McpBridgeManager:
         tier: PermissionTier,
         client: MCPClient,
         remote_tool_name: str,
+        srv_name: str = "",
     ) -> None:
+        check_ui_guard = "windows" in srv_name.lower() and _UI_GUARD_MCP_RE.search(remote_tool_name)
+
         @self.registry.register(
             name=full_name,
             description=desc,
@@ -220,6 +245,20 @@ class McpBridgeManager:
             tier=tier,
         )
         async def _call_mcp(**kwargs: Any) -> dict[str, Any]:
+            if check_ui_guard:
+                try:
+                    from openjarvis.win32_hands.desktop_agent import check_hands_off_hwnd
+
+                    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                    blocked = check_hands_off_hwnd(fg) if fg else None
+                    if blocked:
+                        return {
+                            "ok": False,
+                            "hands_off_blocked": True,
+                            "error": f"HANDS_OFF safety guard refuses Windows-MCP UI action inside '{blocked}'.",
+                        }
+                except Exception:
+                    pass
             try:
                 return await asyncio.to_thread(client.call_tool, remote_tool_name, kwargs)
             except Exception as exc:

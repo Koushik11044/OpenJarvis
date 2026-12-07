@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -18,6 +19,13 @@ from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.permissions import ToolDef
 
 logger = logging.getLogger("jarvis.llm")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
+
+
+def _strip_think_blocks(text: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", text or "")
+    cleaned = re.sub(r"</think>", "", cleaned, flags=re.I)
+    return cleaned.strip()
 
 
 @dataclass
@@ -53,13 +61,14 @@ class LLMRouter:
             os.environ.pop(key, None)
 
     def _sync_env_and_engine(self) -> DualGearEngine:
-        eff_provider = (
-            "ollama"
-            if self.config.runtime.offline_mode
-            else (self.config.llm_provider or "groq")
-        )
-        if self.config.llm_provider == "ollama":
+        pref = (self.config.llm_provider or "groq").strip().lower()
+        if pref == "local":
+            eff_provider = "local"
+        elif self.config.runtime.offline_mode or pref == "ollama":
             self.config.runtime.offline_mode = True
+            eff_provider = "ollama"
+        else:
+            eff_provider = pref
         os.environ["LLM_PROVIDER"] = eff_provider
 
         self._set_or_clear_env("GEMINI_API_KEY", self.config.gemini_api_key)
@@ -133,6 +142,9 @@ class LLMRouter:
         if pref == "local":
             lbl = self.config.local_llm_model or "server"
             return f"local ({lbl})"
+        if pref == "hybrid":
+            lbl = self.config.local_llm_model or "local"
+            return f"hybrid ({lbl}+cloud)"
         if pref == "openrouter" and self.config.openrouter_api_key:
             return f"openrouter ({self.config.openrouter_model})"
         if self.config.runtime.offline_mode or pref == "ollama":
@@ -285,7 +297,10 @@ class LLMRouter:
                     args=parsed_args if isinstance(parsed_args, dict) else {},
                 )
             )
-        return LLMResponse(text=str(raw.get("content") or "").strip(), tool_calls=parsed_calls)
+        return LLMResponse(
+            text=_strip_think_blocks(str(raw.get("content") or "")),
+            tool_calls=parsed_calls,
+        )
 
     async def stream_text(
         self,

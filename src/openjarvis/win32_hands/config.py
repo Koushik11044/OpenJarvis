@@ -115,6 +115,9 @@ class JarvisConfig(BaseModel):
     llm_provider: str = Field(
         default_factory=lambda: os.getenv("LLM_PROVIDER", "groq").strip().lower()
     )
+    agent_mode: str = Field(
+        default_factory=lambda: os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
+    )
     gemini_model: str = Field(
         default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
     )
@@ -202,6 +205,7 @@ class JarvisConfig(BaseModel):
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
         self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
         self.llm_provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
+        self.agent_mode = os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
         self.groq_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()

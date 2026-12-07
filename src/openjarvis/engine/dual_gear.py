@@ -7,6 +7,7 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Dict, List
@@ -94,6 +95,15 @@ def _decode_image_b64(raw_b64: str) -> bytes:
     if raw_b64.startswith("data:") and "," in raw_b64:
         raw_b64 = raw_b64.split(",", 1)[1]
     return base64.b64decode(raw_b64)
+
+
+_THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
+
+
+def _strip_think_tags(text: str) -> str:
+    cleaned = _THINK_TAG_RE.sub("", text or "")
+    cleaned = re.sub(r"</think>", "", cleaned, flags=re.I)
+    return cleaned.strip()
 
 
 @EngineRegistry.register("dual_gear")
@@ -256,6 +266,25 @@ class DualGearEngine(InferenceEngine):
         has_local = self._local is not None
         if pref == "local":
             return ["local", "ollama"] if has_local else ["local"]
+        if pref == "hybrid":
+            keys = {
+                "groq": bool(self._groq_key),
+                "gemini": bool(self._gemini_key),
+                "openai": bool(self._openai_key),
+                "openrouter": bool(self._openrouter_key),
+            }
+            if multimodal:
+                order = [p for p in ("gemini", "openai", "openrouter") if keys.get(p)]
+                if has_local:
+                    order.append("local")
+                order.append("ollama")
+                return order
+            chain = ["local"] if has_local else []
+            for p in ("groq", "gemini", "openrouter", "openai"):
+                if keys.get(p):
+                    chain.append(p)
+            chain.append("ollama")
+            return chain
         if pref == "ollama":
             return ["local", "ollama"] if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1" else ["ollama"]
         if pref == "openrouter":
@@ -572,13 +601,16 @@ class DualGearEngine(InferenceEngine):
                         raise EngineConnectionError(
                             "LOCAL_LLM_BASE_URL is empty. Configure a local OpenAI-compatible server URL in Settings."
                         )
-                    return self._local.generate(
+                    res = self._local.generate(
                         messages,
                         model=self._resolve_local_model(),
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **{k: v for k, v in kwargs.items() if k != "num_ctx"},
                     )
+                    if isinstance(res, dict) and res.get("content"):
+                        res["content"] = _strip_think_tags(str(res["content"]))
+                    return res
                 if provider == "ollama":
                     ol_model = self._resolve_ollama_model()
                     ol_kw = dict(kwargs)

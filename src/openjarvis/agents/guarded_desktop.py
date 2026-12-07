@@ -52,6 +52,10 @@ _ACTION_INTENT_RE = re.compile(
     r"\b(?:open|launch|play|put\s+on|search|find|look\s+up|add\s+to|todo|to-do|remind|type|write|move\s+to|go\s+to|switch|click|press|fill|choose|select|scroll|close\s+tab|create\s+a?\s*file|merge|convert|not\s+done|not\s+typed|still\s+not|try\s+again|you\s+did\s+not|didn'?t|you\s+do|do\s+the|paste|login|sign\s+in|continue|finish|complete|poster)\b",
     re.I,
 )
+_LAPTOP_NOUN_RE = re.compile(
+    r"\b(?:check|install|uninstall|rename|delete|remove|kill|copy|zip|unzip|download|upload|build|compile|run|execute|inspect|audit|fix|folder|directory|file|files|desktop|downloads|documents|window|windows|screen|monitor|browser|chrome|brave|edge|tab|url|website|site|app|program|exe|script|python|powershell|cmd|terminal|process|port|disk|cpu|ram|battery|wifi|bluetooth|volume|brightness|timer|reminder|note|notes|memory|git|repo|repository|code|workspace)\b",
+    re.I,
+)
 _FAKE_ACTION_CLAIM_RE = re.compile(
     r"\b(?:opening|playing|typing|moving|switching|switched|clicking|filling|scrolling|closing|merging|converting|let\s+me\s+(?:focus|interact|type|open|switch|move|click)|doing\s+that\s+now)\b"
     r"|i\s+(?:have|'ve)\s+(?:opened|typed|searched|clicked|launched|played|filled|added|created|navigated|switched|submitted|saved|sent|updated|closed)\b"
@@ -81,6 +85,48 @@ Core Operating Rules:
    - Multi-Agent Parallel Swarm / Chained DAG Workflows / Code Patching: `run_parallel_subagents`, `run_chained_workflow`, `dispatch_coding_task`, `apply_patch`, `git_status`/`git_diff`.
    - Dictation, Snippets, Styles & Rollback: `manage_voice_dictionary`, `manage_voice_snippets`, `manage_writing_contexts`, `undo_last_action`.
 3. Keep routine confirmations to 1 crisp sentence ("Sir"); give structured depth for code, debugging, and study explanations.
+"""
+
+
+_UNIVERSAL_OS_CORE_NAMES: tuple[str, ...] = (
+    "list_windows",
+    "read_window",
+    "act_in_app",
+    "open_application",
+    "agent_browser",
+    "browser_use_task",
+    "run_powershell",
+    "run_python_task",
+    "search_local_files",
+    "search_codebase",
+    "manage_file",
+    "query_second_brain",
+    "remember_fact",
+)
+
+_UNIVERSAL_WIN_MCP_KEEP: frozenset[str] = frozenset(
+    {
+        "mcp_windows_mcp_snapshot",
+        "mcp_windows_mcp_app",
+        "mcp_windows_mcp_click",
+        "mcp_windows_mcp_type",
+        "mcp_windows_mcp_scroll",
+        "mcp_windows_mcp_shortcut",
+        "mcp_windows_mcp_wait",
+    }
+)
+
+UNIVERSAL_OS_PERSONA = """You are J.A.R.V.I.S. (Universal OS Operator Mode) — a generalized, Codex-style autonomous agent controlling the user's Windows laptop end-to-end.
+
+Universal Operating Loop (Plan -> Act -> Observe -> Verify -> Fix):
+1. Pick the most direct universal primitive instead of app-specific workarounds:
+   - Windows desktop apps: Use `mcp_windows_mcp_*` UIA3 tools (`State-Tool`, `Click-Tool`, `Type-Tool`, `App-Tool`, `Shortcut-Tool`, `Scroll-Tool`) if loaded, OR `list_windows` -> `read_window` -> `act_in_app`.
+   - Websites: Use `agent_browser` (`open` -> `snapshot` -> `fill`/`click @eN` -> `press Enter` -> `snapshot`) for fast control, or `browser_use_task` for autonomous multi-page web tasks.
+   - Files, code, builds & settings: Prefer `run_python_task`, `search_local_files` (`fd`), `search_codebase` (`rg`), `manage_file`, or `run_powershell` whenever shell/code solves it faster and cleaner than GUI clicking.
+   - Memory: Use `query_second_brain` / `remember_fact`.
+2. ALWAYS verify the post-action state (window tree, DOM snapshot, file check, or command exit output) BEFORE declaring completion.
+3. NEVER claim or narrate an action ("Opening...", "Typed", "Done") unless you executed a tool and verified its output in this turn.
+4. If one strategy fails twice (or UI lacks accessibility controls), switch strategy (keyboard shortcut / `run_powershell` / `agent_browser` / `browser_use_task`) instead of repeating identical calls.
 """
 
 
@@ -145,7 +191,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self._guard = DesktopSecurityGuard()
         self._before_tool_call = before_tool_call
         self._trace_store = trace_store
-        self.agent_mode: str = "jarvis_desktop"
+        self.agent_mode: str = self.config.agent_mode
 
         if engine is not None or isinstance(bus, CoreEventBus):
             resolved_engine = engine or self.llm._sync_env_and_engine()
@@ -213,17 +259,17 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
     # -- Mode & Helper Controls ---------------------------------------------
 
     def set_agent_mode(self, mode: str) -> dict[str, Any]:
-        """Switch active execution brain ('jarvis_desktop', 'deep_research', 'minions', 'skillorchestra', etc.)."""
+        """Switch active execution brain ('universal_os', 'jarvis_desktop', 'deep_research', 'minions', etc.)."""
         clean = (mode or "jarvis_desktop").strip()
-        if clean == "jarvis_desktop" or AgentRegistry.contains(clean):
+        if clean in ("jarvis_desktop", "universal_os") or AgentRegistry.contains(clean):
             self.agent_mode = clean
             return {"ok": True, "agent_mode": clean}
-        return {"ok": False, "error": f"Unknown OpenJarvis agent '{clean}'", "available": list(AgentRegistry.keys())}
+        return {"ok": False, "error": f"Unknown OpenJarvis agent '{clean}'", "available": sorted(set(AgentRegistry.keys()) | {"universal_os"})}
 
     async def _run_specialized_openjarvis_agent(self, user_text: str) -> str | None:
         """Delegate when an OpenJarvis specialist mode (deep_research / minions / etc.) is active or requested."""
         mode = self.agent_mode
-        if mode == "jarvis_desktop":
+        if mode in ("jarvis_desktop", "universal_os"):
             return None
         if not AgentRegistry.contains(mode):
             return None
@@ -318,8 +364,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             else ""
         )
 
+        persona = UNIVERSAL_OS_PERSONA if self.agent_mode == "universal_os" else JARVIS_PERSONA
         return (
-            f"{JARVIS_PERSONA}\n"
+            f"{persona}\n"
             f"Time: {now_local} | Default Browser: {self.config.default_browser} | DND: {self.config.runtime.dnd_enabled} | AgentMode: {self.agent_mode}\n"
             f"{fg_line}"
             f"Active Timers: {timers_block}{voice_rule}\n\n"
@@ -332,6 +379,38 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         await self.gate.cancel_all()
         if self.stop_speech_fn:
             await self.stop_speech_fn()
+
+    def _select_universal_tools(self, *, has_image: bool = False) -> list[ToolDef]:
+        """Return compact universal 7-primitive tool surface for Codex-style `universal_os` mode."""
+        out: list[ToolDef] = []
+        seen: set[str] = set()
+        mcp_win_tools = [
+            t
+            for t in self.registry.all_tools()
+            if t.name in _UNIVERSAL_WIN_MCP_KEEP
+        ]
+        for t in mcp_win_tools:
+            if t.name not in seen:
+                out.append(t)
+                seen.add(t.name)
+        has_mcp_app = "mcp_windows_mcp_app" in seen
+        for name in _UNIVERSAL_OS_CORE_NAMES:
+            if name in ("list_windows", "read_window", "act_in_app") and mcp_win_tools:
+                # Keep native read_window/act_in_app only if Windows-MCP is unavailable
+                continue
+            if name == "open_application" and has_mcp_app:
+                continue
+            t = self.registry.get(name)
+            if t is not None and t.name not in seen:
+                out.append(t)
+                seen.add(t.name)
+        if has_image:
+            out = [t for t in out if t.name != "capture_screen"]
+        else:
+            cap = self.registry.get("capture_screen")
+            if cap is not None and cap.name not in seen:
+                out.append(cap)
+        return out
 
     def _core_action_fallback_tools(self) -> list[ToolDef]:
         out: list[ToolDef] = []
@@ -603,18 +682,35 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 conversation.append(user_turn)
 
                 system_prompt = self._build_system_prompt(user_text, channel=channel)
-                tools = select_relevant_tools(
-                    user_text,
-                    self.registry,
-                    recent_context=recent_ctx,
-                    max_tools=10,
-                    prior_tools=self._last_turn_tools,
-                )
+                if self.agent_mode == "universal_os":
+                    needs_tools = bool(
+                        _ACTION_INTENT_RE.search(user_text)
+                        or _LAPTOP_NOUN_RE.search(user_text)
+                        or image_bytes
+                        or bool(prior)
+                    )
+                    tools = (
+                        self._select_universal_tools(has_image=bool(image_bytes))
+                        if needs_tools
+                        else []
+                    )
+                else:
+                    tools = select_relevant_tools(
+                        user_text,
+                        self.registry,
+                        recent_context=recent_ctx,
+                        max_tools=10,
+                        prior_tools=self._last_turn_tools,
+                    )
                 if image_bytes:
                     tools = [t for t in tools if t.name != "capture_screen"]
 
                 if not tools and _ACTION_INTENT_RE.search(user_text):
-                    tools = self._core_action_fallback_tools()
+                    tools = (
+                        self._select_universal_tools(has_image=bool(image_bytes))
+                        if self.agent_mode == "universal_os"
+                        else self._core_action_fallback_tools()
+                    )
 
                 final_text = ""
                 anti_hallucination_retried = False
@@ -631,7 +727,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                         )
                         already_spoken = self._last_stream_spoke
                     else:
-                        max_steps = 18
+                        max_steps = 25 if self.agent_mode == "universal_os" else 18
                         for step in range(max_steps):
                             if self._interrupted:
                                 final_text = "Stopped, Sir."
@@ -739,7 +835,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                             if repeat_fail_hint:
                                 conversation.append({"role": "user", "content": repeat_fail_hint})
                         else:
-                            final_text = "I completed the 18-step autonomous limit for this task, Sir. Let me know if you'd like me to continue."
+                            final_text = f"I completed the {max_steps}-step autonomous limit for this task, Sir. Let me know if you'd like me to continue."
 
                 except Exception as exc:
                     logger.exception("Orchestrator turn failed")
