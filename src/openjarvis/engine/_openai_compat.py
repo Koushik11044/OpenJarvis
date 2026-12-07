@@ -79,6 +79,21 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     def _resolve_model_id(self, model: str) -> str:
         return resolve_model_id_for_engine(model, self.engine_id)
 
+    def _serialize_messages(self, messages: Sequence[Message]) -> List[Dict[str, Any]]:
+        return messages_to_dicts(
+            messages, openai_vision=bool(getattr(self, "_openai_vision", False))
+        )
+
+    @staticmethod
+    def _is_unsupported_tools_error(body: str) -> bool:
+        low = (body or "").lower()
+        return (
+            "does not support tools" in low
+            or "tools is not supported" in low
+            or ("tool" in low and "unsupported" in low)
+            or ("function" in low and ("not support" in low or "unsupported" in low))
+        )
+
     def generate(
         self,
         messages: Sequence[Message],
@@ -90,7 +105,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "model": self._resolve_model_id(model),
-            "messages": messages_to_dicts(messages),
+            "messages": self._serialize_messages(messages),
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": False,
@@ -102,7 +117,11 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         try:
             url = f"{self._api_prefix}/chat/completions"
             resp = self._client.post(url, json=payload)
-            if resp.status_code == 400 and "tools" in payload:
+            if (
+                resp.status_code == 400
+                and "tools" in payload
+                and self._is_unsupported_tools_error(resp.text)
+            ):
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
                 resp = self._client.post(url, json=payload)
@@ -182,7 +201,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     ) -> AsyncIterator[str]:
         payload: Dict[str, Any] = {
             "model": self._resolve_model_id(model),
-            "messages": messages_to_dicts(messages),
+            "messages": self._serialize_messages(messages),
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": True,
@@ -246,7 +265,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         **kwargs: Any,
     ) -> AsyncIterator["StreamChunk"]:
         """Yield StreamChunks with content, tool_calls, and finish_reason."""
-        msg_dicts = messages_to_dicts(messages)
+        msg_dicts = self._serialize_messages(messages)
         payload: Dict[str, Any] = {
             "model": self._resolve_model_id(model),
             "messages": msg_dicts,

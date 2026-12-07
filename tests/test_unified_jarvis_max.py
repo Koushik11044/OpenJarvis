@@ -1630,6 +1630,210 @@ def test_live_reliability_repos_and_voice_fixes(
         store.close()
 
 
+def test_phase1_brain_pruner_reflex_and_llm_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Phase 1: schemas, PermissionGate arg validation/cancel, pruner precision, reflex & failover."""
+    import asyncio
+    import json
+
+    from openjarvis.core.tool_pruner import select_relevant_tools
+    from openjarvis.core.types import Message, Role, ToolCall
+    from openjarvis.engine.dual_gear import DualGearEngine
+    from openjarvis.engine.groq import GroqEngine
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.server.hud_app import create_jarvis_app
+    from openjarvis.tools.skill_manage import SkillManageTool
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.llm_compat import LLMRouter
+    from openjarvis.win32_hands.permissions import (
+        PermissionGate,
+        PermissionTier,
+        ToolDef,
+        ToolRegistry,
+    )
+    from openjarvis.win32_hands.reflex import LocalReflexEngine
+
+    # 1. skill_manage steps schema has items + ToolDef normalizes typeless arrays
+    sm_spec = SkillManageTool().spec.parameters
+    assert "items" in sm_spec["properties"]["steps"]
+    td = ToolDef(
+        name="arr_tool",
+        description="test",
+        parameters={
+            "type": "object",
+            "properties": {"tags": {"type": "array"}, "meta": {"type": "object"}},
+            "required": ["tags"],
+        },
+        handler=lambda tags, meta=None: {"tags": tags, "meta": meta},
+    )
+    assert td.to_openai_schema()["function"]["parameters"]["properties"]["tags"]["items"] == {
+        "type": "string"
+    }
+
+    # 2. PermissionGate coerces JSON-stringified array/object, strips unknown kwargs & supports cancel_all()
+    gate = PermissionGate(bus=EventBus())
+    res = asyncio.run(
+        gate.execute(
+            td,
+            {"tags": '["a", "b"]', "meta": '{"k": 1}', "unexpected_kw": 99},
+        )
+    )
+    assert res.approved is True
+    assert res.output == {"tags": ["a", "b"], "meta": {"k": 1}}
+
+    bad_res = asyncio.run(gate.execute(td, {}))
+    assert bad_res.approved is False and bad_res.output["ok"] is False
+
+    confirm_td = ToolDef(
+        name="danger",
+        description="d",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda: {"ok": True},
+        tier=PermissionTier.CONFIRM,
+    )
+
+    async def _run_cancel() -> bool:
+        t = asyncio.create_task(gate.execute(confirm_td, {}))
+        await asyncio.sleep(0.02)
+        assert gate.has_pending
+        cancelled = await gate.cancel_all()
+        assert cancelled == 1
+        out = await t
+        return out.approved
+
+    assert asyncio.run(_run_cancel()) is False
+
+    # 3. Pruner precision & pure-chat zero-tool streaming
+    store = UnifiedDesktopStore(db_path=tmp_path / "phase1.db")
+    try:
+        app = create_jarvis_app(
+            custom_config=JarvisConfig(llm_provider="groq", gemini_api_key="", groq_api_key=""),
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        reg = app.state.registry
+        np_tools = [
+            t.name
+            for t in select_relevant_tools(
+                "open notepad and write hello world", reg, max_tools=10
+            )
+        ]
+        assert "open_application" in np_tools
+        assert "act_in_app" in np_tools
+        assert "summarize_youtube_video" not in np_tools
+        assert "agent_browser" not in np_tools
+
+        chat_tools = select_relevant_tools(
+            "what is photosynthesis?",
+            reg,
+            recent_context="Opened Notepad, Sir.",
+            max_tools=10,
+            prior_tools=["open_application", "act_in_app"],
+        )
+        assert chat_tools == []
+
+        # 4. Reflex skips web/multi-clause and matches 'open Tableau' (no substring skip on 'tab')
+        opened_apps: list[str] = []
+        rreg = ToolRegistry()
+
+        @rreg.register(
+            name="open_application",
+            description="Open app",
+            parameters={"type": "object", "properties": {"app_name": {"type": "string"}}},
+            tier=PermissionTier.AUTO_SAFE,
+        )
+        def _fake_open_app(app_name: str) -> dict:
+            opened_apps.append(app_name)
+            return {"ok": True, "launched": app_name}
+
+        reflex = LocalReflexEngine(registry=rreg, gate=PermissionGate(bus=EventBus()), store=store)
+        assert asyncio.run(reflex.try_execute("open youtube")) is None
+        assert asyncio.run(reflex.try_execute("set a 5 minute timer for pasta, then open youtube")) is None
+        tableau_reply = asyncio.run(reflex.try_execute("open Tableau"))
+        assert tableau_reply == "Opened Tableau, Sir."
+        assert opened_apps == ["Tableau"]
+    finally:
+        store.close()
+
+    # 5. Groq does not blacklist models on request-level HTTP 400
+    g_eng = GroqEngine(api_key="gsk-test")
+
+    class _Fake400:
+        status_code = 400
+        text = '{"error":{"message":"invalid schema in steps"}}'
+
+    monkeypatch.setattr(g_eng._client, "post", lambda *a, **k: _Fake400())
+    with pytest.raises(Exception):
+        g_eng.generate([Message(role=Role.USER, content="hi")], model="qwen/qwen3.8-27b")
+    assert g_eng._dead_models == set()
+
+    # 6. DualGear Gemini coalesces parallel tool responses into single user Content
+    dg = DualGearEngine()
+    dg._native_gemini_calls.update({"tc1", "tc2"})
+    dg._thought_sigs["tc1"] = b"sig1"
+
+    class _FakeGenAIModels:
+        def __init__(self) -> None:
+            self.seen_contents = None
+
+        def generate_content(self, *, model, contents, config):
+            self.seen_contents = contents
+            return type(
+                "R",
+                (),
+                {
+                    "candidates": [
+                        type(
+                            "C",
+                            (),
+                            {
+                                "content": type(
+                                    "M", (), {"parts": [type("P", (), {"text": "done", "function_call": None})()]}
+                                )()
+                            },
+                        )()
+                    ],
+                    "usage_metadata": None,
+                },
+            )()
+
+    fake_models = _FakeGenAIModels()
+    dg._gemini_key = "gem-test"
+    dg._google_client = type("GC", (), {"models": fake_models})()
+    dg._gemini_generate(
+        [
+            Message(role=Role.USER, content="run both"),
+            Message(
+                role=Role.ASSISTANT,
+                content="",
+                tool_calls=[
+                    ToolCall(id="tc1", name="t1", arguments=json.dumps({})),
+                    ToolCall(id="tc2", name="t2", arguments=json.dumps({})),
+                ],
+            ),
+            Message(role=Role.TOOL, name="t1", tool_call_id="tc1", content="r1"),
+            Message(role=Role.TOOL, name="t2", tool_call_id="tc2", content="r2"),
+        ],
+        model="gemini-2.5-flash",
+        temperature=0.2,
+        max_tokens=200,
+    )
+    assert len(fake_models.seen_contents) == 3
+    assert fake_models.seen_contents[2].role == "user"
+    assert len(fake_models.seen_contents[2].parts) == 2
+
+    # 7. LLMRouter offline_mode=True sets LLM_PROVIDER='ollama' without overwrite
+    rcfg = JarvisConfig(llm_provider="groq", groq_api_key="gsk-x")
+    rcfg.runtime.offline_mode = True
+    router = LLMRouter(rcfg, engine=dg)
+    router._sync_env_and_engine()
+    import os
+
+    assert os.environ.get("LLM_PROVIDER") == "ollama"
+
+
 
 
 

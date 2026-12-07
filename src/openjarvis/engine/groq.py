@@ -31,8 +31,23 @@ _DEFAULT_GROQ_MODELS = (
 def _is_chat_groq_model(model_id: str) -> bool:
     low = (model_id or "").lower()
     return bool(low) and not any(
-        tok in low for tok in ("whisper", "orpheus", "safeguard", "prompt-guard", "tts")
+        tok in low
+        for tok in (
+            "whisper",
+            "orpheus",
+            "safeguard",
+            "prompt-guard",
+            "guard",
+            "compound",
+            "allam",
+            "playai",
+            "tts",
+        )
     )
+
+
+def _strip_unsupported_groq_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in kwargs.items() if k not in ("num_ctx", "think", "num_gpu")}
 
 
 def _sanitize_groq_messages(messages: Sequence[Message]) -> List[Dict[str, Any]]:
@@ -61,11 +76,7 @@ class GroqEngine(_OpenAICompatibleEngine):
     ) -> None:
         resolved_key = (api_key or os.environ.get("GROQ_API_KEY", "")).strip() or None
         super().__init__(host=host, api_key=resolved_key, timeout=timeout)
-        self._dead_models: set[str] = {
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-        }
+        self._dead_models: set[str] = set()
         self._discovered_models: list[str] | None = None
 
     def _discover_chat_models(self) -> list[str]:
@@ -101,11 +112,27 @@ class GroqEngine(_OpenAICompatibleEngine):
                 out.append(ms)
         return out or ["qwen/qwen3.8-27b"]
 
-    def _record_bad_model_status(self, model_id: str, status_code: int) -> None:
-        if status_code in (400, 404):
+    def _record_bad_model_status(
+        self, model_id: str, status_code: int, body: str = ""
+    ) -> bool:
+        low = (body or "").lower()
+        is_missing_model = status_code == 404 or (
+            status_code == 400
+            and any(
+                tok in low
+                for tok in (
+                    "model_not_found",
+                    "model_decommissioned",
+                    "decommissioned",
+                    "does not exist",
+                )
+            )
+        )
+        if is_missing_model:
             self._dead_models.add(model_id)
             if self._discovered_models is None:
                 self._discover_chat_models()
+        return is_missing_model
 
     def generate(
         self,
@@ -120,6 +147,7 @@ class GroqEngine(_OpenAICompatibleEngine):
             raise EngineConnectionError("GROQ_API_KEY is not configured")
 
         sanitized = _sanitize_groq_messages(messages)
+        extra_kw = _strip_unsupported_groq_kwargs(kwargs)
         last_exc: Exception | None = None
         for candidate in self._candidate_models(model):
             payload: Dict[str, Any] = {
@@ -128,7 +156,7 @@ class GroqEngine(_OpenAICompatibleEngine):
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "stream": False,
-                **kwargs,
+                **extra_kw,
             }
             if "tools" in payload and "tool_choice" not in payload:
                 payload["tool_choice"] = "auto"
@@ -137,9 +165,9 @@ class GroqEngine(_OpenAICompatibleEngine):
                 resp = self._client.post(url, json=payload)
                 if resp.status_code == 413:
                     last_exc = EngineConnectionError(
-                        f"groq payload too large for '{candidate}' ({resp.status_code}); trying fallback"
+                        f"groq payload too large for '{candidate}' ({resp.status_code}); shift to long-context engine"
                     )
-                    continue
+                    break
                 if resp.status_code in (400, 404, 429):
                     body_low = resp.text.lower()
                     if resp.status_code == 429 or "tool_use_failed" in body_low:
@@ -147,11 +175,12 @@ class GroqEngine(_OpenAICompatibleEngine):
                             f"groq model '{candidate}' rejected ({resp.status_code}): {resp.text[:240]}"
                         )
                         continue
-                    self._record_bad_model_status(candidate, resp.status_code)
                     last_exc = EngineConnectionError(
                         f"groq model '{candidate}' rejected ({resp.status_code}): {resp.text[:240]}"
                     )
-                    continue
+                    if self._record_bad_model_status(candidate, resp.status_code, resp.text):
+                        continue
+                    break
                 resp.raise_for_status()
                 data = resp.json()
                 choices = data.get("choices") or []
@@ -226,30 +255,45 @@ class GroqEngine(_OpenAICompatibleEngine):
         if not self._api_key:
             raise EngineConnectionError("GROQ_API_KEY is not configured")
 
+        extra_kw = _strip_unsupported_groq_kwargs(kwargs)
+        clean_msgs = [
+            Message(
+                role=m.role,
+                content=m.content,
+                name=m.name,
+                tool_calls=m.tool_calls,
+                tool_call_id=m.tool_call_id,
+                metadata=m.metadata,
+            )
+            for m in messages
+        ]
         last_exc: Exception | None = None
         for candidate in self._candidate_models(model):
+            emitted = False
             try:
-                emitted = False
                 async for chunk in super().stream_full(
-                    messages,
+                    clean_msgs,
                     model=candidate,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    **kwargs,
+                    **extra_kw,
                 ):
                     emitted = True
                     yield chunk
                 if emitted:
                     return
-                return
             except EngineConnectionError as exc:
+                if emitted:
+                    raise
                 last_exc = exc
                 msg = str(exc)
-                if "404" in msg or "400" in msg:
-                    if "tool_use_failed" not in msg:
-                        self._record_bad_model_status(candidate, 404 if "404" in msg else 400)
-                if "404" in msg or "400" in msg or "429" in msg:
+                if self._record_bad_model_status(
+                    candidate, 404 if "404" in msg else 400, msg
+                ):
                     continue
+                if "429" in msg or "tool_use_failed" in msg.lower():
+                    continue
+                break
         if last_exc is not None:
             raise last_exc
 

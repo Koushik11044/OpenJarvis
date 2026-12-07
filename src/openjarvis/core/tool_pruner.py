@@ -2,15 +2,50 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import re
+from collections.abc import Sequence
 from typing import Any
+
+_STOPWORDS = frozenset(
+    {
+        "and",
+        "or",
+        "in",
+        "on",
+        "of",
+        "to",
+        "my",
+        "the",
+        "for",
+        "a",
+        "an",
+        "is",
+        "it",
+        "with",
+        "from",
+        "this",
+        "that",
+        "can",
+        "get",
+        "use",
+        "be",
+        "at",
+        "by",
+        "as",
+        "me",
+        "please",
+        "what",
+        "how",
+        "are",
+        "you",
+    }
+)
 
 _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
     # 1) Direct Web / YouTube / Chrome Tab / Music Launching
     (
         re.compile(
-            r"\b(?:play|put\s+on|youtube|yt|video|song|music|listen|watch\s+video|playlist|chrome|google|gemini|chatgpt|brave|edge|browser|tab|tabs|switch\s+to|go\s+to|close\s+tab|website|site|url|link|spotify|github|whatsapp|docs?|open|launch|start|transcript|flashcard|summarize\s+(?:the\s+)?(?:video|youtube))\b|https?://|\.(?:com|org|io|dev|net|in|ai)\b",
+            r"\b(?:play|put\s+on|youtube|yt|video|song|music|listen|watch\s+video|playlist|chrome|google|gemini|chatgpt|brave|edge|browser|tab|tabs|switch\s+to|go\s+to|close\s+tab|website|site|url|link|spotify|github|whatsapp|transcript|flashcard|summarize\s+(?:the\s+)?(?:video|youtube))\b|https?://|\.(?:com|org|io|dev|net|in|ai)\b",
             re.I,
         ),
         (
@@ -23,6 +58,11 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "browser_navigate",
             "browser_extract",
         ),
+    ),
+    # 1b) Direct App / Local Item Launching (avoids pulling YouTube/browser schemas on generic 'open')
+    (
+        re.compile(r"\b(?:open|launch|start)\b", re.I),
+        ("open_application", "find_and_open_local"),
     ),
     # 2) Physical App Operator, Typing, Pasting, Clicking & Desktop UI Controls
     (
@@ -409,13 +449,22 @@ def select_relevant_tools(
     if not q:
         return []
 
-    scan_text = q
-    if recent_context and (len(q) <= 48 or _FOLLOWUP_CUE_RE.search(q)):
-        scan_text = f"{q}\n{recent_context}"
+    by_name = {t.name: t for t in all_registered}
+    is_followup = bool(_FOLLOWUP_CUE_RE.search(q))
+    asked_question = bool(recent_context and recent_context.rstrip().endswith("?"))
+    has_direct_bucket = any(pattern.search(q) for pattern, _ in _BUCKETS)
+    use_context = bool(
+        recent_context
+        and (
+            is_followup
+            or asked_question
+            or (not has_direct_bucket and len(q) <= 36 and not q.endswith("?"))
+        )
+    )
+    scan_text = f"{q}\n{recent_context}" if use_context else q
 
     chosen: dict[str, Any] = {}
     bucket_hits: dict[str, int] = {}
-    by_name = {t.name: t for t in all_registered}
 
     for pattern, tool_names in _BUCKETS:
         if pattern.search(scan_text):
@@ -430,11 +479,7 @@ def select_relevant_tools(
                     bucket_hits[name] = bucket_hits.get(name, 0) + 1
 
     prior_set: set[str] = set()
-    if prior_tools and (
-        len(q) <= 80
-        or _FOLLOWUP_CUE_RE.search(q)
-        or recent_context.rstrip().endswith("?")
-    ):
+    if prior_tools and (is_followup or asked_question):
         for pname in prior_tools:
             ptool = (
                 registry.get(pname)
@@ -445,20 +490,29 @@ def select_relevant_tools(
                 prior_set.add(pname)
                 chosen[pname] = ptool
 
-    scan_low = scan_text.lower()
+    scan_words = {
+        w
+        for w in re.findall(r"[a-z0-9]+", scan_text.lower())
+        if len(w) >= 3 and w not in _STOPWORDS
+    }
     for tool in all_registered:
         desc = getattr(tool, "description", "")
         if desc.startswith(("[Custom Skill]", "[MCP:", "[Skill.md]")):
-            words = [
+            name_toks = {
                 w
-                for w in re.findall(r"[a-z0-9]{3,}", f"{tool.name} {desc.lower()}")
-                if w not in {"custom", "skill", "mcp", "the", "and", "for"}
-            ]
-            if any(w in scan_low for w in words):
+                for w in re.findall(r"[a-z0-9]{3,}", tool.name.lower())
+                if w not in _STOPWORDS
+            }
+            desc_toks = {
+                w
+                for w in re.findall(r"[a-z0-9]{3,}", desc.lower())
+                if w not in _STOPWORDS
+            }
+            if (name_toks and (name_toks & scan_words)) or len(desc_toks & scan_words) >= 2:
                 chosen[tool.name] = tool
                 bucket_hits[tool.name] = bucket_hits.get(tool.name, 0) + 1
 
-    if not chosen and _FOLLOWUP_CUE_RE.search(q):
+    if not chosen and is_followup:
         for core_name in (
             "list_windows",
             "read_window",
@@ -477,18 +531,29 @@ def select_relevant_tools(
 
     results = list(chosen.values())
     if max_tools > 0 and len(results) > max_tools:
-        q_tokens = set(re.findall(r"[a-z0-9]+", q.lower()))
+        q_tokens = {
+            w for w in re.findall(r"[a-z0-9]+", q.lower()) if w not in _STOPWORDS
+        }
+        prior_bonus = 4 if asked_question else 1
         scored: list[tuple[int, int, Any]] = []
         for idx, tool in enumerate(results):
-            name_words = set(re.findall(r"[a-z0-9]+", tool.name.lower()))
-            desc_words = set(
-                re.findall(r"[a-z0-9]+", getattr(tool, "description", "").lower())
-            )
+            name_words = {
+                w
+                for w in re.findall(r"[a-z0-9]+", tool.name.lower())
+                if w not in _STOPWORDS
+            }
+            desc_words = {
+                w
+                for w in re.findall(
+                    r"[a-z0-9]+", getattr(tool, "description", "").lower()
+                )
+                if w not in _STOPWORDS
+            }
             score = (
                 bucket_hits.get(tool.name, 0) * 3
                 + len(q_tokens & name_words) * 5
                 + len(q_tokens & desc_words)
-                + (6 if tool.name in prior_set else 0)
+                + (prior_bonus if tool.name in prior_set else 0)
             )
             scored.append((-score, idx, tool))
         scored.sort(key=lambda pair: (pair[0], pair[1]))

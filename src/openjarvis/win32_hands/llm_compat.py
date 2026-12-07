@@ -40,48 +40,62 @@ class LLMRouter:
         self.config = config
         self._guard = DesktopSecurityGuard()
         self._engine = engine
-        self._dead_groq_models: set[str] = {
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-        }
+        self._env_fingerprint: tuple[str, ...] | None = None
+        self._dead_groq_models: set[str] = set()
         self._discovered_groq_models: list[str] | None = None
 
+    @staticmethod
+    def _set_or_clear_env(key: str, value: str) -> None:
+        clean = (value or "").strip()
+        if clean:
+            os.environ[key] = clean
+        else:
+            os.environ.pop(key, None)
+
     def _sync_env_and_engine(self) -> DualGearEngine:
-        if self.config.runtime.offline_mode:
-            os.environ["LLM_PROVIDER"] = "ollama"
-        elif self.config.llm_provider:
-            os.environ["LLM_PROVIDER"] = self.config.llm_provider
-            if self.config.llm_provider == "ollama":
-                self.config.runtime.offline_mode = True
-        if self.config.gemini_api_key:
-            os.environ["GEMINI_API_KEY"] = self.config.gemini_api_key
-        if self.config.groq_api_key:
-            os.environ["GROQ_API_KEY"] = self.config.groq_api_key
-        if self.config.openai_api_key:
-            os.environ["OPENAI_API_KEY"] = self.config.openai_api_key
+        eff_provider = (
+            "ollama"
+            if self.config.runtime.offline_mode
+            else (self.config.llm_provider or "groq")
+        )
+        if self.config.llm_provider == "ollama":
+            self.config.runtime.offline_mode = True
+        os.environ["LLM_PROVIDER"] = eff_provider
+
+        self._set_or_clear_env("GEMINI_API_KEY", self.config.gemini_api_key)
+        self._set_or_clear_env("GROQ_API_KEY", self.config.groq_api_key)
+        self._set_or_clear_env("OPENAI_API_KEY", self.config.openai_api_key)
+        self._set_or_clear_env("OPENROUTER_API_KEY", self.config.openrouter_api_key)
+        self._set_or_clear_env("LOCAL_LLM_BASE_URL", self.config.local_llm_base_url)
+        self._set_or_clear_env("LOCAL_LLM_MODEL", self.config.local_llm_model)
+        self._set_or_clear_env("LOCAL_LLM_API_KEY", self.config.local_llm_api_key)
         if self.config.gemini_model:
             os.environ["GEMINI_MODEL"] = self.config.gemini_model
-        if self.config.llm_provider:
-            os.environ["LLM_PROVIDER"] = self.config.llm_provider
-        if self.config.openrouter_api_key:
-            os.environ["OPENROUTER_API_KEY"] = self.config.openrouter_api_key
         if self.config.openrouter_model:
             os.environ["OPENROUTER_MODEL"] = self.config.openrouter_model
-        if self.config.local_llm_base_url:
-            os.environ["LOCAL_LLM_BASE_URL"] = self.config.local_llm_base_url
-        if self.config.local_llm_model:
-            os.environ["LOCAL_LLM_MODEL"] = self.config.local_llm_model
-        if self.config.local_llm_api_key:
-            os.environ["LOCAL_LLM_API_KEY"] = self.config.local_llm_api_key
         if self.config.groq_model:
             os.environ["GROQ_MODEL"] = self.config.groq_model
         if self.config.ollama_model:
             os.environ["OLLAMA_MODEL"] = self.config.ollama_model
         if self.config.ollama_base_url:
             os.environ["OLLAMA_BASE_URL"] = self.config.ollama_base_url
+
+        fp = (
+            self.config.gemini_api_key.strip(),
+            self.config.groq_api_key.strip(),
+            self.config.openai_api_key.strip(),
+            self.config.openrouter_api_key.strip(),
+            self.config.local_llm_base_url.strip(),
+            self.config.ollama_base_url.strip(),
+        )
         if self._engine is None:
             self._engine = DualGearEngine()
+            self._env_fingerprint = fp
+        elif self._env_fingerprint is not None and fp != self._env_fingerprint:
+            self._engine.reload_from_env()
+            self._env_fingerprint = fp
+        elif self._env_fingerprint is None:
+            self._env_fingerprint = fp
         return self._engine
 
     @staticmethod
@@ -144,20 +158,28 @@ class LLMRouter:
         self, system_prompt: str, conversation: list[dict[str, Any]]
     ) -> list[Message]:
         msgs: list[Message] = [Message(role=Role.SYSTEM, content=system_prompt)]
-        for turn in conversation:
+        last_tr_idx = max(
+            (i for i, t in enumerate(conversation) if t.get("role") == "tool_results"),
+            default=-1,
+        )
+        for idx, turn in enumerate(conversation):
             role = turn.get("role", "user")
             if role == "tool_results":
+                cap = 3000 if idx == last_tr_idx else 800
                 for tr in turn.get("results") or []:
                     out_txt = json.dumps(tr.get("output", ""), ensure_ascii=False, default=str)
-                    if len(out_txt) > 6500:
-                        out_txt = out_txt[:6500] + "\n...[truncated]..."
+                    if len(out_txt) > cap:
+                        out_txt = out_txt[:cap] + "\n...[truncated]..."
                     out_txt, _ = self._guard.guard_untrusted_tool_output(
                         str(tr.get("name") or "tool"), out_txt
                     )
                     meta: dict[str, Any] = {}
+                    tr_images: list[str] | None = None
                     if tr.get("image_bytes"):
-                        meta["image_bytes"] = tr["image_bytes"]
+                        raw_img = bytes(tr["image_bytes"])
+                        meta["image_bytes"] = raw_img
                         meta["image_mime"] = tr.get("image_mime", "image/png")
+                        tr_images = [base64.b64encode(raw_img).decode("ascii")]
                     msgs.append(
                         Message(
                             role=Role.TOOL,
@@ -165,6 +187,7 @@ class LLMRouter:
                             tool_call_id=str(tr.get("call_id") or uuid.uuid4().hex[:8]),
                             content=out_txt,
                             metadata=meta,
+                            images=tr_images,
                         )
                     )
             elif role == "assistant_tool_calls":
@@ -205,16 +228,26 @@ class LLMRouter:
             or self.config.openrouter_api_key
         )
         has_local = bool(self.config.local_llm_base_url)
+        openai_tools = [t.to_openai_schema() for t in tools] if tools else None
         if not has_cloud and not has_local and self.config.llm_provider not in ("ollama", "local"):
             try:
                 eng = self._sync_env_and_engine()
-                res = await asyncio.to_thread(
-                    eng._ollama.generate,
-                    self._to_openjarvis_messages(system_prompt, conversation),
-                    model=self.config.ollama_model,
-                    timeout=6.0,
+                status = await asyncio.to_thread(eng.ollama_status)
+                if not status.get("online"):
+                    raise RuntimeError("Ollama offline")
+                ol_model = eng._resolve_ollama_model()
+                ol_kw: dict[str, Any] = {}
+                if openai_tools:
+                    ol_kw["tools"] = openai_tools
+                raw = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        eng._ollama.generate,
+                        self._to_openjarvis_messages(system_prompt, conversation),
+                        model=ol_model,
+                        **ol_kw,
+                    ),
+                    timeout=25.0,
                 )
-                return LLMResponse(text=str(res.get("content") or ""))
             except Exception:
                 return LLMResponse(
                     text=(
@@ -222,23 +255,22 @@ class LLMRouter:
                         "and you can add a free Gemini/Groq key in Settings (or run Ollama locally) for full AI reasoning."
                     )
                 )
+        else:
+            eng = self._sync_env_and_engine()
+            messages = self._to_openjarvis_messages(system_prompt, conversation)
+            kw: dict[str, Any] = {}
+            if openai_tools:
+                kw["tools"] = openai_tools
+                kw["tool_choice"] = "auto"
 
-        eng = self._sync_env_and_engine()
-        messages = self._to_openjarvis_messages(system_prompt, conversation)
-        openai_tools = [t.to_openai_schema() for t in tools] if tools else None
-        kw: dict[str, Any] = {}
-        if openai_tools:
-            kw["tools"] = openai_tools
-            kw["tool_choice"] = "auto"
-
-        raw = await asyncio.to_thread(
-            eng.generate,
-            messages,
-            model="",
-            temperature=0.25,
-            max_tokens=1600,
-            **kw,
-        )
+            raw = await asyncio.to_thread(
+                eng.generate,
+                messages,
+                model="",
+                temperature=0.25,
+                max_tokens=700 if openai_tools else 1600,
+                **kw,
+            )
         parsed_calls: list[ToolCallRequest] = []
         for idx, tc in enumerate(raw.get("tool_calls") or []):
             args_raw = tc.get("arguments", "{}")

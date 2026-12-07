@@ -43,6 +43,64 @@ class ToolExecutionResult:
 ToolResult = ToolExecutionResult
 
 
+def _normalize_schema_arrays(node: Any) -> Any:
+    if isinstance(node, dict):
+        out = {k: _normalize_schema_arrays(v) for k, v in node.items()}
+        if out.get("type") == "array" and "items" not in out:
+            out["items"] = {"type": "string"}
+        return out
+    if isinstance(node, list):
+        return [_normalize_schema_arrays(v) for v in node]
+    return node
+
+
+def _validate_and_coerce_call_args(
+    tool: ToolDef, raw_args: dict[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    """Filter unknown kwargs, coerce JSON-stringified containers, and verify required params."""
+    props = (tool.parameters or {}).get("properties") or {}
+    coerced: dict[str, Any] = {}
+    for k, v in raw_args.items():
+        if isinstance(v, str) and isinstance(props.get(k), dict):
+            ptype = props[k].get("type")
+            if ptype in ("array", "object"):
+                stripped = v.strip()
+                if (ptype == "array" and stripped.startswith("[")) or (
+                    ptype == "object" and stripped.startswith("{")
+                ):
+                    try:
+                        parsed = json.loads(stripped)
+                        if (ptype == "array" and isinstance(parsed, list)) or (
+                            ptype == "object" and isinstance(parsed, dict)
+                        ):
+                            v = parsed
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+        coerced[k] = v
+
+    sig = inspect.signature(tool.handler)
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    filtered = (
+        dict(coerced)
+        if accepts_var_kw
+        else {k: v for k, v in coerced.items() if k in sig.parameters}
+    )
+
+    missing = [
+        pname
+        for pname, param in sig.parameters.items()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and param.default is inspect.Parameter.empty
+        and pname not in filtered
+    ]
+    if missing:
+        return filtered, f"Missing required parameter(s) for '{tool.name}': {', '.join(missing)}"
+    return filtered, None
+
+
 @dataclass
 class ToolDef:
     """Registered tool metadata and callable."""
@@ -68,7 +126,7 @@ class ToolDef:
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": _normalize_schema_arrays(self.parameters),
             },
         }
 
@@ -205,6 +263,13 @@ class PermissionGate:
             return None
         return await self.resolve(latest.approval_id, approved)
 
+    async def cancel_all(self) -> int:
+        count = 0
+        for aid in list(self._pending.keys()):
+            if await self.resolve(aid, False) is not None:
+                count += 1
+        return count
+
     def _record_audit(
         self, tool_name: str, tier: str, args: dict[str, Any], decision: str, preview: str
     ) -> None:
@@ -217,8 +282,15 @@ class PermissionGate:
     async def execute(
         self, tool: ToolDef, args: dict[str, Any] | None = None
     ) -> ToolExecutionResult:
-        call_args = args or {}
+        raw_args = args if isinstance(args, dict) else {}
+        call_args, arg_err = _validate_and_coerce_call_args(tool, raw_args)
         summary = tool.describe_action(call_args)
+        if arg_err:
+            self._record_audit(tool.name, tool.tier.value, raw_args, "invalid_args", arg_err)
+            return ToolExecutionResult(
+                output={"ok": False, "error": arg_err},
+                approved=False,
+            )
 
         if tool.tier == PermissionTier.CONFIRM:
             remembered_allow = False

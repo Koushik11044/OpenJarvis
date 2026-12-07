@@ -89,6 +89,7 @@ class LocalReflexEngine:
         self.gate = gate
         self.store = store
         self.bus = bus
+        self.last_tool_name: str | None = None
 
     async def _call(self, name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         tool = self.registry.get(name)
@@ -96,12 +97,24 @@ class LocalReflexEngine:
             return False, {"error": f"Tool {name} not registered"}
         res = await self.gate.execute(tool, args)
         data = res.output if isinstance(res.output, dict) else {"result": res.to_text()}
+        if res.approved and data.get("ok") is not False and not data.get("error"):
+            self.last_tool_name = name
         return res.approved, data
 
     async def try_execute(self, text: str) -> str | None:
         """Execute locally if `text` is an unambiguous single-step desktop command; else return None."""
+        self.last_tool_name = None
         q = text.strip()
-        if not q or len(q) > 120 or "\n" in q or " and " in q.lower() and not _LIST_TASKS_TIMERS_RE.match(q):
+        q_low = q.lower()
+        if (
+            not q
+            or len(q) > 120
+            or "\n" in q
+            or (
+                any(sep in q_low for sep in (" and ", " then ", ", ", ";"))
+                and not _LIST_TASKS_TIMERS_RE.match(q)
+            )
+        ):
             return None
 
         # 1) Combined HUD chip: "List my pending to-dos and active timers."
@@ -142,14 +155,16 @@ class LocalReflexEngine:
         m_vol = _VOL_SET_RE.match(q)
         if m_vol:
             lvl = max(0, min(100, int(m_vol.group(1))))
-            await self._call("control_volume_and_media", {"volume_percent": lvl})
-            return f"Master volume set to {lvl}%, Sir."
+            approved, out = await self._call("control_volume_and_media", {"volume_percent": lvl})
+            if approved and out.get("ok"):
+                return f"Master volume set to {lvl}%, Sir."
+            return None
 
         # 4) Media / Mute transport
         for pat, action, reply in _MEDIA_WORDS:
             if pat.match(q):
-                await self._call("control_volume_and_media", {"media_action": action})
-                return reply
+                approved, out = await self._call("control_volume_and_media", {"media_action": action})
+                return reply if (approved and out.get("ok")) else None
 
         # 5) Laptop Screen Brightness
         m_br = _BRIGHT_RE.match(q)
@@ -190,10 +205,12 @@ class LocalReflexEngine:
             unit = m_tmr.group(2)
             label = (m_tmr.group(3) or "Timer").strip()
             secs = max(1, amount * _unit_multiplier(unit))
-            _, out = await self._call(
+            approved, out = await self._call(
                 "set_timer_or_reminder",
                 {"label": label, "duration_seconds": secs},
             )
+            if not (approved and out.get("ok")):
+                return None
             if self.bus is not None:
                 await self.bus.emit(
                     "rich_card",
@@ -231,8 +248,10 @@ class LocalReflexEngine:
         if m_rt and self.registry.get("run_routine"):
             cand = m_rt.group(1).strip()
             if self.store.get_routine(cand):
-                _, out = await self._call("run_routine", {"name": cand})
-                return f"Activated routine '{cand}' ({out.get('steps_completed', 0)} steps completed), Sir."
+                approved, out = await self._call("run_routine", {"name": cand})
+                if approved and out.get("ok"):
+                    return f"Activated routine '{cand}' ({out.get('steps_completed', 0)} steps completed), Sir."
+                return None
 
         # 11) Direct YouTube Play (single-clause only)
         m_yt = _YT_PLAY_RE.match(q)
@@ -240,28 +259,81 @@ class LocalReflexEngine:
             song = m_yt.group(1).strip()
             low_song = f" {song.lower()} "
             if song and not any(sep in low_song for sep in (",", ";", " then ", " in brave ", " in edge ")):
-                _, out = await self._call(
+                approved, out = await self._call(
                     "smart_open_web_or_youtube",
                     {"mode": "youtube", "query_or_url": song},
                 )
-                if out.get("ok"):
-                    return f"Playing '{song}' on YouTube, Sir."
+                if approved and out.get("ok"):
+                    if out.get("status") == "playing":
+                        if self.bus is not None:
+                            await self.bus.emit(
+                                "rich_card",
+                                card_type="media",
+                                data={
+                                    "title": out.get("video_title") or song,
+                                    "url": out.get("url", ""),
+                                    "browser": out.get("browser", "chrome"),
+                                },
+                            )
+                        return f"Playing '{song}' on YouTube, Sir."
+                    return f"Opened YouTube search results for '{song}', Sir."
 
-        # 12) Direct Desktop App Launch (single-clause, non-URL/file only)
+        # 12) Direct Desktop App Launch (single-clause, non-URL/file/web-site only)
         m_app = _OPEN_APP_RE.match(q)
         if m_app and self.registry.get("open_application"):
             app_name = m_app.group(1).strip()
+            app_words = set(re.findall(r"[a-z0-9]+", app_name.lower()))
+            skip_words = {
+                "tab",
+                "window",
+                "file",
+                "folder",
+                "page",
+                "url",
+                "website",
+                "site",
+                "link",
+                "youtube",
+                "google",
+                "gmail",
+                "github",
+                "chatgpt",
+                "gemini",
+                "reddit",
+                "netflix",
+                "whatsapp",
+                "spotify",
+                "canva",
+                "calendar",
+                "docs",
+                "drive",
+                "notes",
+                "downloads",
+                "documents",
+                "desktop",
+                "resume",
+                "cv",
+                "report",
+                "pdf",
+                "search",
+                "play",
+                "type",
+                "write",
+            }
             low_app = f" {app_name.lower()} "
-            skip_words = ("tab", "new tab", "window", "file", "folder", "page", "url", "website")
             if (
                 app_name
                 and "." not in app_name
                 and "http" not in app_name.lower()
-                and not any(sw == app_name.lower() or sw in low_app for sw in skip_words)
-                and not any(sep in low_app for sep in (",", ";", " then ", " to ", " with ", " on ", " in ", " at ", " for ", " from "))
+                and len(app_words) <= 3
+                and not (app_words & skip_words)
+                and not any(
+                    sep in low_app
+                    for sep in (",", ";", " then ", " to ", " with ", " on ", " in ", " at ", " for ", " from ")
+                )
             ):
-                _, out = await self._call("open_application", {"app_name": app_name})
-                if out.get("ok"):
+                approved, out = await self._call("open_application", {"app_name": app_name})
+                if approved and out.get("ok"):
                     return f"Opened {app_name}, Sir."
 
         return None

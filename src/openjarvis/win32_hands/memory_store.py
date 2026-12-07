@@ -478,8 +478,10 @@ class MemoryStore:
             return cur.rowcount > 0
 
     def snooze_timer(self, timer_id: int | None = None, extra_seconds: int = 600) -> dict[str, Any] | None:
-        """Snooze a specific timer (or the most recently fired/created timer) by `extra_seconds`."""
-        new_fire = (datetime.now(timezone.utc) + timedelta(seconds=max(10, int(extra_seconds)))).isoformat()
+        """Snooze a specific timer (or the most recently active/recently-fired timer) by `extra_seconds`."""
+        now_dt = datetime.now(timezone.utc)
+        new_fire = (now_dt + timedelta(seconds=max(10, int(extra_seconds)))).isoformat()
+        recent_cutoff = (now_dt - timedelta(hours=24)).isoformat()
         with self._lock, self._conn:
             if timer_id is not None:
                 row = self._conn.execute(
@@ -487,7 +489,12 @@ class MemoryStore:
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    "SELECT id, label FROM timers ORDER BY id DESC LIMIT 1"
+                    """
+                    SELECT id, label FROM timers
+                    WHERE fired = 0 OR fire_at >= ? OR created_at >= ?
+                    ORDER BY fired ASC, id DESC LIMIT 1
+                    """,
+                    (recent_cutoff, recent_cutoff),
                 ).fetchone()
             if not row:
                 return None
@@ -496,6 +503,7 @@ class MemoryStore:
                 "UPDATE timers SET fire_at = ?, fired = 0, created_at = ? WHERE id = ?",
                 (new_fire, self._now(), tid),
             )
+            self._timer_version = getattr(self, "_timer_version", 0) + 1
             return {"id": tid, "label": str(row["label"]), "fire_at": new_fire}
 
     # --- Audit Log & KV State ---

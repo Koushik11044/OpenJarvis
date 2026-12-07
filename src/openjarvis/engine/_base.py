@@ -69,11 +69,32 @@ def _message_estimated_chars(message: Message) -> int:
     return sum(len(part) for part in parts)
 
 
-def messages_to_dicts(messages: Sequence[Message]) -> List[Dict[str, Any]]:
+def messages_to_dicts(
+    messages: Sequence[Message],
+    *,
+    openai_vision: bool = False,
+) -> List[Dict[str, Any]]:
     """Convert ``Message`` objects to OpenAI-format dicts."""
     out: List[Dict[str, Any]] = []
     for m in messages:
-        d: Dict[str, Any] = {"role": m.role.value, "content": m.content}
+        imgs = list(getattr(m, "images", None) or [])
+        if openai_vision and imgs and m.role.value == "user":
+            blocks: List[Dict[str, Any]] = [
+                {"type": "text", "text": str(m.content or "Analyze attached image.")}
+            ]
+            for img in imgs:
+                url = (
+                    img
+                    if isinstance(img, str) and img.startswith("data:")
+                    else f"data:image/png;base64,{img}"
+                )
+                blocks.append({"type": "image_url", "image_url": {"url": url}})
+            d: Dict[str, Any] = {"role": m.role.value, "content": blocks}
+        else:
+            d = {"role": m.role.value, "content": m.content}
+            if imgs and not openai_vision:
+                # Vision: forward base64 images to Ollama's /api/chat.
+                d["images"] = imgs
         if m.name:
             d["name"] = m.name
         if m.tool_calls:
@@ -90,10 +111,6 @@ def messages_to_dicts(messages: Sequence[Message]) -> List[Dict[str, Any]]:
             ]
         if m.tool_call_id:
             d["tool_call_id"] = m.tool_call_id
-        # Vision: forward base64 images to the engine. Ollama's /api/chat
-        # accepts an "images" array on a message; text messages skip this.
-        if getattr(m, "images", None):
-            d["images"] = list(m.images)
         out.append(d)
     return out
 

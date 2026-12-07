@@ -53,6 +53,7 @@ class OpenAICompatEngine(_OpenAICompatibleEngine):
 
     engine_id = "openai-compat"
     _api_prefix = "/v1"
+    _openai_vision = True
 
 
 __all__ = [name for name, _, _ in _ENGINES.values()] + [

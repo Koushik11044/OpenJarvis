@@ -28,11 +28,10 @@ from openjarvis.engine.openai_compat_engines import (
 logger = logging.getLogger(__name__)
 
 _GEMINI_CANDIDATES = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
     "gemini-flash-latest",
+    "gemini-3-flash-preview",
 )
 
 
@@ -58,14 +57,20 @@ def _estimate_ollama_num_ctx(
         except Exception:
             tool_chars = len(str(tools))
     total_chars = msg_chars + tool_chars
-    if total_chars > 24000:
+    has_images = any(
+        getattr(m, "images", None) or (m.metadata and m.metadata.get("image_bytes"))
+        for m in messages
+    )
+    if has_images or total_chars > 20000:
         return 16384
-    if total_chars > 9000:
+    if total_chars > 7500:
         return 8192
     return 4096
 
 
-def _needs_multimodal_or_long_ctx(messages: Sequence[Message]) -> bool:
+def _needs_multimodal_or_long_ctx(
+    messages: Sequence[Message], *, tools: Any = None
+) -> bool:
     total_chars = 0
     for m in messages:
         if getattr(m, "images", None):
@@ -73,7 +78,16 @@ def _needs_multimodal_or_long_ctx(messages: Sequence[Message]) -> bool:
         if m.metadata and m.metadata.get("image_bytes"):
             return True
         total_chars += len(m.text)
-    return total_chars > 9500
+        for tc in getattr(m, "tool_calls", None) or ():
+            total_chars += len(str(getattr(tc, "name", ""))) + len(
+                str(getattr(tc, "arguments", ""))
+            )
+    if tools:
+        try:
+            total_chars += len(json.dumps(tools, ensure_ascii=False, default=str))
+        except Exception:
+            total_chars += len(str(tools))
+    return total_chars > 14500
 
 
 def _decode_image_b64(raw_b64: str) -> bytes:
@@ -105,6 +119,7 @@ class DualGearEngine(InferenceEngine):
         self._ollama_status_cache: tuple[float, Dict[str, Any]] | None = None
         self._google_client: Any = None
         self._thought_sigs: Dict[str, bytes] = {}
+        self._native_gemini_calls: set[str] = set()
         self._dead_gemini_models: set[str] = set()
         self.reload_from_env()
 
@@ -122,6 +137,7 @@ class DualGearEngine(InferenceEngine):
         self._openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
         self._openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         self._groq = GroqEngine(api_key=self._groq_key) if self._groq_key else None
+        self._cloud = CloudEngine()
         ollama_host = os.environ.get("OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
         self._ollama.close()
         self._ollama = OllamaEngine(host=ollama_host)
@@ -147,6 +163,8 @@ class DualGearEngine(InferenceEngine):
         self._local_model_cache = None
         self._ollama_status_cache = None
         self._google_client = None
+        self._thought_sigs.clear()
+        self._native_gemini_calls.clear()
         self._dead_gemini_models.clear()
 
     def ollama_status(self, *, force: bool = False) -> Dict[str, Any]:
@@ -188,7 +206,7 @@ class DualGearEngine(InferenceEngine):
             self._google_client = genai.Client(
                 api_key=self._gemini_key,
                 http_options=types.HttpOptions(
-                    timeout=35000,
+                    timeout=18000,
                     retry_options=types.HttpRetryOptions(attempts=1),
                 ),
             )
@@ -224,8 +242,10 @@ class DualGearEngine(InferenceEngine):
 
     @staticmethod
     def _resolve_openrouter_model(requested_model: str) -> str:
-        if requested_model and "/" in requested_model:
-            return requested_model.strip()
+        configured_groq = os.environ.get("GROQ_MODEL", "").strip()
+        req = (requested_model or "").strip()
+        if req and "/" in req and req != configured_groq:
+            return req
         return (
             os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
             or "meta-llama/llama-3.3-70b-instruct:free"
@@ -240,7 +260,8 @@ class DualGearEngine(InferenceEngine):
             return ["local", "ollama"] if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1" else ["ollama"]
         if pref == "openrouter":
             chain: list[str] = ["openrouter"]
-            for fb in ("groq", "gemini", "openai"):
+            fb_order = ("gemini", "openai") if multimodal else ("groq", "gemini", "openai")
+            for fb in fb_order:
                 if {
                     "groq": bool(self._groq_key),
                     "gemini": bool(self._gemini_key),
@@ -282,20 +303,21 @@ class DualGearEngine(InferenceEngine):
         return chain
 
     def _gemini_model_candidates(self, requested_model: str) -> list[str]:
-        primary = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+        primary = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
         if requested_model and "gemini" in requested_model.lower():
             primary = requested_model.strip()
         out: list[str] = []
         for c in (primary, *_GEMINI_CANDIDATES):
             if c and c not in self._dead_gemini_models and c not in out:
                 out.append(c)
-        return out or ["gemini-3.5-flash-lite", "gemini-flash-latest"]
+        return out or ["gemini-2.5-flash", "gemini-flash-latest"]
 
     @staticmethod
     def _resolve_groq_model(requested_model: str) -> str:
         groq_model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
-        if requested_model and "/" in requested_model:
-            return requested_model.strip()
+        req = (requested_model or "").strip()
+        if req and "/" in req and not req.endswith(":free"):
+            return req
         return groq_model
 
     def _gemini_generate(
@@ -316,6 +338,14 @@ class DualGearEngine(InferenceEngine):
         system_parts: list[str] = []
         contents: list[Any] = []
         unsigned_tool_call_ids: set[str] = set()
+        def _append_user_parts(parts_list: list[Any]) -> None:
+            if not parts_list:
+                return
+            if contents and getattr(contents[-1], "role", None) == "user":
+                contents[-1].parts.extend(parts_list)
+            else:
+                contents.append(genai_types.Content(role="user", parts=parts_list))
+
         for m in messages:
             if m.role.value == "system":
                 if m.text:
@@ -323,7 +353,9 @@ class DualGearEngine(InferenceEngine):
             elif m.role.value == "tool":
                 t_name = m.name or "tool"
                 t_cid = m.tool_call_id or ""
-                if t_cid in unsigned_tool_call_ids or t_cid not in self._thought_sigs:
+                if t_cid in unsigned_tool_call_ids or (
+                    t_cid not in self._native_gemini_calls and t_cid not in self._thought_sigs
+                ):
                     parts_list: list[Any] = [
                         genai_types.Part.from_text(
                             text=f"[Tool Result ({t_name})]:\n{m.text}"
@@ -343,30 +375,33 @@ class DualGearEngine(InferenceEngine):
                             mime_type=str((m.metadata or {}).get("image_mime") or "image/png"),
                         )
                     )
-                contents.append(genai_types.Content(role="user", parts=parts_list))
+                _append_user_parts(parts_list)
             elif m.role.value == "assistant":
                 parts_list = []
                 if m.text:
                     parts_list.append(genai_types.Part.from_text(text=m.text))
                 tcs = m.tool_calls or []
                 if tcs:
-                    all_signed = all((tc.id in self._thought_sigs) for tc in tcs)
-                    if all_signed:
+                    all_native = all(
+                        (tc.id in self._native_gemini_calls or tc.id in self._thought_sigs)
+                        for tc in tcs
+                    )
+                    if all_native:
                         for tc in tcs:
                             try:
                                 args = json.loads(tc.arguments) if tc.arguments else {}
                             except (json.JSONDecodeError, TypeError):
                                 args = {}
-                            sig = self._thought_sigs[tc.id]
-                            parts_list.append(
-                                genai_types.Part(
-                                    function_call=genai_types.FunctionCall(
-                                        name=tc.name,
-                                        args=args if isinstance(args, dict) else {},
-                                    ),
-                                    thought_signature=sig,
+                            sig = self._thought_sigs.get(tc.id)
+                            part_kw: dict[str, Any] = {
+                                "function_call": genai_types.FunctionCall(
+                                    name=tc.name,
+                                    args=args if isinstance(args, dict) else {},
                                 )
-                            )
+                            }
+                            if sig is not None:
+                                part_kw["thought_signature"] = sig
+                            parts_list.append(genai_types.Part(**part_kw))
                     else:
                         called_desc = []
                         for tc in tcs:
@@ -398,7 +433,7 @@ class DualGearEngine(InferenceEngine):
                         )
                     except Exception:
                         pass
-                contents.append(genai_types.Content(role="user", parts=parts_list))
+                _append_user_parts(parts_list)
 
         config = genai_types.GenerateContentConfig(
             temperature=temperature,
@@ -414,6 +449,7 @@ class DualGearEngine(InferenceEngine):
             config.tools = [{"function_declarations": _convert_tools_to_google(raw_tools)}]
 
         last_exc: Exception | None = None
+        unavail_attempts = 0
         for gem_model in self._gemini_model_candidates(model):
             try:
                 t0 = time.monotonic()
@@ -431,7 +467,11 @@ class DualGearEngine(InferenceEngine):
                         fc = getattr(part, "function_call", None)
                         if fc:
                             fc_args = dict(fc.args) if hasattr(fc.args, "items") else {}
-                            tc_id = f"gem_{idx}_{fc.name}_{len(self._thought_sigs)}"
+                            tc_id = f"gem_{idx}_{fc.name}_{len(self._native_gemini_calls)}"
+                            if len(self._native_gemini_calls) >= 256:
+                                self._native_gemini_calls.clear()
+                                self._thought_sigs.clear()
+                            self._native_gemini_calls.add(tc_id)
                             sig = getattr(part, "thought_signature", None)
                             if sig is not None:
                                 self._thought_sigs[tc_id] = sig
@@ -467,6 +507,12 @@ class DualGearEngine(InferenceEngine):
                 if "404" in msg_low or "not_found" in msg_low or "no longer available" in msg_low:
                     self._dead_gemini_models.add(gem_model)
                 logger.warning("DualGear Gemini '%s' failed: %s", gem_model, exc)
+                if "400" in msg_low or "invalid_argument" in msg_low:
+                    break
+                if "503" in msg_low or "unavailable" in msg_low:
+                    unavail_attempts += 1
+                    if unavail_attempts >= 2:
+                        break
         raise EngineConnectionError(f"Gemini generation failed: {last_exc}")
 
     def generate(
@@ -478,7 +524,7 @@ class DualGearEngine(InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        multimodal = _needs_multimodal_or_long_ctx(messages)
+        multimodal = _needs_multimodal_or_long_ctx(messages, tools=kwargs.get("tools"))
         last_exc: Exception | None = None
         provider_errors: list[str] = []
         for provider in self._provider_order(multimodal=multimodal):
@@ -579,14 +625,14 @@ class DualGearEngine(InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
-        multimodal = _needs_multimodal_or_long_ctx(messages)
+        multimodal = _needs_multimodal_or_long_ctx(messages, tools=kwargs.get("tools"))
         last_exc: Exception | None = None
         provider_errors: list[str] = []
         for provider in self._provider_order(multimodal=multimodal):
+            emitted = False
             try:
                 if provider == "groq" and self._groq is not None and not multimodal:
                     groq_model = self._resolve_groq_model(model)
-                    emitted = False
                     async for ch in self._groq.stream_full(
                         messages,
                         model=groq_model,
@@ -608,7 +654,9 @@ class DualGearEngine(InferenceEngine):
                         **kwargs,
                     )
                     if res.get("content"):
+                        emitted = True
                         yield StreamChunk(content=res["content"])
+                    emitted = True
                     yield StreamChunk(
                         tool_calls=res.get("tool_calls"),
                         finish_reason=res.get("finish_reason", "stop"),
@@ -623,6 +671,7 @@ class DualGearEngine(InferenceEngine):
                         max_tokens=max_tokens,
                         **kwargs,
                     ):
+                        emitted = True
                         yield ch
                     return
                 elif provider == "openrouter":
@@ -637,6 +686,7 @@ class DualGearEngine(InferenceEngine):
                         max_tokens=max_tokens,
                         **{k: v for k, v in kwargs.items() if k != "num_ctx"},
                     ):
+                        emitted = True
                         yield ch
                     return
                 elif provider == "local":
@@ -652,6 +702,7 @@ class DualGearEngine(InferenceEngine):
                         max_tokens=max_tokens,
                         **{k: v for k, v in kwargs.items() if k != "num_ctx"},
                     ):
+                        emitted = True
                         yield ch
                     return
                 elif provider == "ollama":
@@ -667,9 +718,12 @@ class DualGearEngine(InferenceEngine):
                         max_tokens=max_tokens,
                         **ol_kw,
                     ):
+                        emitted = True
                         yield ch
                     return
             except Exception as exc:
+                if emitted:
+                    raise
                 last_exc = exc
                 provider_errors.append(f"{provider}: {exc}")
                 logger.warning("DualGear stream '%s' failed (%s)", provider, exc)

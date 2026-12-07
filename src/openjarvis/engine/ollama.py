@@ -192,9 +192,15 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         try:
             resp = self._client.post("/api/chat", json=payload)
             if resp.status_code == 400 and tools:
-                # Model may not support function calling -- retry without tools
-                payload.pop("tools", None)
-                resp = self._client.post("/api/chat", json=payload)
+                err_low = (resp.text or "").lower()
+                if (
+                    "does not support tools" in err_low
+                    or "tools is not supported" in err_low
+                    or ("tool" in err_low and "unsupported" in err_low)
+                ):
+                    # Model may not support function calling -- retry without tools
+                    payload.pop("tools", None)
+                    resp = self._client.post("/api/chat", json=payload)
             resp.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(

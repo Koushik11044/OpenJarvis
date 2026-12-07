@@ -59,6 +59,10 @@ _FAKE_ACTION_CLAIM_RE = re.compile(
     r"|\bsuccessfully\s+(?:opened|typed|searched|clicked|added|navigated)\b",
     re.I,
 )
+_IN_PROGRESS_CLAIM_RE = re.compile(
+    r"\b(?:opening|playing|typing|moving|switching|clicking|filling|scrolling|closing|let\s+me\s+(?:focus|interact|type|open|switch|move|click|search)|doing\s+that\s+now)\b",
+    re.I,
+)
 _SENTENCE_SPLIT_RE = re.compile(r"([.!?]+[\s\n]+|\n{2,})")
 
 JARVIS_PERSONA = """You are J.A.R.V.I.S., an iconic, composed, razor-sharp AI OS & physical zero-keyboard desktop operator running inside Unified OpenJarvis + Windows v8.
@@ -182,6 +186,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self._current_channel: str = "hud"
         self._interrupted = False
         self._last_turn_tools: list[str] = []
+        self._last_stream_spoke: bool = False
 
     # -- OpenJarvis BaseAgent entrypoint ------------------------------------
 
@@ -232,7 +237,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             agent = AgentRegistry.create(
                 mode,
                 engine=self._engine,
-                model=self.config.groq_model,
+                model="",
                 tools=oj_tools or None,
                 bus=self._core_bus,
             )
@@ -324,6 +329,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
     async def interrupt(self) -> None:
         self._interrupted = True
+        await self.gate.cancel_all()
         if self.stop_speech_fn:
             await self.stop_speech_fn()
 
@@ -363,9 +369,6 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         if not cleaned:
             cleaned = "Analyze this attached item."
 
-        await self.interrupt()
-        self._interrupted = False
-
         if self.gate.has_pending:
             if _APPROVE_WORDS.match(cleaned):
                 resolved = await self.gate.resolve_latest(True)
@@ -377,6 +380,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 if resolved:
                     await self.bus.emit("message", role="user", content=cleaned, channel=channel)
                     return f"Cancelled {resolved.tool_name}."
+
+        await self.interrupt()
+        self._interrupted = False
 
         if _CLOSE_CONVO_WORDS.match(cleaned) and not image_bytes and not attachment_context:
             uid = self.store.add_message("user", cleaned, channel=channel)
@@ -482,8 +488,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 await tts_task
             except Exception as exc:
                 logger.warning("Streaming TTS error: %s", exc)
+            self._last_stream_spoke = True
             return final_text, True
 
+        self._last_stream_spoke = False
         return final_text, True
 
     async def _run_turn(
@@ -532,11 +540,14 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             except Exception as exc:
                 logger.debug("Reflex skipped: %s", exc)
 
-        already_streamed_and_spoken = False
+        already_emitted = False
+        already_spoken = False
         used_tool_names: list[str] = []
 
         if reflex_reply is not None:
             final_text = reflex_reply
+            if getattr(self.reflex, "last_tool_name", None):
+                self._last_turn_tools = [self.reflex.last_tool_name]  # type: ignore[list-item]
         else:
             specialist = (
                 await self._run_specialized_openjarvis_agent(user_text)
@@ -602,18 +613,23 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 if image_bytes:
                     tools = [t for t in tools if t.name != "capture_screen"]
 
+                if not tools and _ACTION_INTENT_RE.search(user_text):
+                    tools = self._core_action_fallback_tools()
+
                 final_text = ""
                 anti_hallucination_retried = False
                 failed_call_counts: dict[str, int] = {}
 
                 try:
                     if not tools and self._enable_reflex and not _ACTION_INTENT_RE.search(user_text):
-                        final_text, already_streamed_and_spoken = await self._stream_direct_reply(
+                        self._last_stream_spoke = False
+                        final_text, already_emitted = await self._stream_direct_reply(
                             system_prompt=system_prompt,
                             conversation=conversation,
                             channel=channel,
                             should_speak=should_speak,
                         )
+                        already_spoken = self._last_stream_spoke
                     else:
                         max_steps = 18
                         for step in range(max_steps):
@@ -628,10 +644,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
                             if not resp.tool_calls:
                                 candidate = resp.text or "Done, Sir."
-                                if (
-                                    not used_tool_names
-                                    and not anti_hallucination_retried
-                                    and _FAKE_ACTION_CLAIM_RE.search(candidate)
+                                if not anti_hallucination_retried and (
+                                    (not used_tool_names and _FAKE_ACTION_CLAIM_RE.search(candidate))
+                                    or (bool(used_tool_names) and _IN_PROGRESS_CLAIM_RE.search(candidate))
                                 ):
                                     anti_hallucination_retried = True
                                     tools = tools or self._core_action_fallback_tools()
@@ -640,7 +655,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                         {
                                             "role": "user",
                                             "content": (
-                                                "[SYSTEM CHECK: No tool was invoked yet. Do NOT pretend an action ran—invoke the appropriate tool cleanly now.]"
+                                                "[SYSTEM CHECK: No tool ran for that claimed step. Do NOT pretend an action ran—invoke the appropriate tool cleanly now.]"
                                             ),
                                         }
                                     )
@@ -764,7 +779,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             except Exception:
                 pass
 
-        if not already_streamed_and_spoken:
+        if not already_emitted:
             reply_id = self.store.add_message("assistant", final_text, channel=channel)
             await self.bus.emit(
                 "message",
@@ -774,18 +789,18 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 channel=channel,
             )
 
-            if should_speak and self.speak_fn and not self._interrupted:
-                await self.bus.set_status(
-                    "speaking",
-                    "Speaking...",
-                    dnd=self.config.runtime.dnd_enabled,
-                    tts=self.config.runtime.tts_enabled,
-                    wake_word=self.config.runtime.wake_word_enabled,
-                )
-                try:
-                    await self.speak_fn(final_text)
-                except Exception as exc:
-                    logger.warning("TTS playback error: %s", exc)
+        if not already_spoken and should_speak and self.speak_fn and not self._interrupted:
+            await self.bus.set_status(
+                "speaking",
+                "Speaking...",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
+            try:
+                await self.speak_fn(final_text)
+            except Exception as exc:
+                logger.warning("TTS playback error: %s", exc)
 
         await self.bus.set_status(
             "idle",

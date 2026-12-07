@@ -729,7 +729,7 @@ class CloudEngine(InferenceEngine):
         response_format = kwargs.pop("response_format", None)
         create_kwargs: Dict[str, Any] = {
             "model": model,
-            "messages": messages_to_dicts(messages),
+            "messages": messages_to_dicts(messages, openai_vision=True),
             "max_completion_tokens": max_tokens,
             **kwargs,
         }
