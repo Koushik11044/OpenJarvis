@@ -15,6 +15,7 @@ from openjarvis.win32_hands.config import DATA_DIR
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry, ToolResult
 from openjarvis.win32_hands.app_hands import (
     capture_window_pixels_sync,
+    get_window_frame_bounds,
     record_capture_geometry,
     resolve_target_window_sync,
 )
@@ -132,12 +133,16 @@ def register_vision_tools(
                         and active.height > 120
                     ):
                         cap_hwnd = int(getattr(active, "_hWnd", 0) or 0)
-                        bbox = {
-                            "left": int(active.left),
-                            "top": int(active.top),
-                            "width": int(active.width),
-                            "height": int(active.height),
-                        }
+                        fb = get_window_frame_bounds(cap_hwnd) if cap_hwnd else [0, 0, 0, 0]
+                        if fb[2] > 10 and fb[3] > 10:
+                            bbox = {"left": fb[0], "top": fb[1], "width": fb[2], "height": fb[3]}
+                        else:
+                            bbox = {
+                                "left": int(active.left),
+                                "top": int(active.top),
+                                "width": int(active.width),
+                                "height": int(active.height),
+                            }
             except Exception:
                 pass
 

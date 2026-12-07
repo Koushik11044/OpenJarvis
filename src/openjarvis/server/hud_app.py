@@ -202,7 +202,12 @@ def create_jarvis_app(
     meeting_scribe = SystemAudioScribe(stt=stt, store=store, bus=bus)
     smtc_watcher = SmtcMediaWatcher(bus)
     recall_watcher = ActivityRecallWatcher(store, window_tracker)
-    mcp_manager = McpBridgeManager(registry)
+    mcp_manager = McpBridgeManager(
+        registry,
+        on_reload=lambda: register_win32_tools_into_openjarvis(
+            registry, gate=orchestrator.gate
+        ),
+    )
 
     # Register all 90 J.A.R.V.I.S. v8 Windows Physical Body & Productivity tools
     register_windows_tools(registry)
@@ -439,6 +444,21 @@ def create_jarvis_app(
         proactive.stop()
         await brave.close()
         mcp_manager.close_all()
+        try:
+            import subprocess as _sub
+            from openjarvis.win32_hands.agent_browser_tool import find_agent_browser_binary
+
+            ab_bin = find_agent_browser_binary()
+            if ab_bin:
+                await asyncio.to_thread(
+                    _sub.run,
+                    [ab_bin, "--session", "jarvis", "close"],
+                    capture_output=True,
+                    timeout=3.0,
+                    creationflags=getattr(_sub, "CREATE_NO_WINDOW", 0x08000000),
+                )
+        except Exception:
+            pass
         try:
             from openjarvis.tools.browser import _session as _pw_session
 

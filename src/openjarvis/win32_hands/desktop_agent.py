@@ -602,6 +602,10 @@ def get_last_input_idle_ms() -> int:
 def window_at_point_hwnd(x: float, y: float) -> int:
     """Return the root top-level HWND directly beneath screen pixel `(x, y)`."""
     user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [wintypes.POINT]
+    user32.WindowFromPoint.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
     pt = wintypes.POINT(int(round(x)), int(round(y)))
     child = user32.WindowFromPoint(pt)
     if not child:

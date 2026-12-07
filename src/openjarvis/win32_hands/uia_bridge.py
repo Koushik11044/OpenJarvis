@@ -134,6 +134,7 @@ def _invoke_or_set_uia_sync(
     control_query: str,
     mode: str,
     value: str = "",
+    allow_sensitive: bool = False,
 ) -> dict[str, Any]:
     import comtypes
     import comtypes.client
@@ -192,7 +193,7 @@ def _invoke_or_set_uia_sync(
                 "window": title,
                 "error": f"No UI control matching '{control_query}' found in '{title}'. Call action='inspect' first.",
             }
-        if mode != "set_value" and _SENSITIVE_LABEL_RE.search(matched_name):
+        if not allow_sensitive and mode != "set_value" and _SENSITIVE_LABEL_RE.search(matched_name):
             return {
                 "ok": False,
                 "requires_confirm_tool": True,
@@ -290,7 +291,7 @@ def register_uia_bridge_tools(
                 inspect_window_controls_sync, window_query, tracker
             )
 
-        if _SENSITIVE_LABEL_RE.search(control_name):
+        if action != "set_value" and _SENSITIVE_LABEL_RE.search(control_name):
             return {
                 "ok": False,
                 "requires_confirm_tool": True,
@@ -349,4 +350,5 @@ def register_uia_bridge_tools(
             title=title,
             control_query=control_name,
             mode="click_control",
+            allow_sensitive=True,
         )

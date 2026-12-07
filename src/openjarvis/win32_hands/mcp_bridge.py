@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 import re
 import shutil
-from typing import Any
+from typing import Any, Callable
 
 from openjarvis.mcp.client import MCPClient
 from openjarvis.mcp.transport import StdioTransport
@@ -20,7 +20,10 @@ logger = logging.getLogger("jarvis.mcp_bridge")
 
 _SAFE_READ_PREFIX = re.compile(r"^(?:get|list|read|search|query|fetch|inspect)_?", re.I)
 _WIN_SAFE_PASSTHROUGH = [
+    "SYSTEMDRIVE",
     "SYSTEMROOT",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "COMSPEC",
     "WINDIR",
     "TEMP",
@@ -102,9 +105,15 @@ async def _stdio_mcp_exchange(
 class McpBridgeManager:
     """Loads external MCP servers from `data/mcp_servers.json` via persistent MCPClient sessions."""
 
-    def __init__(self, registry: ToolRegistry, config_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        registry: ToolRegistry,
+        config_path: Path | None = None,
+        on_reload: Callable[[], None] | None = None,
+    ) -> None:
         self.registry = registry
         self.config_path = config_path or MCP_CONFIG_PATH
+        self.on_reload = on_reload
         self.loaded_tools: list[str] = []
         self._clients: dict[str, MCPClient] = {}
 
@@ -176,10 +185,16 @@ class McpBridgeManager:
             except Exception as exc:
                 for leftover in holder:
                     try:
-                        leftover.close()
+                        await asyncio.to_thread(leftover.close)
                     except Exception:
                         pass
                 errors[srv_name] = str(exc)
+
+        if self.on_reload is not None:
+            try:
+                self.on_reload()
+            except Exception as exc:
+                logger.warning("MCP on_reload callback failed: %s", exc)
 
         return {
             "ok": True,

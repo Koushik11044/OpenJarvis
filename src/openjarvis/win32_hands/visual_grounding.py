@@ -12,7 +12,8 @@ import mss
 from PIL import Image, ImageDraw, ImageFont
 
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry, ToolResult
-from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker
+from openjarvis.win32_hands.app_hands import get_window_frame_bounds
+from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker, ensure_per_monitor_dpi_aware
 from openjarvis.win32_hands.uia_bridge import (
     _CONTROL_TYPES,
     _SENSITIVE_LABEL_RE,
@@ -69,17 +70,21 @@ def _capture_set_of_marks_sync(
     import comtypes
     import comtypes.client
 
+    ensure_per_monitor_dpi_aware()
     hwnd, title = _resolve_target_hwnd(window_query, tracker)
     if not hwnd:
         return ToolResult(output={"ok": False, "error": f"No open window matching '{window_query}'."})
 
-    win_rect = wintypes.RECT()
-    if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
-        return ToolResult(output={"ok": False, "error": "Could not read window bounds."})
-
-    wx, wy = int(win_rect.left), int(win_rect.top)
-    ww = max(80, int(win_rect.right - win_rect.left))
-    wh = max(80, int(win_rect.bottom - win_rect.top))
+    fb = get_window_frame_bounds(hwnd)
+    if fb[2] > 20 and fb[3] > 20:
+        wx, wy, ww, wh = int(fb[0]), int(fb[1]), max(80, int(fb[2])), max(80, int(fb[3]))
+    else:
+        win_rect = wintypes.RECT()
+        if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
+            return ToolResult(output={"ok": False, "error": "Could not read window bounds."})
+        wx, wy = int(win_rect.left), int(win_rect.top)
+        ww = max(80, int(win_rect.right - win_rect.left))
+        wh = max(80, int(win_rect.bottom - win_rect.top))
 
     boxes: list[dict[str, Any]] = []
     comtypes.CoInitialize()

@@ -251,12 +251,23 @@ class StdioTransport(MCPTransport):
                     self._stdout_queue.put_nowait(self._STDOUT_EOF)
                 except (queue.Empty, queue.Full):
                     pass
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait(timeout=5)
+            if sys.platform == "win32" and self._process.poll() is None:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(self._process.pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=5,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except Exception:
+                    pass
+            if self._process.poll() is None:
+                self._process.terminate()
+                try:
+                    self._process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    self._process.wait(timeout=5)
             if self._reader_thread is not None:
                 self._reader_thread.join(timeout=1)
                 self._reader_thread = None

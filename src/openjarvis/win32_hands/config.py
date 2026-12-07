@@ -225,7 +225,10 @@ class JarvisConfig(BaseModel):
         self.runtime.hud_opacity = max(70, min(100, int(os.getenv("HUD_OPACITY", "94"))))
         self.runtime.edge_halo_enabled = os.getenv("EDGE_HALO_ENABLED", "true").lower() == "true"
         self.runtime.ui_sound_enabled = os.getenv("UI_SOUND_ENABLED", "true").lower() == "true"
-        self.runtime.hud_theme = os.getenv("HUD_THEME", "cyan").strip().lower() or "cyan"
+        self.runtime.wake_chime_enabled = os.getenv("WAKE_CHIME_ENABLED", "true").lower() == "true"
+        self.runtime.tts_enabled = os.getenv("TTS_ENABLED", "true").lower() == "true"
+        self.runtime.wake_word_enabled = os.getenv("WAKE_WORD_ENABLED", "true").lower() == "true"
+        self.runtime.hud_theme = os.getenv("HUD_THEME", "cyber").strip().lower() or "cyber"
         self.runtime.hold_key_enabled = os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
         self.runtime.ambient_autohide = os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
         try:
@@ -279,6 +282,9 @@ class JarvisConfig(BaseModel):
             "WAKE_CHIME_ENABLED",
             "MORNING_BRIEFING_HOUR",
             "NTFY_TOPIC_URL",
+            "AGENT_MODE",
+            "TTS_ENABLED",
+            "WAKE_WORD_ENABLED",
         }
         for key, val in updates.items():
             upper = key.upper()
@@ -296,14 +302,26 @@ class JarvisConfig(BaseModel):
                 STARTUP_VBS_PATH.unlink(missing_ok=True)
             return False
         STARTUP_VBS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        electron_exe = ROOT_DIR / "hud" / "node_modules" / "electron" / "dist" / "electron.exe"
-        launcher = electron_exe if electron_exe.exists() else (ROOT_DIR / "hud" / "node_modules" / ".bin" / "electron.cmd")
-        hud_dir = ROOT_DIR / "hud"
-        vbs_body = (
-            'Set WshShell = CreateObject("WScript.Shell")\n'
-            f'WshShell.CurrentDirectory = "{hud_dir}"\n'
-            f'WshShell.Run """{launcher}"" . --hidden", 0, False\n'
-        )
+        start_bat = ROOT_DIR / "start-jarvis.bat"
+        if start_bat.exists():
+            vbs_body = (
+                'Set WshShell = CreateObject("WScript.Shell")\n'
+                f'WshShell.CurrentDirectory = "{ROOT_DIR}"\n'
+                f'WshShell.Run """{start_bat}"" --hidden", 0, False\n'
+            )
+        else:
+            electron_exe = ROOT_DIR / "hud" / "node_modules" / "electron" / "dist" / "electron.exe"
+            launcher = (
+                electron_exe
+                if electron_exe.exists()
+                else (ROOT_DIR / "hud" / "node_modules" / ".bin" / "electron.cmd")
+            )
+            hud_dir = ROOT_DIR / "hud"
+            vbs_body = (
+                'Set WshShell = CreateObject("WScript.Shell")\n'
+                f'WshShell.CurrentDirectory = "{hud_dir}"\n'
+                f'WshShell.Run """{launcher}"" . --hidden", 0, False\n'
+            )
         STARTUP_VBS_PATH.write_text(vbs_body, encoding="utf-8")
         return True
 

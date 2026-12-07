@@ -295,6 +295,7 @@ def create_hud_bridge_router() -> APIRouter:
             "battery_percent": round(batt.percent) if batt else None,
             "battery_plugged": bool(batt.power_plugged) if batt else None,
             "chrome_linked": st.chrome_hub.is_connected,
+            "chrome_auth_error": bool(getattr(st.chrome_hub, "last_auth_error", False)),
             "active_provider": st.orchestrator.llm.active_provider_name(),
             "llm_provider": cfg.llm_provider,
             "local_model": cfg.local_llm_model,
@@ -578,6 +579,23 @@ def create_hud_bridge_router() -> APIRouter:
         if patch.ollama_model is not None and patch.ollama_model.strip():
             cfg.ollama_model = patch.ollama_model.strip()
 
+        env_persist: dict[str, str] = {}
+        if patch.tts_enabled is not None:
+            env_persist["TTS_ENABLED"] = "true" if cfg.runtime.tts_enabled else "false"
+        if patch.wake_word_enabled is not None:
+            env_persist["WAKE_WORD_ENABLED"] = "true" if cfg.runtime.wake_word_enabled else "false"
+        if patch.hud_theme is not None:
+            env_persist["HUD_THEME"] = cfg.runtime.hud_theme
+        if patch.ambient_autohide is not None:
+            env_persist["AMBIENT_AUTOHIDE"] = "true" if cfg.runtime.ambient_autohide else "false"
+        if patch.ambient_sleep_seconds is not None:
+            env_persist["AMBIENT_SLEEP_SECONDS"] = f"{cfg.runtime.ambient_sleep_seconds:.1f}"
+        if env_persist and not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                cfg.save_env_updates(env_persist)
+            except Exception:
+                pass
+
         await st.bus.set_status(
             st.bus.state,
             "Do Not Disturb active" if cfg.runtime.dnd_enabled else "Ready",
@@ -698,6 +716,8 @@ def create_hud_bridge_router() -> APIRouter:
             "ok": True,
             "extension_path": ext_dir,
             "chrome_linked": st.chrome_hub.is_connected,
+            "chrome_auth_error": bool(getattr(st.chrome_hub, "last_auth_error", False)),
+            "has_bridge_token": bool(os.environ.get("CHROME_BRIDGE_TOKEN", "").strip()),
         }
 
     @router.get("/api/settings")

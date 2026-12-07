@@ -214,13 +214,21 @@ def register_youtube_intel_tools(
         target = (url_or_query or "active").strip()
         vid = extract_video_id(target)
 
-        if not vid and target.lower() in ("active", "current", "open", "this") and chrome_hub.is_connected:
-            tabs_resp = await chrome_hub.call("list_tabs")
-            for t in tabs_resp.get("items") or []:
-                cand_id = extract_video_id(str(t.get("url", "")))
-                if cand_id:
-                    vid = cand_id
-                    break
+        if not vid and target.lower() in ("active", "current", "open", "this"):
+            if chrome_hub.is_connected:
+                tabs_resp = await chrome_hub.call("list_tabs")
+                items = list(tabs_resp.get("items") or [])
+                items.sort(key=lambda t: 0 if t.get("active") else 1)
+                for t in items:
+                    cand_id = extract_video_id(str(t.get("url", "")))
+                    if cand_id:
+                        vid = cand_id
+                        break
+            if not vid:
+                return {
+                    "ok": False,
+                    "error": "No active YouTube watch tab found in Chrome (or Chrome extension bridge is disconnected).",
+                }
 
         if not vid:
             resolved = await resolve_top_youtube_video(target)

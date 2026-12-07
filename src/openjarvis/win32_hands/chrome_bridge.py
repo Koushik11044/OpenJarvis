@@ -48,6 +48,7 @@ class ChromeBridgeHub:
     def __init__(self) -> None:
         self._ws: WebSocket | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.last_auth_error: bool = False
 
     @property
     def is_connected(self) -> bool:
@@ -70,6 +71,7 @@ class ChromeBridgeHub:
             if not presented or not secrets.compare_digest(
                 presented.encode("utf-8"), expected_token.encode("utf-8")
             ):
+                self.last_auth_error = True
                 logger.warning("Rejected Chrome WebSocket connection with invalid bridge token.")
                 try:
                     await ws.close(code=1008)
@@ -77,6 +79,7 @@ class ChromeBridgeHub:
                     pass
                 return
 
+        self.last_auth_error = False
         prev_ws = self._ws
         self._ws = ws
         if prev_ws is not None and prev_ws is not ws:
@@ -84,6 +87,10 @@ class ChromeBridgeHub:
                 await prev_ws.close(code=1000)
             except Exception:
                 pass
+        try:
+            await ws.send_text(json.dumps({"type": "hello_ok"}))
+        except Exception:
+            pass
         logger.info("J.A.R.V.I.S. Chrome Bridge Extension connected!")
         try:
             while True:

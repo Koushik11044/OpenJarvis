@@ -33,6 +33,13 @@ def find_agent_browser_binary() -> str | None:
         return str(_NATIVE_AB_EXE)
     found = shutil.which("agent-browser")
     if found:
+        fpath = Path(found)
+        if fpath.suffix.lower() in (".cmd", ".bat", ".ps1"):
+            sibling_native = (
+                fpath.parent / "node_modules" / "agent-browser" / "bin" / "agent-browser-win32-x64.exe"
+            )
+            if sibling_native.exists():
+                return str(sibling_native)
         return found
     if _CMD_AB_BIN.exists():
         return str(_CMD_AB_BIN)
@@ -149,7 +156,7 @@ def register_agent_browser_tools(registry: ToolRegistry, config: JarvisConfig) -
             }
 
         cmd: list[str] = [ab_bin, "--session", "jarvis"]
-        exe, _ = resolve_browser_exe("chrome", config)
+        exe, _ = resolve_browser_exe("default", config)
 
         if action == "open":
             url, err = _normalize_web_url(target)
@@ -159,7 +166,7 @@ def register_agent_browser_tools(registry: ToolRegistry, config: JarvisConfig) -
                 cmd.append("--headed")
             if exe:
                 cmd.extend(["--executable-path", exe])
-            cmd.extend(["open", url])
+            cmd.extend(["open", "--", url])
         elif action == "snapshot":
             cmd.extend(["snapshot", "-i", "-c"])
         elif action == "click":
@@ -172,20 +179,20 @@ def register_agent_browser_tools(registry: ToolRegistry, config: JarvisConfig) -
                     "requires_confirmation": True,
                     "error": f"Refusing high-risk click target '{sel}' without confirmation.",
                 }
-            cmd.extend(["click", sel])
+            cmd.extend(["click", "--", sel])
         elif action == "fill":
             sel = (target or "").strip()
             if not sel:
                 return {"ok": False, "error": "target (@eN or selector) is required for fill."}
-            cmd.extend(["fill", sel, value])
+            cmd.extend(["fill", sel, "--", value])
         elif action == "type":
             sel = (target or "").strip()
             if not sel:
                 return {"ok": False, "error": "target (@eN or selector) is required for type."}
-            cmd.extend(["type", sel, value])
+            cmd.extend(["type", sel, "--", value])
         elif action == "press":
             key_name = (target or "Enter").strip() or "Enter"
-            cmd.extend(["press", key_name])
+            cmd.extend(["press", "--", key_name])
         elif action == "read":
             t = (target or "").strip()
             if t:

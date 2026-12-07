@@ -288,18 +288,27 @@ def register_web_tools(registry: ToolRegistry) -> None:
         tier=PermissionTier.AUTO_READ,
     )
     async def read_webpage(url: str) -> dict[str, Any]:
+        target_url = (url or "").strip()
+        if not target_url:
+            return {"ok": False, "error": "URL is required."}
+        if "://" not in target_url:
+            target_url = f"https://{target_url}"
+        scheme = target_url.split("://", 1)[0].lower()
+        if scheme not in ("http", "https"):
+            return {"ok": False, "error": f"Unsupported URL scheme '{scheme}'; only http/https allowed."}
+
         async with httpx.AsyncClient(
             timeout=20.0,
             follow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
         ) as client:
-            resp = await client.get(url)
+            resp = await client.get(target_url)
             resp.raise_for_status()
 
         soup = BeautifulSoup(resp.text, "html.parser")
-        title = soup.title.get_text(strip=True) if soup.title else url
+        title = soup.title.get_text(strip=True) if soup.title else target_url
         text = _extract_readable_html(resp.text, max_chars=8000)
-        return {"url": url, "title": title, "content": text}
+        return {"url": target_url, "title": title, "content": text}
 
     @registry.register(
         name="get_weather",

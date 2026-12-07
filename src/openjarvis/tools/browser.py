@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional, TypeVar
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -12,13 +13,24 @@ from openjarvis.tools._paths import resolve_allowed_dirs
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 
+_T = TypeVar("_T")
+
+
 class _BrowserSession:
-    """Manages a shared Playwright browser session (lazy init)."""
+    """Manages a shared Playwright browser session (lazy init, thread-pinned)."""
 
     def __init__(self) -> None:
         self._playwright = None
         self._browser = None
         self._page = None
+        self._executor: ThreadPoolExecutor | None = None
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="jarvis-playwright"
+            )
+        return self._executor
 
     def _ensure_browser(self) -> None:
         if self._page is not None:
@@ -49,12 +61,35 @@ class _BrowserSession:
         self._ensure_browser()
         return self._page
 
-    def close(self) -> None:
+    def run(self, fn: Callable[[Any], _T], *args: Any, **kwargs: Any) -> _T:
+        """Run any sync Playwright operation on the single dedicated browser thread."""
+        return self._get_executor().submit(
+            lambda: fn(self.page, *args, **kwargs)
+        ).result()
+
+    def _close_sync(self) -> None:
         if self._browser:
             self._browser.close()
         if self._playwright:
             self._playwright.stop()
         self._playwright = self._browser = self._page = None
+
+    def close(self) -> None:
+        if self._executor is not None and (
+            self._browser is not None or self._playwright is not None
+        ):
+            try:
+                self._executor.submit(self._close_sync).result(timeout=5.0)
+            except Exception:
+                self._playwright = self._browser = self._page = None
+        else:
+            self._close_sync()
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=False)
+            except Exception:
+                pass
+            self._executor = None
 
 
 _session = _BrowserSession()
@@ -128,14 +163,16 @@ class BrowserNavigateTool(BaseTool):
             )
 
         try:
-            page = _session.page
-            response = page.goto(url, wait_until=wait_for)
-            title = page.title()
-            text_content = page.inner_text("body")
+            def _nav(page: Any) -> tuple[str, str, int | None]:
+                response = page.goto(url, wait_until=wait_for)
+                title = page.title()
+                text_content = page.inner_text("body")
+                return title, text_content, (response.status if response else None)
+
+            title, text_content, status = _session.run(_nav)
             if len(text_content) > 5000:
                 text_content = text_content[:5000] + "\n\n[Content truncated]"
 
-            status = response.status if response else None
             return ToolResult(
                 tool_name="browser_navigate",
                 content=f"Title: {title}\n\n{text_content}",
@@ -262,8 +299,9 @@ class BrowserClickTool(BaseTool):
         by_text = params.get("by_text", False)
 
         try:
-            page = _session.page
-            strategy = self._resolve_and_click(page, selector, by_text)
+            strategy = _session.run(
+                lambda page: self._resolve_and_click(page, selector, by_text)
+            )
             return ToolResult(
                 tool_name="browser_click",
                 content=f"Clicked element: {selector}",
@@ -458,11 +496,13 @@ class BrowserTypeTool(BaseTool):
         clear = params.get("clear", True)
 
         try:
-            page = _session.page
-            if clear:
-                page.fill(selector, text)
-            else:
-                page.type(selector, text)
+            def _do_type(page: Any) -> None:
+                if clear:
+                    page.fill(selector, text)
+                else:
+                    page.type(selector, text)
+
+            _session.run(_do_type)
 
             return ToolResult(
                 tool_name="browser_type",
@@ -570,8 +610,9 @@ class BrowserScreenshotTool(BaseTool):
                         success=False,
                     )
 
-            page = _session.page
-            screenshot_bytes = page.screenshot(full_page=full_page)
+            screenshot_bytes = _session.run(
+                lambda page: page.screenshot(full_page=full_page)
+            )
             if save_path is not None:
                 save_path.parent.mkdir(parents=True, exist_ok=True)
                 with save_path.open("wb") as f:
@@ -663,10 +704,8 @@ class BrowserExtractTool(BaseTool):
             )
 
         try:
-            page = _session.page
-
             if extract_type == "text":
-                content = page.inner_text(selector)
+                content = _session.run(lambda page: page.inner_text(selector))
                 if len(content) > 10000:
                     content = content[:10000] + "\n\n[Content truncated]"
                 return ToolResult(
@@ -677,12 +716,14 @@ class BrowserExtractTool(BaseTool):
                 )
 
             elif extract_type == "links":
-                links = page.eval_on_selector_all(
-                    f"{selector} a[href]",
-                    """elements => elements.map(el => ({
-                        href: el.href,
-                        text: el.innerText.trim()
-                    }))""",
+                links = _session.run(
+                    lambda page: page.eval_on_selector_all(
+                        f"{selector} a[href]",
+                        """elements => elements.map(el => ({
+                            href: el.href,
+                            text: el.innerText.trim()
+                        }))""",
+                    )
                 )
                 lines = []
                 for link in links:
@@ -704,9 +745,11 @@ class BrowserExtractTool(BaseTool):
                 )
 
             else:  # tables
-                tables_text = page.eval_on_selector_all(
-                    f"{selector} table",
-                    """elements => elements.map(el => el.innerText)""",
+                tables_text = _session.run(
+                    lambda page: page.eval_on_selector_all(
+                        f"{selector} table",
+                        """elements => elements.map(el => el.innerText)""",
+                    )
                 )
                 if tables_text:
                     content = "\n\n---\n\n".join(tables_text)

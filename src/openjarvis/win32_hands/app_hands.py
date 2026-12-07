@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 from typing import Any, Callable
@@ -516,7 +517,8 @@ def launch_app_by_name_sync(app_name: str) -> bool:
             subprocess.Popen([known], shell=False)  # noqa: S603
             return True
         if known:
-            subprocess.Popen([known], shell=False)  # noqa: S603
+            resolved = shutil.which(known)
+            subprocess.Popen([resolved or known], shell=False)  # noqa: S603
             return True
         shortcut = _find_start_menu_shortcut(clean)
         if shortcut:
@@ -626,7 +628,31 @@ def capture_window_pixels_sync(hwnd: int) -> tuple[Image.Image, list[int]] | Non
     if full_w > 20 and full_h > 20:
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
-        screen_dc = user32.GetDC(0)
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+        user32.PrintWindow.restype = wintypes.BOOL
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.CreateDIBSection.argtypes = [
+            wintypes.HDC,
+            ctypes.c_void_p,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_void_p),
+            wintypes.HANDLE,
+            wintypes.DWORD,
+        ]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+
+        screen_dc = user32.GetDC(None)
         mem_dc = gdi32.CreateCompatibleDC(screen_dc)
 
         class _BITMAPINFOHEADER(ctypes.Structure):
@@ -676,10 +702,10 @@ def capture_window_pixels_sync(hwnd: int) -> tuple[Image.Image, list[int]] | Non
                 gdi32.SelectObject(mem_dc, old)
                 gdi32.DeleteObject(bmp)
                 gdi32.DeleteDC(mem_dc)
-                user32.ReleaseDC(0, screen_dc)
+                user32.ReleaseDC(None, screen_dc)
         else:
             gdi32.DeleteDC(mem_dc)
-            user32.ReleaseDC(0, screen_dc)
+            user32.ReleaseDC(None, screen_dc)
 
     if bounds[2] > 20 and bounds[3] > 20:
         with mss.MSS() as sct:
@@ -821,6 +847,16 @@ def ocr_find_in_target_sync(
     if img is None:
         with mss.MSS() as sct:
             mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            pt = wintypes.POINT()
+            if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                cx, cy = int(pt.x), int(pt.y)
+                for cand in sct.monitors[1:]:
+                    if (
+                        cand["left"] <= cx < cand["left"] + cand["width"]
+                        and cand["top"] <= cy < cand["top"] + cand["height"]
+                    ):
+                        mon = cand
+                        break
             raw = sct.grab(mon)
             img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
             offset_x, offset_y = int(mon["left"]), int(mon["top"])
@@ -1305,6 +1341,7 @@ def read_window_sync(
             "note": note,
         }
         if ocr_controls:
+            _LAST_CAPTURE_GEOM.pop(int(win["id"]), None)
             res_payload["ocr_controls"] = ocr_controls
         return res_payload
     finally:

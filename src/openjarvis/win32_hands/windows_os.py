@@ -203,6 +203,8 @@ def register_windows_tools(registry: ToolRegistry) -> None:
     )
     def open_application(app_name: str, arguments: str = "") -> dict[str, Any]:
         key = app_name.strip().lower()
+        if not key:
+            return {"ok": False, "error": "app_name is required."}
         if key in _BLOCKED_CLI_TOOLS or key.split()[0] in _BLOCKED_CLI_TOOLS:
             return {
                 "ok": False,
@@ -214,15 +216,19 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             os.startfile(target)  # noqa: S606
             return {"ok": True, "launched": target}
 
-        if target and (Path(target).exists() or shutil.which(target)):
-            cmd = [target] + ([arguments] if arguments else [])
+        resolved_target = (
+            target if target and Path(target).exists() else (shutil.which(target) if target else None)
+        )
+        if resolved_target:
+            cmd = [resolved_target] + ([arguments] if arguments else [])
             subprocess.Popen(cmd, shell=False)  # noqa: S603
-            return {"ok": True, "launched": target, "arguments": arguments}
+            return {"ok": True, "launched": resolved_target, "arguments": arguments}
 
-        if shutil.which(key):
-            cmd = [key] + ([arguments] if arguments else [])
+        resolved_key = shutil.which(key)
+        if resolved_key:
+            cmd = [resolved_key] + ([arguments] if arguments else [])
             subprocess.Popen(cmd, shell=False)  # noqa: S603
-            return {"ok": True, "launched": key}
+            return {"ok": True, "launched": resolved_key, "arguments": arguments}
 
         shortcut = _find_start_menu_shortcut(app_name)
         if shortcut:
@@ -450,9 +456,11 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             return {"ok": False, "error": f"Source path does not exist: {src}"}
 
         if operation == "recycle":
+            vb_method = "DeleteDirectory" if src.is_dir() else "DeleteFile"
+            escaped = str(src).replace("'", "''")
             ps_script = (
                 "Add-Type -AssemblyName Microsoft.VisualBasic; "
-                f"[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('{str(src).replace(chr(39), chr(39)*2)}', "
+                f"[Microsoft.VisualBasic.FileIO.FileSystem]::{vb_method}('{escaped}', "
                 "'OnlyErrorDialogs', 'SendToRecycleBin')"
             )
             subprocess.run(
@@ -461,6 +469,7 @@ def register_windows_tools(registry: ToolRegistry) -> None:
                 capture_output=True,
                 text=True,
                 timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
             return {"ok": True, "action": "sent_to_recycle_bin", "path": str(src)}
 
@@ -473,7 +482,10 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             shutil.move(str(src), str(dst))
             return {"ok": True, "action": "moved", "from": str(src), "to": str(dst)}
         if operation == "copy":
-            shutil.copy2(str(src), str(dst))
+            if src.is_dir():
+                shutil.copytree(str(src), str(dst), dirs_exist_ok=True)
+            else:
+                shutil.copy2(str(src), str(dst))
             return {"ok": True, "action": "copied", "from": str(src), "to": str(dst)}
 
         return {"ok": False, "error": f"Unsupported operation: {operation}"}

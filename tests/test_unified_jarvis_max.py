@@ -1921,6 +1921,149 @@ def test_phase2_voice_vad_agc_dictation_and_live_fixes() -> None:
     assert "gemini-3.8-live" not in _LIVE_MODEL_CANDIDATES
 
 
+def test_phase3_browser_win32_uia_and_launcher_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Phase 3: start-jarvis.bat PATH, config allowlist, agent-browser '--', chrome hello_ok, UIA & OS fixes."""
+    import asyncio
+    import json
+
+    from openjarvis.win32_hands import agent_browser_tool as abt
+    from openjarvis.win32_hands import uia_bridge
+    from openjarvis.win32_hands.chrome_bridge import ChromeBridgeHub
+    from openjarvis.win32_hands.config import JarvisConfig, ROOT_DIR
+    from openjarvis.win32_hands.mcp_bridge import _WIN_SAFE_PASSTHROUGH
+    from openjarvis.win32_hands.permissions import ToolRegistry
+    from openjarvis.win32_hands.web_info import register_web_tools
+    from openjarvis.win32_hands.windows_os import register_windows_tools
+    from openjarvis.win32_hands.youtube_intel import register_youtube_intel_tools
+
+    # 1. start-jarvis.bat uses goto :launch (no parenthesized %PATH% clobber) & passes %*
+    bat_text = (ROOT_DIR / "start-jarvis.bat").read_text(encoding="utf-8")
+    assert "goto :launch" in bat_text
+    assert ". %*" in bat_text
+
+    # 2. config.reload_env defaults HUD_THEME='cyber' and reloads wake_chime_enabled
+    from openjarvis.win32_hands import config as config_mod
+
+    monkeypatch.setattr(config_mod, "ROOT_DIR", tmp_path)
+    monkeypatch.setenv("HUD_THEME", "")
+    monkeypatch.setenv("WAKE_CHIME_ENABLED", "false")
+    cfg = JarvisConfig()
+    cfg.reload_env()
+    assert cfg.runtime.hud_theme == "cyber"
+    assert cfg.runtime.wake_chime_enabled is False
+
+    # 3. agent-browser uses '--' boundary & honors config.default_browser
+    captured_cmds: list[list[str]] = []
+    monkeypatch.setattr(abt, "find_agent_browser_binary", lambda: "agent-browser.exe")
+    monkeypatch.setattr(
+        abt,
+        "_run_ab_sync",
+        lambda cmd, **kw: captured_cmds.append(list(cmd)) or {"ok": True, "output": "ok"},
+    )
+    reg = ToolRegistry()
+    abt.register_agent_browser_tools(reg, JarvisConfig(default_browser="edge"))
+    asyncio.run(reg.get("agent_browser").handler(action="fill", target="#q", value="--json"))
+    assert captured_cmds[0][-3:] == ["#q", "--", "--json"]
+
+    # 4. youtube_intel returns clean error instead of searching 'active' when disconnected/empty
+    hub = ChromeBridgeHub()
+    register_youtube_intel_tools(reg, hub)
+    yt_res = asyncio.run(reg.get("summarize_youtube_video").handler(url_or_query="active"))
+    assert yt_res["ok"] is False
+    assert "No active YouTube watch tab" in yt_res["error"]
+
+    # 5. ChromeBridgeHub emits hello_ok & resets last_auth_error on valid token, tracks 1008
+    monkeypatch.setenv("CHROME_BRIDGE_TOKEN", "bridge-secret")
+    sent_frames: list[str] = []
+    closed_codes: list[int] = []
+
+    class _BadWS:
+        async def accept(self) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            return json.dumps({"type": "hello", "token": "wrong"})
+
+        async def close(self, code: int = 1000) -> None:
+            closed_codes.append(code)
+
+    asyncio.run(hub.handle_ws(_BadWS()))  # type: ignore[arg-type]
+    assert hub.last_auth_error is True
+    assert closed_codes == [1008]
+
+    class _GoodWS:
+        def __init__(self) -> None:
+            self._count = 0
+
+        async def accept(self) -> None:
+            return None
+
+        async def receive_text(self) -> str:
+            self._count += 1
+            if self._count == 1:
+                return json.dumps({"type": "hello", "token": "bridge-secret"})
+            raise RuntimeError("eof")
+
+        async def send_text(self, text: str) -> None:
+            sent_frames.append(text)
+
+    asyncio.run(hub.handle_ws(_GoodWS()))  # type: ignore[arg-type]
+    assert hub.last_auth_error is False
+    assert json.loads(sent_frames[0]) == {"type": "hello_ok"}
+
+    # 6. uia_bridge passes allow_sensitive=True on confirm click & does not block set_value
+    seen_uia_calls: list[dict] = []
+    monkeypatch.setattr(uia_bridge, "_resolve_target_hwnd", lambda q, t: (12345, "Demo"))
+    monkeypatch.setattr(
+        uia_bridge,
+        "_invoke_or_set_uia_sync",
+        lambda **kw: seen_uia_calls.append(dict(kw)) or {"ok": True},
+    )
+
+    class _DummyTracker:
+        pass
+
+    uia_bridge.register_uia_bridge_tools(reg, _DummyTracker())  # type: ignore[arg-type]
+    asyncio.run(
+        reg.get("windows_ui_automation").handler(
+            action="set_value", window_query="Demo", control_name="Order ID", value="123"
+        )
+    )
+    asyncio.run(
+        reg.get("windows_ui_confirm_click").handler(
+            window_query="Demo", control_name="Delete", summary="Delete test item"
+        )
+    )
+    assert seen_uia_calls[0]["mode"] == "set_value"
+    assert seen_uia_calls[1]["allow_sensitive"] is True
+
+    # 7. windows_os handles blank app_name and directory copy cleanly
+    register_windows_tools(reg)
+    blank_res = reg.get("open_application").handler(app_name="   ")
+    assert blank_res["ok"] is False
+
+    src_dir = tmp_path / "src_dir"
+    src_dir.mkdir()
+    (src_dir / "note.txt").write_text("hi", encoding="utf-8")
+    dst_dir = tmp_path / "dst_dir"
+    copy_res = reg.get("manage_file").handler(
+        operation="copy", source_path=str(src_dir), destination_path=str(dst_dir)
+    )
+    assert copy_res["ok"] is True
+    assert (dst_dir / "note.txt").read_text(encoding="utf-8") == "hi"
+
+    # 8. web_info rejects non-http schemes before network I/O
+    register_web_tools(reg)
+    bad_scheme = asyncio.run(reg.get("read_webpage").handler(url="file:///c:/windows/win.ini"))
+    assert bad_scheme["ok"] is False
+
+    # 9. MCP safe env passthrough includes Windows root/drive vars
+    for req_var in ("SYSTEMDRIVE", "HOMEDRIVE", "HOMEPATH"):
+        assert req_var in _WIN_SAFE_PASSTHROUGH
+
+
 
 
 

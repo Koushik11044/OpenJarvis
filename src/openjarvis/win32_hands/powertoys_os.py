@@ -172,16 +172,21 @@ class _MONITORINFO(ctypes.Structure):
 
 def _get_work_area_for_hwnd(hwnd: int = 0) -> tuple[int, int, int, int]:
     """Return the work area `(x, y, w, h)` of the specific monitor containing `hwnd` (dual-screen safe!)."""
+    user32 = ctypes.windll.user32
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
     if hwnd:
-        hmon = ctypes.windll.user32.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+        hmon = user32.MonitorFromWindow(wintypes.HWND(int(hwnd)), 2)  # MONITOR_DEFAULTTONEAREST
         if hmon:
             mi = _MONITORINFO()
             mi.cbSize = ctypes.sizeof(_MONITORINFO)
-            if ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
                 r = mi.rcWork
                 return r.left, r.top, r.right - r.left, r.bottom - r.top
     rect = wintypes.RECT()
-    ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
     return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
 
 
