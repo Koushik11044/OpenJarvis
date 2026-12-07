@@ -12,6 +12,87 @@ from typing import Any
 
 from openjarvis.win32_hands.config import DATA_DIR
 
+_FTS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "in",
+        "on",
+        "at",
+        "to",
+        "for",
+        "of",
+        "by",
+        "as",
+        "or",
+        "and",
+        "if",
+        "it",
+        "its",
+        "my",
+        "me",
+        "we",
+        "our",
+        "you",
+        "your",
+        "he",
+        "she",
+        "they",
+        "this",
+        "that",
+        "these",
+        "those",
+        "with",
+        "from",
+        "not",
+        "no",
+        "do",
+        "does",
+        "did",
+        "has",
+        "have",
+        "had",
+        "can",
+        "will",
+        "would",
+        "should",
+        "could",
+        "what",
+        "how",
+        "who",
+        "why",
+        "when",
+        "where",
+        "about",
+        "into",
+        "over",
+        "up",
+        "out",
+    }
+)
+
+
+def _extract_fts_tokens(query: str, max_tokens: int) -> list[str]:
+    """Extract informative FTS5 tokens by stripping stopwords and preferring >=3-char terms."""
+    raw = re.findall(r"[A-Za-z0-9_]{2,}", query or "")
+    if not raw:
+        return []
+    non_stop = [t for t in raw if t.lower() not in _FTS_STOPWORDS]
+    long_terms = [t for t in non_stop if len(t) >= 3]
+    if long_terms:
+        return long_terms[:max_tokens]
+    if non_stop:
+        return non_stop[:max_tokens]
+    return raw[:max_tokens]
+
 DEFAULT_PROFILE_TEMPLATE = """# JARVIS User Profile
 > Edit this file anytime to update what JARVIS permanently knows about you.
 
@@ -342,7 +423,7 @@ class MemoryStore:
         return mem_id
 
     def search_memories(self, query: str, limit: int = 6) -> list[dict[str, Any]]:
-        tokens = re.findall(r"[A-Za-z0-9_]{2,}", query)
+        tokens = _extract_fts_tokens(query, 8)
         with self._lock:
             if tokens:
                 fts_query = " OR ".join(f'"{t}"*' for t in tokens[:8])
@@ -847,7 +928,7 @@ class MemoryStore:
         return True
 
     def search_kb_chunks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
-        tokens = re.findall(r"[A-Za-z0-9_]{2,}", query)
+        tokens = _extract_fts_tokens(query, 10)
         with self._lock:
             if tokens:
                 fts_q = " OR ".join(f'"{t}"*' for t in tokens[:10])

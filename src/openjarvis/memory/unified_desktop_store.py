@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from openjarvis._rust_bridge import RUST_AVAILABLE
-from openjarvis.win32_hands.config import DATA_DIR, PROFILE_PATH
+from openjarvis.win32_hands.config import DATA_DIR
 from openjarvis.win32_hands.memory_store import MemoryStore
 
 logger = logging.getLogger("jarvis.unified_memory")
@@ -54,17 +54,30 @@ class UnifiedDesktopStore(MemoryStore):
         is_mem = str(self.db_path) == ":memory:"
         base_dir = self.db_path.parent if not is_mem else DATA_DIR
         self.knowledge = KnowledgeStore(
-            db_path=knowledge_db_path or (base_dir / "openjarvis_knowledge.db")
+            db_path=":memory:"
+            if is_mem and knowledge_db_path is None
+            else (knowledge_db_path or (base_dir / "openjarvis_knowledge.db"))
         )
+        try:
+            self.knowledge._conn.execute("PRAGMA busy_timeout=5000;")
+        except Exception:
+            pass
         self.kg = KnowledgeGraphMemory(
-            db_path=":memory:" if is_mem and knowledge_db_path is None else (base_dir / "openjarvis_kg.db")
+            db_path=":memory:"
+            if is_mem and knowledge_db_path is None
+            else (base_dir / "openjarvis_kg.db")
         )
         self.pipeline = IngestionPipeline(self.knowledge)
         self.sync_engine = SyncEngine(
-            self.pipeline, state_db=str(sync_db_path or (base_dir / "sync_state.db"))
+            self.pipeline,
+            state_db=":memory:"
+            if is_mem and sync_db_path is None
+            else str(sync_db_path or (base_dir / "sync_state.db")),
         )
         self.approvals = ApprovalStore(
-            db_path=str(approvals_db_path or (base_dir / "approvals.db"))
+            db_path=":memory:"
+            if is_mem and approvals_db_path is None
+            else str(approvals_db_path or (base_dir / "approvals.db"))
         )
         self._embedder: Any | None = None
         self._embedder_checked = False
@@ -166,6 +179,7 @@ class UnifiedDesktopStore(MemoryStore):
 
         q_blob = self._serialize_vec(q_vecs[0])
         vec_hits: list[dict[str, Any]] = []
+        vec_queried = False
         with self._lock:
             if self._vec_enabled:
                 try:
@@ -174,16 +188,19 @@ class UnifiedDesktopStore(MemoryStore):
                         SELECT c.id, c.source_path, c.title, c.page_or_ts, c.content, c.updated_at
                         FROM kb_chunk_vectors v
                         JOIN kb_chunks c ON c.id = v.chunk_id
+                        WHERE vec_distance_cosine(v.embedding, ?) <= 0.75
                         ORDER BY vec_distance_cosine(v.embedding, ?) ASC
                         LIMIT ?
                         """,
-                        (q_blob, max(cap * 3, 10)),
+                        (q_blob, q_blob, max(cap * 3, 10)),
                     ).fetchall()
                     vec_hits = [dict(r) for r in rows]
+                    vec_queried = True
                 except Exception:
                     vec_hits = []
+                    vec_queried = False
 
-            if not vec_hits:
+            if not vec_queried:
                 try:
                     import numpy as np
 
@@ -194,7 +211,6 @@ class UnifiedDesktopStore(MemoryStore):
                         SELECT c.id, c.source_path, c.title, c.page_or_ts, c.content, c.updated_at, v.embedding
                         FROM kb_chunk_vectors v
                         JOIN kb_chunks c ON c.id = v.chunk_id
-                        LIMIT 400
                         """
                     ).fetchall()
                     scored: list[tuple[float, dict[str, Any]]] = []
@@ -203,6 +219,8 @@ class UnifiedDesktopStore(MemoryStore):
                         if v_np.size != q_np.size:
                             continue
                         sim = float(np.dot(q_np, v_np) / (q_norm * (float(np.linalg.norm(v_np)) or 1.0)))
+                        if sim < 0.25:
+                            continue
                         d = dict(r)
                         d.pop("embedding", None)
                         scored.append((sim, d))
@@ -220,14 +238,15 @@ class UnifiedDesktopStore(MemoryStore):
     def save_note(self, title: str, body: str, tags: str = "") -> int:
         note_id = super().save_note(title, body, tags)
         try:
-            self.knowledge.store(
-                body,
-                source="jarvis_notes",
-                doc_id=f"note:{note_id}",
-                title=title,
-                doc_type="note",
-                metadata={"tags": tags, "note_id": note_id},
-            )
+            with self._lock:
+                self.knowledge.store(
+                    body,
+                    source="jarvis_notes",
+                    doc_id=f"note:{note_id}",
+                    title=title,
+                    doc_type="note",
+                    metadata={"tags": tags, "note_id": note_id},
+                )
         except Exception as exc:
             logger.debug("KnowledgeStore note mirror skipped: %s", exc)
         return note_id
@@ -246,25 +265,26 @@ class UnifiedDesktopStore(MemoryStore):
         count = super().replace_kb_chunks_for_source(source_path, title, chunks)
         self._index_chunk_vectors(source_path)
         try:
-            self.knowledge._conn.execute(
-                "DELETE FROM knowledge_chunks WHERE source = ? AND doc_id = ?",
-                ("second_brain", source_path),
-            )
-            self.knowledge._conn.commit()
-            for seq, (location_label, text) in enumerate(chunks):
-                clean = text.strip()
-                if len(clean) < 15:
-                    continue
-                self.knowledge.store(
-                    clean,
-                    source="second_brain",
-                    doc_id=source_path,
-                    source_id=f"{source_path}#{seq}",
-                    title=title,
-                    doc_type="document",
-                    chunk_index=seq,
-                    metadata={"location": str(location_label)},
+            with self._lock:
+                self.knowledge._conn.execute(
+                    "DELETE FROM knowledge_chunks WHERE source = ? AND doc_id = ?",
+                    ("second_brain", source_path),
                 )
+                self.knowledge._conn.commit()
+                for seq, (location_label, text) in enumerate(chunks):
+                    clean = text.strip()
+                    if len(clean) < 15:
+                        continue
+                    self.knowledge.store(
+                        clean,
+                        source="second_brain",
+                        doc_id=source_path,
+                        source_id=f"{source_path}#{seq}",
+                        title=title,
+                        doc_type="document",
+                        chunk_index=seq,
+                        metadata={"location": str(location_label)},
+                    )
         except Exception as exc:
             logger.debug("KnowledgeStore SecondBrain mirror skipped: %s", exc)
         return count
@@ -284,16 +304,17 @@ class UnifiedDesktopStore(MemoryStore):
             return False
         self._index_chunk_vectors(source_path)
         try:
-            self.knowledge.store(
-                content.strip(),
-                source="second_brain",
-                doc_id=source_path,
-                source_id=f"{source_path}#{chunk_index}",
-                title=title,
-                doc_type="document",
-                chunk_index=chunk_index,
-                metadata={"location": str(page_or_ts)},
-            )
+            with self._lock:
+                self.knowledge.store(
+                    content.strip(),
+                    source="second_brain",
+                    doc_id=source_path,
+                    source_id=f"{source_path}#{chunk_index}",
+                    title=title,
+                    doc_type="document",
+                    chunk_index=chunk_index,
+                    metadata={"location": str(page_or_ts)},
+                )
         except Exception as exc:
             logger.debug("KnowledgeStore SecondBrain append skipped: %s", exc)
         return True
@@ -330,10 +351,11 @@ class UnifiedDesktopStore(MemoryStore):
             pass
         knowledge_rows = 0
         try:
-            row = self.knowledge._conn.execute(
-                "SELECT COUNT(*) FROM knowledge_chunks WHERE deleted_at IS NULL"
-            ).fetchone()
-            knowledge_rows = int(row[0]) if row else 0
+            with self._lock:
+                row = self.knowledge._conn.execute(
+                    "SELECT COUNT(*) FROM knowledge_chunks WHERE deleted_at IS NULL"
+                ).fetchone()
+                knowledge_rows = int(row[0]) if row else 0
         except Exception:
             pass
         return {
@@ -341,7 +363,7 @@ class UnifiedDesktopStore(MemoryStore):
             "knowledge_chunks": knowledge_rows,
             "pending_approvals": pending_approvals,
             "jarvis_db": str(self.db_path),
-            "profile_path": str(PROFILE_PATH),
+            "profile_path": str(self.profile_path),
         }
 
     def close(self) -> None:

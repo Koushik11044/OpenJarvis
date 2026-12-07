@@ -2064,6 +2064,65 @@ def test_phase3_browser_win32_uia_and_launcher_fixes(
         assert req_var in _WIN_SAFE_PASSTHROUGH
 
 
+def test_phase4_rag_threshold_isolation_and_fts_stopwords(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Phase 4: vector similarity floor, :memory: isolation, profile_path & FTS5 stopwords."""
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.win32_hands.config import DATA_DIR
+    from openjarvis.win32_hands.memory_store import _extract_fts_tokens
+
+    # 1. :memory: store does not open live DATA_DIR sub-stores and reports custom profile_path
+    mem_prof = tmp_path / "CUSTOM_PROFILE.md"
+    mem_store = UnifiedDesktopStore(db_path=Path(":memory:"), profile_path=mem_prof)
+    try:
+        assert str(DATA_DIR) not in str(getattr(mem_store.knowledge, "_db_path", ""))
+        assert mem_store.get_ecosystem_summary()["profile_path"] == str(mem_prof)
+    finally:
+        mem_store.close()
+
+    # 2. Vector similarity floor >= 0.25 filters orthogonal chunks
+    vec_store = UnifiedDesktopStore(
+        db_path=tmp_path / "p4.db",
+        profile_path=tmp_path / "p4_prof.md",
+    )
+    try:
+        vec_store._vec_enabled = False
+
+        def _fake_encode(texts: list[str]) -> list[list[float]]:
+            out: list[list[float]] = []
+            for txt in texts:
+                if "alpha_match" in txt:
+                    out.append([1.0, 0.0, 0.0, 0.0])
+                elif "beta_orth" in txt:
+                    out.append([0.0, 1.0, 0.0, 0.0])
+                else:
+                    out.append([1.0, 0.0, 0.0, 0.0])
+            return out
+
+        monkeypatch.setattr(vec_store, "_encode_texts", _fake_encode)
+        vec_store.replace_kb_chunks_for_source(
+            "notes/test.md",
+            "Test Notes",
+            [
+                ("p1", "alpha_match detailed circuit analysis content here."),
+                ("p2", "beta_orth completely unrelated orthogonal topic here."),
+            ],
+        )
+        hits = vec_store.search_kb_chunks("zzz_semantic_only", limit=5)
+        contents = [h["content"] for h in hits]
+        assert any("alpha_match" in c for c in contents)
+        assert not any("beta_orth" in c for c in contents)
+
+        # 3. FTS5 stopword stripping prevents 'is'/'in' noise matches
+        assert _extract_fts_tokens("what is in the sram layout", 8) == ["sram", "layout"]
+        vec_store.save_memory("There is water in the bottle", category="noise", sync_profile=False)
+        mem_hits = vec_store.search_memories("what is in the sram layout")
+        assert mem_hits == []
+    finally:
+        vec_store.close()
+
+
 
 
 
