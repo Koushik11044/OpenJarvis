@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
+
 
 def _resolve_root_dir() -> Path:
     env_root = os.getenv("JARVIS_ROOT_DIR", "").strip()
@@ -50,7 +52,8 @@ class RuntimeSettings(BaseModel):
         default_factory=lambda: os.getenv("WAKE_WORD_ENABLED", "true").lower() == "true"
     )
     wake_chime_enabled: bool = Field(
-        default_factory=lambda: os.getenv("WAKE_CHIME_ENABLED", "true").lower() == "true"
+        default_factory=lambda: os.getenv("WAKE_CHIME_ENABLED", "true").lower()
+        == "true"
     )
     auto_duck_audio: bool = Field(
         default_factory=lambda: os.getenv("AUTO_DUCK_AUDIO", "true").lower() == "true"
@@ -59,13 +62,15 @@ class RuntimeSettings(BaseModel):
         default_factory=lambda: int(os.getenv("HUD_OPACITY", "94"))
     )
     edge_halo_enabled: bool = Field(
-        default_factory=lambda: os.getenv("EDGE_HALO_ENABLED", "true").lower() == "true"
+        default_factory=lambda: os.getenv("EDGE_HALO_ENABLED", "false").lower()
+        == "true"
     )
     ui_sound_enabled: bool = Field(
         default_factory=lambda: os.getenv("UI_SOUND_ENABLED", "true").lower() == "true"
     )
     hud_theme: str = Field(
-        default_factory=lambda: os.getenv("HUD_THEME", "cyber").strip().lower() or "cyber"
+        default_factory=lambda: os.getenv("HUD_THEME", "cyber").strip().lower()
+        or "cyber"
     )
     hold_key_enabled: bool = Field(
         default_factory=lambda: os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
@@ -89,15 +94,23 @@ class RuntimeSettings(BaseModel):
 class JarvisConfig(BaseModel):
     """Static + environment configuration."""
 
-    gemini_api_key: str = Field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
-    groq_api_key: str = Field(default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip())
-    openai_api_key: str = Field(default_factory=lambda: os.getenv("OPENAI_API_KEY", "").strip())
+    gemini_api_key: str = Field(
+        default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip()
+    )
+    groq_api_key: str = Field(
+        default_factory=lambda: os.getenv("GROQ_API_KEY", "").strip()
+    )
+    openai_api_key: str = Field(
+        default_factory=lambda: os.getenv("OPENAI_API_KEY", "").strip()
+    )
     openrouter_api_key: str = Field(
         default_factory=lambda: os.getenv("OPENROUTER_API_KEY", "").strip()
     )
 
     ollama_base_url: str = Field(
-        default_factory=lambda: os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
+        default_factory=lambda: os.getenv(
+            "OLLAMA_BASE_URL", "http://127.0.0.1:11434"
+        ).strip()
     )
     ollama_model: str = Field(
         default_factory=lambda: os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
@@ -116,10 +129,13 @@ class JarvisConfig(BaseModel):
         default_factory=lambda: os.getenv("LLM_PROVIDER", "groq").strip().lower()
     )
     agent_mode: str = Field(
-        default_factory=lambda: os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
+        default_factory=lambda: os.getenv("AGENT_MODE", "jarvis_desktop").strip()
+        or "jarvis_desktop"
     )
     gemini_model: str = Field(
-        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+        default_factory=lambda: os.getenv(
+            "GEMINI_MODEL", "gemini-3.1-flash-lite"
+        ).strip()
     )
     groq_model: str = Field(
         default_factory=lambda: os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
@@ -160,10 +176,14 @@ class JarvisConfig(BaseModel):
         default_factory=lambda: float(os.getenv("WAKE_WORD_THRESHOLD", "0.38"))
     )
     smart_trigger_key: str = Field(
-        default_factory=lambda: os.getenv("SMART_TRIGGER_KEY", "right_alt").strip().lower()
+        default_factory=lambda: os.getenv("SMART_TRIGGER_KEY", "right_alt")
+        .strip()
+        .lower()
     )
     mic_device_index: int | None = Field(
-        default_factory=lambda: int(v) if (v := os.getenv("MIC_DEVICE_INDEX", "").strip()).lstrip("-").isdigit() else None
+        default_factory=lambda: int(v)
+        if (v := os.getenv("MIC_DEVICE_INDEX", "").strip()).lstrip("-").isdigit()
+        else None
     )
     hotkey_toggle: str = Field(
         default_factory=lambda: os.getenv("HOTKEY_TOGGLE", "Alt+Space").strip()
@@ -209,9 +229,13 @@ class JarvisConfig(BaseModel):
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip()
+        self.ollama_base_url = os.getenv(
+            "OLLAMA_BASE_URL", "http://127.0.0.1:11434"
+        ).strip()
         self.llm_provider = os.getenv("LLM_PROVIDER", "groq").strip().lower()
-        self.agent_mode = os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
+        self.agent_mode = (
+            os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
+        )
         self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
         self.groq_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
@@ -227,22 +251,44 @@ class JarvisConfig(BaseModel):
         self.tts_voice = os.getenv("TTS_VOICE", "en-GB-RyanNeural").strip()
         self.tts_rate = os.getenv("TTS_RATE", "+15%").strip()
         self.wake_word_threshold = float(os.getenv("WAKE_WORD_THRESHOLD", "0.38"))
-        self.smart_trigger_key = os.getenv("SMART_TRIGGER_KEY", "right_alt").strip().lower()
+        self.smart_trigger_key = (
+            os.getenv("SMART_TRIGGER_KEY", "right_alt").strip().lower()
+        )
         mic_raw = os.getenv("MIC_DEVICE_INDEX", "").strip()
         self.mic_device_index = int(mic_raw) if mic_raw.lstrip("-").isdigit() else None
         self.default_browser = os.getenv("DEFAULT_BROWSER", "chrome").strip().lower()
-        self.chrome_profile_directory = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
+        self.chrome_profile_directory = os.getenv(
+            "CHROME_PROFILE_DIRECTORY", ""
+        ).strip()
         self.chrome_profile_name = os.getenv("CHROME_PROFILE_NAME", "").strip()
-        self.runtime.auto_duck_audio = os.getenv("AUTO_DUCK_AUDIO", "true").lower() == "true"
-        self.runtime.hud_opacity = max(70, min(100, int(os.getenv("HUD_OPACITY", "94"))))
-        self.runtime.edge_halo_enabled = os.getenv("EDGE_HALO_ENABLED", "true").lower() == "true"
-        self.runtime.ui_sound_enabled = os.getenv("UI_SOUND_ENABLED", "true").lower() == "true"
-        self.runtime.wake_chime_enabled = os.getenv("WAKE_CHIME_ENABLED", "true").lower() == "true"
+        self.runtime.auto_duck_audio = (
+            os.getenv("AUTO_DUCK_AUDIO", "true").lower() == "true"
+        )
+        self.runtime.hud_opacity = max(
+            70, min(100, int(os.getenv("HUD_OPACITY", "94")))
+        )
+        self.runtime.edge_halo_enabled = (
+            os.getenv("EDGE_HALO_ENABLED", "false").lower() == "true"
+        )
+        self.runtime.ui_sound_enabled = (
+            os.getenv("UI_SOUND_ENABLED", "true").lower() == "true"
+        )
+        self.runtime.wake_chime_enabled = (
+            os.getenv("WAKE_CHIME_ENABLED", "true").lower() == "true"
+        )
         self.runtime.tts_enabled = os.getenv("TTS_ENABLED", "true").lower() == "true"
-        self.runtime.wake_word_enabled = os.getenv("WAKE_WORD_ENABLED", "true").lower() == "true"
-        self.runtime.hud_theme = os.getenv("HUD_THEME", "cyber").strip().lower() or "cyber"
-        self.runtime.hold_key_enabled = os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
-        self.runtime.ambient_autohide = os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
+        self.runtime.wake_word_enabled = (
+            os.getenv("WAKE_WORD_ENABLED", "true").lower() == "true"
+        )
+        self.runtime.hud_theme = (
+            os.getenv("HUD_THEME", "cyber").strip().lower() or "cyber"
+        )
+        self.runtime.hold_key_enabled = (
+            os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
+        )
+        self.runtime.ambient_autohide = (
+            os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
+        )
         try:
             self.runtime.ambient_sleep_seconds = max(
                 5.0, min(120.0, float(os.getenv("AMBIENT_SLEEP_SECONDS", "13.5")))
@@ -324,7 +370,9 @@ class JarvisConfig(BaseModel):
                 f'WshShell.Run """{start_bat}"" --hidden", 0, False\n'
             )
         else:
-            electron_exe = ROOT_DIR / "hud" / "node_modules" / "electron" / "dist" / "electron.exe"
+            electron_exe = (
+                ROOT_DIR / "hud" / "node_modules" / "electron" / "dist" / "electron.exe"
+            )
             launcher = (
                 electron_exe
                 if electron_exe.exists()
