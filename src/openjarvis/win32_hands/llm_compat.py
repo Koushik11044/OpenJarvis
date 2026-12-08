@@ -44,13 +44,14 @@ class LLMResponse:
 class LLMRouter:
     """Compatibility LLMRouter facade delegating directly to OpenJarvis DualGearEngine."""
 
-    def __init__(self, config: JarvisConfig, engine: DualGearEngine | None = None) -> None:
+    def __init__(
+        self, config: JarvisConfig, engine: DualGearEngine | None = None
+    ) -> None:
         self.config = config
         self._guard = DesktopSecurityGuard()
         self._engine = engine
         self._env_fingerprint: tuple[str, ...] | None = None
-        self._dead_groq_models: set[str] = set()
-        self._discovered_groq_models: list[str] | None = None
+        self.last_model_used: str = ""
 
     @staticmethod
     def _set_or_clear_env(key: str, value: str) -> None:
@@ -73,6 +74,15 @@ class LLMRouter:
 
         self._set_or_clear_env("GEMINI_API_KEY", self.config.gemini_api_key)
         self._set_or_clear_env("GROQ_API_KEY", self.config.groq_api_key)
+        self._set_or_clear_env(
+            "CEREBRAS_API_KEY", getattr(self.config, "cerebras_api_key", "")
+        )
+        self._set_or_clear_env(
+            "NVIDIA_API_KEY", getattr(self.config, "nvidia_api_key", "")
+        )
+        self._set_or_clear_env(
+            "FREE_LLM_BASE_URL", getattr(self.config, "free_llm_base_url", "")
+        )
         self._set_or_clear_env("OPENAI_API_KEY", self.config.openai_api_key)
         self._set_or_clear_env("OPENROUTER_API_KEY", self.config.openrouter_api_key)
         self._set_or_clear_env("LOCAL_LLM_BASE_URL", self.config.local_llm_base_url)
@@ -80,6 +90,10 @@ class LLMRouter:
         self._set_or_clear_env("LOCAL_LLM_API_KEY", self.config.local_llm_api_key)
         if self.config.gemini_model:
             os.environ["GEMINI_MODEL"] = self.config.gemini_model
+        if getattr(self.config, "cerebras_model", ""):
+            os.environ["CEREBRAS_MODEL"] = self.config.cerebras_model
+        if getattr(self.config, "nvidia_model", ""):
+            os.environ["NVIDIA_MODEL"] = self.config.nvidia_model
         if self.config.openrouter_model:
             os.environ["OPENROUTER_MODEL"] = self.config.openrouter_model
         if self.config.groq_model:
@@ -90,8 +104,12 @@ class LLMRouter:
             os.environ["OLLAMA_BASE_URL"] = self.config.ollama_base_url
 
         fp = (
+            eff_provider,
             self.config.gemini_api_key.strip(),
             self.config.groq_api_key.strip(),
+            getattr(self.config, "cerebras_api_key", "").strip(),
+            getattr(self.config, "nvidia_api_key", "").strip(),
+            getattr(self.config, "free_llm_base_url", "").strip(),
             self.config.openai_api_key.strip(),
             self.config.openrouter_api_key.strip(),
             self.config.local_llm_base_url.strip(),
@@ -100,10 +118,8 @@ class LLMRouter:
         if self._engine is None:
             self._engine = DualGearEngine()
             self._env_fingerprint = fp
-        elif self._env_fingerprint is not None and fp != self._env_fingerprint:
+        elif self._env_fingerprint is None or fp != self._env_fingerprint:
             self._engine.reload_from_env()
-            self._env_fingerprint = fp
-        elif self._env_fingerprint is None:
             self._env_fingerprint = fp
         return self._engine
 
@@ -113,34 +129,35 @@ class LLMRouter:
         if primary in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
             primary = "gemini-3.5-flash-lite"
         ordered: list[str] = []
-        for candidate in (primary, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"):
+        for candidate in (
+            primary,
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-flash-latest",
+        ):
             if candidate and candidate not in ordered:
                 ordered.append(candidate)
         return ordered
 
-    @staticmethod
-    def _needs_multimodal_or_long_ctx(conversation: list[dict[str, Any]]) -> bool:
-        total_chars = 0
-        for turn in conversation:
-            if turn.get("image_bytes"):
-                return True
-            if turn.get("role") == "tool_results":
-                for tr in turn.get("results") or []:
-                    if tr.get("image_bytes"):
-                        return True
-                    total_chars += len(str(tr.get("output", "")))
-            else:
-                total_chars += len(str(turn.get("content", "")))
-        return total_chars > 9500
-
     def _provider_chain(self, *, multimodal: bool = False) -> list[str]:
         eng = self._sync_env_and_engine()
-        return eng._provider_order(multimodal=multimodal)
+        order = list(eng._provider_order(multimodal=multimodal))
+        if multimodal:
+            order = [p for p in order if p != "groq"]
+        pref = (self.config.llm_provider or "").strip().lower()
+        if pref and pref in order:
+            order.remove(pref)
+            order.insert(0, pref)
+        elif pref == "gemini" and self.config.gemini_api_key and "gemini" not in order:
+            order.insert(0, "gemini")
+        return order
 
     def active_provider_name(self) -> str:
         pref = self.config.llm_provider
+        if pref == "free_llm":
+            return "free_llm (localhost:4000)"
         if pref == "litellm":
-            return "litellm (Groq→Gemini→MX330)"
+            return "litellm (Groq→Cerebras→Gemini)"
         if pref == "local":
             lbl = self.config.local_llm_model or "server"
             return f"local ({lbl})"
@@ -181,7 +198,9 @@ class LLMRouter:
             if role == "tool_results":
                 cap = 3000 if idx == last_tr_idx else 800
                 for tr in turn.get("results") or []:
-                    out_txt = json.dumps(tr.get("output", ""), ensure_ascii=False, default=str)
+                    out_txt = json.dumps(
+                        tr.get("output", ""), ensure_ascii=False, default=str
+                    )
                     if len(out_txt) > cap:
                         out_txt = out_txt[:cap] + "\n...[truncated]..."
                     out_txt, _ = self._guard.guard_untrusted_tool_output(
@@ -213,9 +232,13 @@ class LLMRouter:
                     )
                     for tc in (turn.get("calls") or [])
                 ]
-                msgs.append(Message(role=Role.ASSISTANT, content="", tool_calls=tcs or None))
+                msgs.append(
+                    Message(role=Role.ASSISTANT, content="", tool_calls=tcs or None)
+                )
             elif role == "assistant":
-                msgs.append(Message(role=Role.ASSISTANT, content=str(turn.get("content") or "")))
+                msgs.append(
+                    Message(role=Role.ASSISTANT, content=str(turn.get("content") or ""))
+                )
             else:
                 txt = self._guard.scrub_outbound_text(str(turn.get("content") or ""))
                 meta = {}
@@ -225,7 +248,9 @@ class LLMRouter:
                     meta["image_bytes"] = raw_img
                     meta["image_mime"] = turn.get("image_mime", "image/png")
                     images = [base64.b64encode(raw_img).decode("ascii")]
-                msgs.append(Message(role=Role.USER, content=txt, metadata=meta, images=images))
+                msgs.append(
+                    Message(role=Role.USER, content=txt, metadata=meta, images=images)
+                )
         return msgs
 
     async def complete(
@@ -238,36 +263,52 @@ class LLMRouter:
         has_cloud = bool(
             self.config.gemini_api_key
             or self.config.groq_api_key
+            or getattr(self.config, "cerebras_api_key", "")
+            or getattr(self.config, "nvidia_api_key", "")
             or self.config.openai_api_key
             or self.config.openrouter_api_key
         )
-        has_local = bool(self.config.local_llm_base_url)
+        has_local = bool(
+            self.config.local_llm_base_url
+            or getattr(self.config, "free_llm_base_url", "")
+        )
         openai_tools = [t.to_openai_schema() for t in tools] if tools else None
-        if not has_cloud and not has_local and self.config.llm_provider not in ("ollama", "local"):
+        if (
+            not has_cloud
+            and not has_local
+            and self.config.llm_provider not in ("ollama", "local", "free_llm")
+        ):
             try:
                 eng = self._sync_env_and_engine()
                 status = await asyncio.to_thread(eng.ollama_status)
                 if not status.get("online"):
-                    raise RuntimeError("Ollama offline")
+                    return LLMResponse(
+                        text=(
+                            "I'm online, Sir—everyday PC commands (volume, brightness, timers, lock, routines) work without any key, "
+                            "and you can add a free Gemini/Groq key in Settings (or run Ollama / Free-LLM locally) for full AI reasoning."
+                        )
+                    )
                 ol_model = eng._resolve_ollama_model()
-                ol_kw: dict[str, Any] = {}
+                messages = self._to_openjarvis_messages(system_prompt, conversation)
+                from openjarvis.engine.dual_gear import _estimate_ollama_num_ctx
+
+                ol_kw: dict[str, Any] = {
+                    "num_ctx": _estimate_ollama_num_ctx(messages, tools=openai_tools)
+                }
                 if openai_tools:
                     ol_kw["tools"] = openai_tools
                 raw = await asyncio.wait_for(
                     asyncio.to_thread(
                         eng._ollama.generate,
-                        self._to_openjarvis_messages(system_prompt, conversation),
+                        messages,
                         model=ol_model,
                         **ol_kw,
                     ),
-                    timeout=25.0,
+                    timeout=60.0,
                 )
-            except Exception:
+            except Exception as exc:
                 return LLMResponse(
-                    text=(
-                        "I'm online, Sir—everyday PC commands (volume, brightness, timers, lock, routines) work without any key, "
-                        "and you can add a free Gemini/Groq key in Settings (or run Ollama locally) for full AI reasoning."
-                    )
+                    text=f"Local Ollama inference failed ({exc}), or add a free cloud API key in Settings."
                 )
         else:
             eng = self._sync_env_and_engine()
@@ -277,19 +318,28 @@ class LLMRouter:
                 kw["tools"] = openai_tools
                 kw["tool_choice"] = "auto"
 
-            raw = await asyncio.to_thread(
-                eng.generate,
-                messages,
-                model="",
-                temperature=0.25,
-                max_tokens=700 if openai_tools else 1600,
-                **kw,
+            raw = await asyncio.wait_for(
+                asyncio.to_thread(
+                    eng.generate,
+                    messages,
+                    model="",
+                    temperature=0.25,
+                    max_tokens=700 if openai_tools else 1600,
+                    **kw,
+                ),
+                timeout=95.0,
             )
+        if isinstance(raw, dict) and raw.get("model"):
+            self.last_model_used = str(raw["model"])
         parsed_calls: list[ToolCallRequest] = []
         for idx, tc in enumerate(raw.get("tool_calls") or []):
             args_raw = tc.get("arguments", "{}")
             try:
-                parsed_args = json.loads(args_raw) if isinstance(args_raw, str) else dict(args_raw or {})
+                parsed_args = (
+                    json.loads(args_raw)
+                    if isinstance(args_raw, str)
+                    else dict(args_raw or {})
+                )
             except (json.JSONDecodeError, TypeError):
                 parsed_args = {}
             parsed_calls.append(
@@ -303,8 +353,14 @@ class LLMRouter:
         if not parsed_calls and cleaned_text:
             stripped_json = cleaned_text.strip()
             if stripped_json.startswith("```"):
-                stripped_json = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", stripped_json, flags=re.S).strip()
-            if stripped_json.startswith("{") and '"name"' in stripped_json and '"arguments"' in stripped_json:
+                stripped_json = re.sub(
+                    r"^```[a-zA-Z]*\s*|\s*```$", "", stripped_json, flags=re.S
+                ).strip()
+            if (
+                stripped_json.startswith("{")
+                and '"name"' in stripped_json
+                and '"arguments"' in stripped_json
+            ):
                 try:
                     obj = json.loads(stripped_json)
                 except (json.JSONDecodeError, TypeError):
@@ -316,7 +372,9 @@ class LLMRouter:
                     cand_args = raw_args if isinstance(raw_args, dict) else {}
                     if cand_name in valid_names:
                         parsed_calls.append(
-                            ToolCallRequest(call_id="tc_recovered_0", name=cand_name, args=cand_args)
+                            ToolCallRequest(
+                                call_id="tc_recovered_0", name=cand_name, args=cand_args
+                            )
                         )
                         cleaned_text = ""
                     else:
@@ -341,13 +399,21 @@ class LLMRouter:
             or self.config.openrouter_api_key
         )
         has_local = bool(self.config.local_llm_base_url)
-        if not has_cloud and not has_local and self.config.llm_provider not in ("ollama", "local"):
-            fb = await self.complete(system_prompt=system_prompt, conversation=conversation, tools=[])
+        if (
+            not has_cloud
+            and not has_local
+            and self.config.llm_provider not in ("ollama", "local")
+        ):
+            fb = await self.complete(
+                system_prompt=system_prompt, conversation=conversation, tools=[]
+            )
             if fb.text:
                 yield fb.text
             return
 
-        async for token in eng.stream(messages, model="", temperature=0.25, max_tokens=1600):
+        async for token in eng.stream(
+            messages, model="", temperature=0.25, max_tokens=1600
+        ):
             if token:
                 yield token
 

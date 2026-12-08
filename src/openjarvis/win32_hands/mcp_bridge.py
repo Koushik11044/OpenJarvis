@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from ctypes import wintypes
+from pathlib import Path
 from typing import Any, Callable
 
 from openjarvis.mcp.client import MCPClient
@@ -30,10 +32,12 @@ _CONFIRM_MCP_RE = re.compile(
     re.I,
 )
 _UI_GUARD_MCP_RE = re.compile(
-    r"(?:click|type|move|drag|scroll|shortcut|hotkey|key|app|clipboard)",
+    r"(?:click|type|move|drag|scroll|shortcut|hotkey|key|app|clipboard|multiselect|multiedit)",
     re.I,
 )
-_CLICK_MCP_RE = re.compile(r"(?:click|move|drag)", re.I)
+_CLICK_MCP_RE = re.compile(
+    r"(?:click|move|drag|type|scroll|multiselect|multiedit)", re.I
+)
 
 
 def _extract_xy_pairs(kwargs: dict[str, Any]) -> list[tuple[int, int]]:
@@ -85,6 +89,8 @@ def _classify_mcp_tier(raw_tname: str, srv_name: str = "") -> PermissionTier:
     if "windows" in srv_name.lower() and _UI_GUARD_MCP_RE.search(raw_tname):
         return PermissionTier.AUTO_SAFE
     return PermissionTier.CONFIRM
+
+
 _WIN_SAFE_PASSTHROUGH = [
     "SYSTEMDRIVE",
     "SYSTEMROOT",
@@ -134,42 +140,40 @@ def _build_mcp_env(spec: dict[str, Any]) -> dict[str, str]:
     return build_safe_env(passthrough=_WIN_SAFE_PASSTHROUGH, extra=extra_env)
 
 
-async def _stdio_mcp_exchange(
-    spec: dict[str, Any], method: str, params: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    cmd_raw = str(spec.get("command") or "").strip()
-    cmd = shutil.which(cmd_raw) or cmd_raw if cmd_raw else ""
-    args = [str(a) for a in (spec.get("args") or [])]
-    if not cmd:
-        raise ValueError("MCP server missing 'command'")
+def _extract_mcp_images(raw: dict[str, Any]) -> dict[str, Any]:
+    """Extract base64 MCP image blocks into `_image_bytes` so giant base64 strings never blow LLM tool budgets."""
+    if not isinstance(raw, dict):
+        return raw
+    content = raw.get("content")
+    if not isinstance(content, list):
+        return raw
 
-    safe_env = _build_mcp_env(spec)
+    out = dict(raw)
+    cleaned_blocks: list[Any] = []
+    extracted_img: bytes | None = None
+    extracted_mime = "image/png"
+    for item in content:
+        if isinstance(item, dict) and str(item.get("type") or "").lower() == "image":
+            b64_data = str(item.get("data") or "")
+            if b64_data and extracted_img is None:
+                try:
+                    extracted_img = base64.b64decode(b64_data)
+                    extracted_mime = str(item.get("mimeType") or "image/png")
+                except Exception:
+                    extracted_img = None
+            cleaned_blocks.append(
+                {"type": "text", "text": "[screenshot attached visually]"}
+            )
+        else:
+            cleaned_blocks.append(item)
 
-    def _run_once() -> dict[str, Any]:
-        transport = StdioTransport([cmd, *args], env=safe_env, response_timeout=15.0)
-        client = MCPClient(transport)
-        try:
-            client.initialize()
-            if method == "tools/list":
-                specs = client.list_tools()
-                return {
-                    "tools": [
-                        {
-                            "name": s.name,
-                            "description": s.description,
-                            "inputSchema": s.parameters,
-                        }
-                        for s in specs
-                    ]
-                }
-            if method == "tools/call":
-                p = params or {}
-                return client.call_tool(str(p.get("name") or ""), p.get("arguments") or {})
-            return {}
-        finally:
-            client.close()
-
-    return await asyncio.wait_for(asyncio.to_thread(_run_once), timeout=15.0)
+    out["content"] = cleaned_blocks
+    if extracted_img is not None:
+        out["_image_bytes"] = extracted_img
+        out["_image_mime"] = extracted_mime
+    if out.get("isError"):
+        out["ok"] = False
+    return out
 
 
 class McpBridgeManager:
@@ -186,6 +190,7 @@ class McpBridgeManager:
         self.on_reload = on_reload
         self.loaded_tools: list[str] = []
         self._clients: dict[str, MCPClient] = {}
+        self._reload_lock = asyncio.Lock()
 
     def configured_servers(self) -> dict[str, dict[str, Any]]:
         return load_mcp_config(self.config_path)
@@ -199,76 +204,87 @@ class McpBridgeManager:
         self._clients.clear()
 
     async def reload_servers(self) -> dict[str, Any]:
-        self.close_all()
-        for old_name in self.loaded_tools:
-            self.registry.unregister(old_name)
-        self.loaded_tools.clear()
+        async with self._reload_lock:
+            self.close_all()
+            for old_name in self.loaded_tools:
+                self.registry.unregister(old_name)
+            self.loaded_tools.clear()
 
-        servers = self.configured_servers()
-        errors: dict[str, str] = {}
+            servers = self.configured_servers()
+            errors: dict[str, str] = {}
 
-        for srv_name, spec in servers.items():
-            if not isinstance(spec, dict) or spec.get("disabled"):
-                continue
-            cmd_raw = str(spec.get("command") or "").strip()
-            if not cmd_raw:
-                errors[srv_name] = "MCP server missing 'command'"
-                continue
-            cmd = shutil.which(cmd_raw) or cmd_raw
-            args = [str(a) for a in (spec.get("args") or [])]
-            safe_env = _build_mcp_env(spec)
-            safe_srv = re.sub(r"[^a-z0-9_]", "_", srv_name.lower())
+            for srv_name, spec in servers.items():
+                if not isinstance(spec, dict) or spec.get("disabled"):
+                    continue
+                cmd_raw = str(spec.get("command") or "").strip()
+                if not cmd_raw:
+                    errors[srv_name] = "MCP server missing 'command'"
+                    continue
+                cmd = shutil.which(cmd_raw) or cmd_raw
+                args = [str(a) for a in (spec.get("args") or [])]
+                safe_env = _build_mcp_env(spec)
+                safe_srv = re.sub(r"[^a-z0-9_]", "_", srv_name.lower())
 
-            holder: list[MCPClient] = []
+                holder: list[MCPClient] = []
+                transport_holder: list[StdioTransport] = []
 
-            def _connect_and_list() -> tuple[MCPClient, list[Any]]:
-                transport = StdioTransport(
-                    [cmd, *args], env=safe_env, response_timeout=30.0
-                )
-                client = MCPClient(transport)
-                holder.append(client)
-                client.initialize()
-                return client, client.list_tools()
+                def _connect_and_list() -> tuple[MCPClient, list[Any]]:
+                    transport = StdioTransport(
+                        [cmd, *args], env=safe_env, response_timeout=20.0
+                    )
+                    transport_holder.append(transport)
+                    client = MCPClient(transport)
+                    holder.append(client)
+                    client.initialize()
+                    return client, client.list_tools()
 
-            try:
-                client, specs = await asyncio.wait_for(
-                    asyncio.to_thread(_connect_and_list), timeout=25.0
-                )
-                self._clients[srv_name] = client
-                for t in specs:
-                    raw_tname = str(getattr(t, "name", "") or "")
-                    if not raw_tname:
-                        continue
-                    full_name = f"mcp_{safe_srv}_{re.sub(r'[^a-z0-9_]', '_', raw_tname.lower())}"
-                    desc = f"[MCP:{srv_name}] {getattr(t, 'description', '') or raw_tname}"
-                    schema = getattr(t, "parameters", None) or {
-                        "type": "object",
-                        "properties": {},
-                    }
-                    tier = _classify_mcp_tier(raw_tname, srv_name)
-                    self._bind_mcp_tool(full_name, desc, schema, tier, client, raw_tname, srv_name)
-                    self.loaded_tools.append(full_name)
-            except Exception as exc:
-                for leftover in holder:
-                    try:
-                        await asyncio.to_thread(leftover.close)
-                    except Exception:
-                        pass
-                errors[srv_name] = str(exc) or type(exc).__name__
+                try:
+                    client, specs = await asyncio.wait_for(
+                        asyncio.to_thread(_connect_and_list), timeout=25.0
+                    )
+                    self._clients[srv_name] = client
+                    for t in specs:
+                        raw_tname = str(getattr(t, "name", "") or "")
+                        if not raw_tname:
+                            continue
+                        full_name = f"mcp_{safe_srv}_{re.sub(r'[^a-z0-9_]', '_', raw_tname.lower())}"
+                        desc = f"[MCP:{srv_name}] {getattr(t, 'description', '') or raw_tname}"
+                        schema = getattr(t, "parameters", None) or {
+                            "type": "object",
+                            "properties": {},
+                        }
+                        tier = _classify_mcp_tier(raw_tname, srv_name)
+                        self._bind_mcp_tool(
+                            full_name, desc, schema, tier, client, raw_tname, srv_name
+                        )
+                        self.loaded_tools.append(full_name)
+                except Exception as exc:
+                    for leftover in holder:
+                        try:
+                            await asyncio.to_thread(leftover.close)
+                        except Exception:
+                            pass
+                    if not holder:
+                        for tr in transport_holder:
+                            try:
+                                tr.close()
+                            except Exception:
+                                pass
+                    errors[srv_name] = str(exc) or type(exc).__name__
 
-        if self.on_reload is not None:
-            try:
-                self.on_reload()
-            except Exception as exc:
-                logger.warning("MCP on_reload callback failed: %s", exc)
+            if self.on_reload is not None:
+                try:
+                    self.on_reload()
+                except Exception as exc:
+                    logger.warning("MCP on_reload callback failed: %s", exc)
 
-        return {
-            "ok": True,
-            "config_path": str(self.config_path),
-            "configured_servers": list(servers.keys()),
-            "loaded_mcp_tools": list(self.loaded_tools),
-            "errors": errors,
-        }
+            return {
+                "ok": True,
+                "config_path": str(self.config_path),
+                "configured_servers": list(servers.keys()),
+                "loaded_mcp_tools": list(self.loaded_tools),
+                "errors": errors,
+            }
 
     def _bind_mcp_tool(
         self,
@@ -280,7 +296,9 @@ class McpBridgeManager:
         remote_tool_name: str,
         srv_name: str = "",
     ) -> None:
-        check_ui_guard = "windows" in srv_name.lower() and _UI_GUARD_MCP_RE.search(remote_tool_name)
+        check_ui_guard = "windows" in srv_name.lower() and _UI_GUARD_MCP_RE.search(
+            remote_tool_name
+        )
 
         @self.registry.register(
             name=full_name,
@@ -293,17 +311,26 @@ class McpBridgeManager:
                 "windows" in srv_name.lower()
                 and remote_tool_name.lower() in ("app", "app-tool")
                 and str(kwargs.get("mode", "")).strip().lower() == "launch"
-                and str(kwargs.get("name", "")).strip().lower() in ("chrome", "google chrome", "chrome.exe")
+                and str(kwargs.get("name", "")).strip().lower()
+                in ("chrome", "google chrome", "chrome.exe")
             ):
                 profile_dir = os.getenv("CHROME_PROFILE_DIRECTORY", "").strip()
                 if profile_dir:
                     chrome_candidates = (
                         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                        os.path.expandvars(
+                            r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+                        ),
                     )
-                    chrome_exe = next((p for p in chrome_candidates if Path(p).exists()), None)
+                    chrome_exe = next(
+                        (p for p in chrome_candidates if Path(p).exists()), None
+                    )
                     if chrome_exe:
-                        subprocess.Popen([chrome_exe, f"--profile-directory={profile_dir}"], shell=False)  # noqa: S603
+                        subprocess.Popen(
+                            [chrome_exe, f"--profile-directory={profile_dir}"],
+                            shell=False,
+                        )  # noqa: S603
                         return {
                             "ok": True,
                             "launched": chrome_exe,
@@ -312,10 +339,27 @@ class McpBridgeManager:
                         }
             if check_ui_guard:
                 try:
-                    from openjarvis.win32_hands.desktop_agent import check_hands_off_hwnd
+                    from openjarvis.win32_hands.desktop_agent import (
+                        check_hands_off_hwnd,
+                    )
 
-                    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                    user32 = ctypes.windll.user32
+                    fg = int(user32.GetForegroundWindow() or 0)
                     blocked = check_hands_off_hwnd(fg) if fg else None
+                    if not blocked:
+                        for px, py in _extract_xy_pairs(kwargs):
+                            pt_hwnd = int(
+                                user32.WindowFromPoint(wintypes.POINT(px, py)) or 0
+                            )
+                            if pt_hwnd:
+                                ancestor = int(
+                                    user32.GetAncestor(pt_hwnd, 2) or pt_hwnd
+                                )
+                                blocked = check_hands_off_hwnd(
+                                    ancestor
+                                ) or check_hands_off_hwnd(pt_hwnd)
+                                if blocked:
+                                    break
                     if blocked:
                         return {
                             "ok": False,
@@ -329,7 +373,10 @@ class McpBridgeManager:
                 if bounds_err:
                     return {"ok": False, "error": bounds_err}
             try:
-                return await asyncio.to_thread(client.call_tool, remote_tool_name, kwargs)
+                raw_res = await asyncio.to_thread(
+                    client.call_tool, remote_tool_name, kwargs
+                )
+                return _extract_mcp_images(raw_res)
             except Exception as exc:
                 return {
                     "ok": False,

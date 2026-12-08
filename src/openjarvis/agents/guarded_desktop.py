@@ -16,7 +16,6 @@ from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
 from openjarvis.core.events import EventBus as CoreEventBus
 from openjarvis.core.events import EventType
 from openjarvis.core.registry import AgentRegistry
-from openjarvis.core.registry import ToolRegistry as OpenJarvisToolRegistry
 from openjarvis.core.tool_pruner import select_relevant_tools
 from openjarvis.security.desktop_guard import DesktopSecurityGuard
 from openjarvis.win32_hands.bus import EventBus
@@ -106,6 +105,37 @@ _UNIVERSAL_OS_CORE_NAMES: tuple[str, ...] = (
     "remember_fact",
 )
 
+_HUD_SHORTCUT_GROUPS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (
+        re.compile(r"\b(?:draw|highlight|point|circle|arrow|annotat|clear)\b", re.I),
+        ("point_or_draw_on_screen", "clear_screen_annotations"),
+    ),
+    (
+        re.compile(r"\b(?:ocr|read\s+screen|text\s+on\s+screen)\b", re.I),
+        ("offline_screen_ocr",),
+    ),
+    (
+        re.compile(r"\b(?:mark|set[\s_-]+of[\s_-]+marks|grid|label)\b", re.I),
+        ("inspect_screen_set_of_marks", "invoke_marked_element"),
+    ),
+    (
+        re.compile(r"\b(?:meeting|scribe|transcrib|lecture|record)\b", re.I),
+        ("meeting_lecture_scribe",),
+    ),
+    (
+        re.compile(r"\b(?:workspace|desk|snapshot|layout|restore)\b", re.I),
+        ("save_workspace_snapshot", "restore_workspace_snapshot"),
+    ),
+    (
+        re.compile(r"\b(?:clipboard|copied|paste\s+history|vault)\b", re.I),
+        ("search_clipboard_vault", "restore_clipboard_item"),
+    ),
+    (
+        re.compile(r"\b(?:todo|to-do|todos|task|timer|timers|alarm|remind)\b", re.I),
+        ("manage_todos", "list_timers"),
+    ),
+)
+
 _UNIVERSAL_WIN_MCP_KEEP: frozenset[str] = frozenset(
     {
         "mcp_windows_mcp_snapshot",
@@ -173,7 +203,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         registry: ToolRegistry | None = None,
         llm: LLMRouter | None = None,
         speak_fn: Callable[[str], Coroutine[Any, Any, None]] | None = None,
-        speak_stream_fn: Callable[[asyncio.Queue[str | None]], Coroutine[Any, Any, None]] | None = None,
+        speak_stream_fn: Callable[
+            [asyncio.Queue[str | None]], Coroutine[Any, Any, None]
+        ]
+        | None = None,
         stop_speech_fn: Callable[[], Coroutine[Any, Any, None]] | None = None,
         on_voice_turn_done: Callable[[], None] | None = None,
         core_bus: CoreEventBus | None = None,
@@ -219,12 +252,14 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
         self.gate = PermissionGate(
             bus=self.bus,
-            audit_callback=lambda name, tier, args, decision, preview: self.store.log_audit(
-                tool_name=name,
-                args=args,
-                tier=tier,
-                approved=(decision != "denied"),
-                result_summary=f"[{decision}] {preview}",
+            audit_callback=lambda name, tier, args, decision, preview: (
+                self.store.log_audit(
+                    tool_name=name,
+                    args=args,
+                    tier=tier,
+                    approved=(decision != "denied"),
+                    result_summary=f"[{decision}] {preview}",
+                )
             ),
             on_prompt_voice=self._prompt_voice_if_allowed,
             approval_store=approval_store,
@@ -233,6 +268,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             registry=self.registry, gate=self.gate, store=self.store, bus=self.bus
         )
         self._turn_lock = asyncio.Lock()
+        self._main_loop: asyncio.AbstractEventLoop | None = None
         self._current_channel: str = "hud"
         self._interrupted = False
         self._last_turn_tools: list[str] = []
@@ -248,7 +284,20 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
     ) -> AgentResult:
         """Execute synchronously via OpenJarvis AgentRegistry interface."""
         try:
-            asyncio.get_running_loop()
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if (
+            self._main_loop is not None
+            and self._main_loop.is_running()
+            and running is not self._main_loop
+        ):
+            text = asyncio.run_coroutine_threadsafe(
+                self.handle_user_input(input, channel="api", speak_reply=False),
+                self._main_loop,
+            ).result(timeout=185.0)
+        elif running is not None:
             import concurrent.futures
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -256,9 +305,13 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     asyncio.run,
                     self.handle_user_input(input, channel="api", speak_reply=False),
                 ).result()
-        except RuntimeError:
-            text = asyncio.run(self.handle_user_input(input, channel="api", speak_reply=False))
-        return AgentResult(content=text, tool_results=[], turns=1, metadata={"agent": self.agent_id})
+        else:
+            text = asyncio.run(
+                self.handle_user_input(input, channel="api", speak_reply=False)
+            )
+        return AgentResult(
+            content=text, tool_results=[], turns=1, metadata={"agent": self.agent_id}
+        )
 
     # -- Mode & Helper Controls ---------------------------------------------
 
@@ -268,7 +321,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         if clean in ("jarvis_desktop", "universal_os") or AgentRegistry.contains(clean):
             self.agent_mode = clean
             return {"ok": True, "agent_mode": clean}
-        return {"ok": False, "error": f"Unknown OpenJarvis agent '{clean}'", "available": sorted(set(AgentRegistry.keys()) | {"universal_os"})}
+        return {
+            "ok": False,
+            "error": f"Unknown OpenJarvis agent '{clean}'",
+            "available": sorted(set(AgentRegistry.keys()) | {"universal_os"}),
+        }
 
     async def _run_specialized_openjarvis_agent(self, user_text: str) -> str | None:
         """Delegate when an OpenJarvis specialist mode (deep_research / minions / etc.) is active or requested."""
@@ -280,8 +337,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         try:
             from openjarvis.tools.win32_pack import wrap_tool_def
 
+            main_loop = asyncio.get_running_loop()
+            self._main_loop = main_loop
             oj_tools = [
-                wrap_tool_def(t, gate=self.gate)
+                wrap_tool_def(t, gate=self.gate, loop=main_loop)
                 for t in select_relevant_tools(user_text, self.registry)
             ]
             agent = AgentRegistry.create(
@@ -295,7 +354,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             if isinstance(res, AgentResult) and res.content:
                 return res.content
         except Exception as exc:
-            logger.warning("Specialist OpenJarvis agent '%s' fell back to desktop orchestrator: %s", mode, exc)
+            logger.warning(
+                "Specialist OpenJarvis agent '%s' fell back to desktop orchestrator: %s",
+                mode,
+                exc,
+            )
         return None
 
     async def _emit_rich_cards_for_tool(
@@ -321,7 +384,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     card_type="timers",
                     data={"timers": self.store.get_active_timers()},
                 )
-            elif tool_name in ("find_and_open_local", "read_local_document", "manage_file") and out_payload.get("ok"):
+            elif tool_name in (
+                "find_and_open_local",
+                "read_local_document",
+                "manage_file",
+            ) and out_payload.get("ok"):
                 file_path = (
                     out_payload.get("opened")
                     or out_payload.get("path")
@@ -331,7 +398,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     await self.bus.emit(
                         "rich_card",
                         card_type="file",
-                        data={"path": file_path, "name": Path(file_path).name or file_path},
+                        data={
+                            "path": file_path,
+                            "name": Path(file_path).name or file_path,
+                        },
                     )
         except Exception as exc:
             logger.debug("Rich card emit skipped: %s", exc)
@@ -358,7 +428,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         )
         active_timers = self.store.get_active_timers()
         timers_block = (
-            ", ".join(f"#{t['id']} '{t['label']}' ({t['fire_at']})" for t in active_timers[:4])
+            ", ".join(
+                f"#{t['id']} '{t['label']}' ({t['fire_at']})" for t in active_timers[:4]
+            )
             if active_timers
             else "None"
         )
@@ -368,8 +440,16 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             else ""
         )
 
-        persona = UNIVERSAL_OS_PERSONA if self.agent_mode == "universal_os" else JARVIS_PERSONA
-        chrome_pref = (self.config.chrome_profile_name or self.config.chrome_profile_directory or "").strip()
+        persona = (
+            UNIVERSAL_OS_PERSONA
+            if self.agent_mode == "universal_os"
+            else JARVIS_PERSONA
+        )
+        chrome_pref = (
+            self.config.chrome_profile_name
+            or self.config.chrome_profile_directory
+            or ""
+        ).strip()
         chrome_dir = (self.config.chrome_profile_directory or "").strip()
         chrome_rule = (
             f"\nChrome Profile Preference: Always use Google Chrome profile '{chrome_pref}' "
@@ -387,20 +467,21 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             f"=== RECALLED MEMORIES ===\n{recalled_block}\n"
         )
 
-    async def interrupt(self) -> None:
+    async def interrupt(self, *, cancel_approvals: bool = True) -> None:
         self._interrupted = True
-        await self.gate.cancel_all()
+        if cancel_approvals:
+            await self.gate.cancel_all()
         if self.stop_speech_fn:
             await self.stop_speech_fn()
 
-    def _select_universal_tools(self, *, has_image: bool = False) -> list[ToolDef]:
-        """Return compact universal 7-primitive tool surface for Codex-style `universal_os` mode."""
+    def _select_universal_tools(
+        self, *, has_image: bool = False, user_text: str = ""
+    ) -> list[ToolDef]:
+        """Return compact universal tool surface for Codex-style `universal_os`."""
         out: list[ToolDef] = []
         seen: set[str] = set()
         mcp_win_tools = [
-            t
-            for t in self.registry.all_tools()
-            if t.name in _UNIVERSAL_WIN_MCP_KEEP
+            t for t in self.registry.all_tools() if t.name in _UNIVERSAL_WIN_MCP_KEEP
         ]
         for t in mcp_win_tools:
             if t.name not in seen:
@@ -414,6 +495,16 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             if t is not None and t.name not in seen:
                 out.append(t)
                 seen.add(t.name)
+        for pattern, names in _HUD_SHORTCUT_GROUPS:
+            if user_text and not pattern.search(user_text):
+                continue
+            for name in names:
+                t = self.registry.get(name)
+                if t is not None and t.name not in seen:
+                    out.append(t)
+                    seen.add(t.name)
+            if not user_text and len(out) >= 18:
+                break
         if has_image:
             out = [t for t in out if t.name != "capture_screen"]
         else:
@@ -458,27 +549,45 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         if not cleaned:
             cleaned = "Analyze this attached item."
 
+        try:
+            self._main_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+
         if self.gate.has_pending:
             if _APPROVE_WORDS.match(cleaned):
                 resolved = await self.gate.resolve_latest(True)
                 if resolved:
-                    await self.bus.emit("message", role="user", content=cleaned, channel=channel)
+                    await self.bus.emit(
+                        "message", role="user", content=cleaned, channel=channel
+                    )
                     return f"Confirmed {resolved.tool_name}."
             if _DENY_WORDS.match(cleaned):
                 resolved = await self.gate.resolve_latest(False)
                 if resolved:
-                    await self.bus.emit("message", role="user", content=cleaned, channel=channel)
+                    await self.bus.emit(
+                        "message", role="user", content=cleaned, channel=channel
+                    )
                     return f"Cancelled {resolved.tool_name}."
 
-        await self.interrupt()
-        self._interrupted = False
+        await self.interrupt(cancel_approvals=False)
 
-        if _CLOSE_CONVO_WORDS.match(cleaned) and not image_bytes and not attachment_context:
+        if (
+            _CLOSE_CONVO_WORDS.match(cleaned)
+            and not image_bytes
+            and not attachment_context
+        ):
+            async with self._turn_lock:
+                self._interrupted = False
             uid = self.store.add_message("user", cleaned, channel=channel)
-            await self.bus.emit("message", id=uid, role="user", content=cleaned, channel=channel)
+            await self.bus.emit(
+                "message", id=uid, role="user", content=cleaned, channel=channel
+            )
             closing = "Anytime, Sir."
             rid = self.store.add_message("assistant", closing, channel=channel)
-            await self.bus.emit("message", id=rid, role="assistant", content=closing, channel=channel)
+            await self.bus.emit(
+                "message", id=rid, role="assistant", content=closing, channel=channel
+            )
             if (
                 speak_reply
                 and self.speak_fn
@@ -496,6 +605,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             return closing
 
         async with self._turn_lock:
+            self._interrupted = False
             self._current_channel = channel
             return await self._run_turn(
                 cleaned,
@@ -515,7 +625,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         should_speak: bool,
     ) -> tuple[str, bool]:
         stream_id = uuid.uuid4().hex[:10]
-        await self.bus.emit("message_start", stream_id=stream_id, role="assistant", channel=channel)
+        await self.bus.emit(
+            "message_start", stream_id=stream_id, role="assistant", channel=channel
+        )
 
         sentence_q: asyncio.Queue[str | None] = asyncio.Queue()
         tts_task: asyncio.Task[None] | None = None
@@ -531,6 +643,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
         full_chunks: list[str] = []
         pending_buf = ""
+        in_code_fence = False
+        first_chunk = True
+        stream_failed = False
         try:
             async for delta in self.llm.stream_text(
                 system_prompt=system_prompt,
@@ -546,33 +661,55 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
                 if tts_task is not None and not self._interrupted:
                     while True:
+                        fence_idx = pending_buf.find("```")
+                        if fence_idx != -1:
+                            before = pending_buf[:fence_idx].strip()
+                            if before and not in_code_fence:
+                                await sentence_q.put(before)
+                            in_code_fence = not in_code_fence
+                            pending_buf = pending_buf[fence_idx + 3 :]
+                            continue
+                        if in_code_fence:
+                            if len(pending_buf) > 512:
+                                pending_buf = ""
+                            break
                         m = _SENTENCE_SPLIT_RE.search(pending_buf)
-                        if not m or m.end() < 48:
+                        min_len = 8 if first_chunk else 48
+                        if not m or m.end() < min_len:
                             break
                         cut = m.end()
                         clause = pending_buf[:cut].strip()
                         pending_buf = pending_buf[cut:]
                         if clause:
+                            first_chunk = False
                             await sentence_q.put(clause)
+        except Exception:
+            stream_failed = True
+            raise
         finally:
             if tts_task is not None:
-                tail = pending_buf.strip()
-                if tail and not self._interrupted:
-                    await sentence_q.put(tail)
-                await sentence_q.put(None)
+                if stream_failed or self._interrupted:
+                    tts_task.cancel()
+                    await asyncio.gather(tts_task, return_exceptions=True)
+                else:
+                    tail = pending_buf.strip()
+                    if tail and not in_code_fence:
+                        await sentence_q.put(tail)
+                    await sentence_q.put(None)
+            final_text = "".join(full_chunks).strip() or (
+                "Stopped, Sir." if self._interrupted else "Done, Sir."
+            )
+            reply_id = self.store.add_message("assistant", final_text, channel=channel)
+            await self.bus.emit(
+                "message_done",
+                stream_id=stream_id,
+                id=reply_id,
+                role="assistant",
+                content=final_text,
+                channel=channel,
+            )
 
-        final_text = "".join(full_chunks).strip() or "Done, Sir."
-        reply_id = self.store.add_message("assistant", final_text, channel=channel)
-        await self.bus.emit(
-            "message_done",
-            stream_id=stream_id,
-            id=reply_id,
-            role="assistant",
-            content=final_text,
-            channel=channel,
-        )
-
-        if tts_task is not None:
+        if tts_task is not None and not stream_failed and not self._interrupted:
             try:
                 await tts_task
             except Exception as exc:
@@ -595,14 +732,20 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
     ) -> str:
         turn_started_at = time.time()
         msg_id = self.store.add_message("user", user_text, channel=channel)
-        await self.bus.emit("message", id=msg_id, role="user", content=user_text, channel=channel)
+        await self.bus.emit(
+            "message", id=msg_id, role="user", content=user_text, channel=channel
+        )
         extract_facts_heuristic(user_text, self.store)
 
         if self._core_bus is not None:
             try:
                 self._core_bus.publish(
                     EventType.AGENT_TURN_START,
-                    {"agent_id": self.agent_mode, "input": user_text[:200], "channel": channel},
+                    {
+                        "agent_id": self.agent_mode,
+                        "input": user_text[:200],
+                        "channel": channel,
+                    },
                 )
             except Exception:
                 pass
@@ -654,7 +797,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     vision_tool = self.registry.get("capture_screen")
                     if vision_tool:
                         try:
-                            snap = await asyncio.to_thread(vision_tool.handler, "full_screen")
+                            snap = await asyncio.to_thread(
+                                vision_tool.handler, "full_screen"
+                            )
                             if snap.image_bytes:
                                 image_bytes = snap.image_bytes
                                 image_mime = snap.image_mime
@@ -691,7 +836,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     if attachment_context
                     else user_text
                 )
-                user_turn: dict[str, Any] = {"role": "user", "content": effective_prompt}
+                user_turn: dict[str, Any] = {
+                    "role": "user",
+                    "content": effective_prompt,
+                }
                 if image_bytes:
                     user_turn["image_bytes"] = image_bytes
                     user_turn["image_mime"] = image_mime
@@ -703,10 +851,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                         _ACTION_INTENT_RE.search(user_text)
                         or _LAPTOP_NOUN_RE.search(user_text)
                         or image_bytes
-                        or bool(prior)
                     )
                     tools = (
-                        self._select_universal_tools(has_image=bool(image_bytes))
+                        self._select_universal_tools(
+                            has_image=bool(image_bytes), user_text=user_text
+                        )
                         if needs_tools
                         else []
                     )
@@ -723,7 +872,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
                 if not tools and _ACTION_INTENT_RE.search(user_text):
                     tools = (
-                        self._select_universal_tools(has_image=bool(image_bytes))
+                        self._select_universal_tools(
+                            has_image=bool(image_bytes), user_text=user_text
+                        )
                         if self.agent_mode == "universal_os"
                         else self._core_action_fallback_tools()
                     )
@@ -731,9 +882,14 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 final_text = ""
                 anti_hallucination_retried = False
                 failed_call_counts: dict[str, int] = {}
+                turn_outcome = "success"
 
                 try:
-                    if not tools and self._enable_reflex and not _ACTION_INTENT_RE.search(user_text):
+                    if (
+                        not tools
+                        and self._enable_reflex
+                        and not _ACTION_INTENT_RE.search(user_text)
+                    ):
                         self._last_stream_spoke = False
                         final_text, already_emitted = await self._stream_direct_reply(
                             system_prompt=system_prompt,
@@ -757,12 +913,27 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                             if not resp.tool_calls:
                                 candidate = resp.text or "Done, Sir."
                                 if not anti_hallucination_retried and (
-                                    (not used_tool_names and _FAKE_ACTION_CLAIM_RE.search(candidate))
-                                    or (bool(used_tool_names) and _IN_PROGRESS_CLAIM_RE.search(candidate))
+                                    (
+                                        not used_tool_names
+                                        and _FAKE_ACTION_CLAIM_RE.search(candidate)
+                                    )
+                                    or (
+                                        bool(used_tool_names)
+                                        and _IN_PROGRESS_CLAIM_RE.search(candidate)
+                                    )
                                 ):
                                     anti_hallucination_retried = True
-                                    tools = tools or self._core_action_fallback_tools()
-                                    conversation.append({"role": "assistant", "content": candidate})
+                                    tools = tools or (
+                                        self._select_universal_tools(
+                                            has_image=bool(image_bytes),
+                                            user_text=user_text,
+                                        )
+                                        if self.agent_mode == "universal_os"
+                                        else self._core_action_fallback_tools()
+                                    )
+                                    conversation.append(
+                                        {"role": "assistant", "content": candidate}
+                                    )
                                     conversation.append(
                                         {
                                             "role": "user",
@@ -779,7 +950,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                 {
                                     "role": "assistant_tool_calls",
                                     "calls": [
-                                        {"call_id": tc.call_id, "name": tc.name, "args": tc.args}
+                                        {
+                                            "call_id": tc.call_id,
+                                            "name": tc.name,
+                                            "args": tc.args,
+                                        }
                                         for tc in resp.tool_calls
                                     ],
                                 }
@@ -795,17 +970,26 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                         {
                                             "call_id": tc.call_id,
                                             "name": tc.name,
-                                            "output": {"ok": False, "error": f"Unknown tool: {tc.name}"},
+                                            "output": {
+                                                "ok": False,
+                                                "error": f"Unknown tool: {tc.name}",
+                                            },
                                         }
                                     )
                                     continue
 
-                                if self._before_tool_call is not None and not self._before_tool_call(tc.name, tc.args):
+                                if (
+                                    self._before_tool_call is not None
+                                    and not self._before_tool_call(tc.name, tc.args)
+                                ):
                                     tool_results_batch.append(
                                         {
                                             "call_id": tc.call_id,
                                             "name": tc.name,
-                                            "output": {"ok": False, "error": "Denied by governance hook"},
+                                            "output": {
+                                                "ok": False,
+                                                "error": "Denied by governance hook",
+                                            },
                                         }
                                     )
                                     continue
@@ -825,18 +1009,24 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                     else {"result": res.to_text()}
                                 )
                                 if isinstance(out_payload, dict) and (
-                                    out_payload.get("ok") is False or out_payload.get("error")
+                                    out_payload.get("ok") is False
+                                    or out_payload.get("error")
                                 ):
                                     sig = f"{tc.name}:{json.dumps(tc.args, sort_keys=True, default=str)}"
-                                    failed_call_counts[sig] = failed_call_counts.get(sig, 0) + 1
+                                    failed_call_counts[sig] = (
+                                        failed_call_counts.get(sig, 0) + 1
+                                    )
                                     if failed_call_counts[sig] >= 2:
                                         repeat_fail_hint = (
                                             f"[SYSTEM HINT: Tool '{tc.name}' failed twice with identical arguments "
-                                            f"({out_payload.get('error', 'failed')}). Inspect with `read_window` / `capture_screen` "
+                                            f"({out_payload.get('error', 'failed')}). Inspect with `read_window` / "
+                                            "`inspect_screen_set_of_marks` / `capture_screen` "
                                             "or switch strategy/coordinates instead of repeating that exact call.]"
                                         )
                                 if res.approved and isinstance(out_payload, dict):
-                                    await self._emit_rich_cards_for_tool(tc.name, out_payload)
+                                    await self._emit_rich_cards_for_tool(
+                                        tc.name, out_payload
+                                    )
                                 tool_results_batch.append(
                                     {
                                         "call_id": tc.call_id,
@@ -847,15 +1037,25 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                     }
                                 )
 
-                            conversation.append({"role": "tool_results", "results": tool_results_batch})
+                            conversation.append(
+                                {"role": "tool_results", "results": tool_results_batch}
+                            )
                             if repeat_fail_hint:
-                                conversation.append({"role": "user", "content": repeat_fail_hint})
+                                conversation.append(
+                                    {"role": "user", "content": repeat_fail_hint}
+                                )
                         else:
                             final_text = f"I completed the {max_steps}-step autonomous limit for this task, Sir. Let me know if you'd like me to continue."
 
                 except Exception as exc:
                     logger.exception("Orchestrator turn failed")
-                    final_text = f"I ran into an issue while processing that request: {exc}"
+                    turn_outcome = "error"
+                    final_text = (
+                        f"I ran into an issue while processing that request: {exc}"
+                    )
+
+        if self._interrupted and turn_outcome == "success":
+            turn_outcome = "interrupted"
 
         if used_tool_names:
             self._last_turn_tools = list(dict.fromkeys(used_tool_names))[:6]
@@ -865,13 +1065,16 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             try:
                 from openjarvis.core.types import Trace
 
+                active_model = (
+                    getattr(self.llm, "last_model_used", "") or self.config.groq_model
+                )
                 trace = Trace(
                     query=user_text,
                     agent=self.agent_mode,
-                    model=self.config.groq_model,
+                    model=active_model,
                     engine=self.llm.active_provider_name(),
                     result=final_text,
-                    outcome="success",
+                    outcome=turn_outcome,
                     started_at=turn_started_at,
                     ended_at=time.time(),
                     metadata={"channel": channel, "tools": used_tool_names},
@@ -886,7 +1089,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             try:
                 self._core_bus.publish(
                     EventType.AGENT_TURN_END,
-                    {"agent_id": self.agent_mode, "tools": used_tool_names, "chars": len(final_text)},
+                    {
+                        "agent_id": self.agent_mode,
+                        "tools": used_tool_names,
+                        "chars": len(final_text),
+                    },
                 )
             except Exception:
                 pass
@@ -901,7 +1108,12 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 channel=channel,
             )
 
-        if not already_spoken and should_speak and self.speak_fn and not self._interrupted:
+        if (
+            not already_spoken
+            and should_speak
+            and self.speak_fn
+            and not self._interrupted
+        ):
             await self.bus.set_status(
                 "speaking",
                 "Speaking...",
@@ -928,7 +1140,12 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             and not self._interrupted
             and self.on_voice_turn_done is not None
         ):
-            self.on_voice_turn_done()
+            media_tools = {"smart_open_web_or_youtube", "control_volume_and_media"}
+            skip_duck = bool(set(used_tool_names) & media_tools)
+            try:
+                self.on_voice_turn_done(skip_duck=skip_duck)
+            except TypeError:
+                self.on_voice_turn_done()
 
         return final_text
 

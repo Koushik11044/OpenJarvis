@@ -20,23 +20,33 @@ async def query_active_smtc_media() -> dict[str, Any]:
         if _SMTC_MANAGER is None:
             import winsdk.windows.media.control as smtc
 
-            _SMTC_MANAGER = (
-                await smtc.GlobalSystemMediaTransportControlsSessionManager.request_async()
-            )
+            _SMTC_MANAGER = await smtc.GlobalSystemMediaTransportControlsSessionManager.request_async()
         session = _SMTC_MANAGER.get_current_session()
         if session is None:
-            return {"active": False, "status": "none", "title": "", "artist": "", "source_app": ""}
+            return {
+                "active": False,
+                "status": "none",
+                "title": "",
+                "artist": "",
+                "source_app": "",
+            }
 
         info = session.get_playback_info()
         # PlaybackStatus: 4 == Playing, 5 == Paused
         pb_status = int(info.playback_status) if info else 0
-        status_str = "playing" if pb_status == 4 else "paused" if pb_status == 5 else "stopped"
+        status_str = (
+            "playing" if pb_status == 4 else "paused" if pb_status == 5 else "stopped"
+        )
 
         props = await session.try_get_media_properties_async()
         title = (props.title or "").strip() if props else ""
         artist = (props.artist or "").strip() if props else ""
         source_app = (session.source_app_user_model_id or "").strip()
-        short_app = source_app.split("!")[0].replace(".exe", "").split(".")[-1] if source_app else "System"
+        short_app = (
+            source_app.split("!")[0].replace(".exe", "").split(".")[-1]
+            if source_app
+            else "System"
+        )
 
         return {
             "active": bool(title),
@@ -45,10 +55,18 @@ async def query_active_smtc_media() -> dict[str, Any]:
             "artist": artist,
             "source_app": short_app,
         }
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         _SMTC_MANAGER = None
         logger.debug("SMTC query unavailable: %s", exc)
-        return {"active": False, "status": "unavailable", "title": "", "artist": "", "source_app": ""}
+        return {
+            "active": False,
+            "status": "unavailable",
+            "title": "",
+            "artist": "",
+            "source_app": "",
+        }
 
 
 class SmtcMediaWatcher:
@@ -71,12 +89,31 @@ class SmtcMediaWatcher:
         if self._task and not self._task.done():
             self._task.cancel()
 
+    async def aclose(self) -> None:
+        self._running = False
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await asyncio.gather(task, return_exceptions=True)
+            except Exception:
+                pass
+        self._task = None
+
     async def _poll_loop(self) -> None:
         while self._running:
             try:
                 cur = await query_active_smtc_media()
-                sig = (cur.get("title", ""), cur.get("artist", ""), cur.get("status", ""))
-                if sig != self._last_sig and cur.get("active") and cur.get("status") in ("playing", "paused"):
+                sig = (
+                    cur.get("title", ""),
+                    cur.get("artist", ""),
+                    cur.get("status", ""),
+                )
+                if (
+                    sig != self._last_sig
+                    and cur.get("active")
+                    and cur.get("status") in ("playing", "paused")
+                ):
                     self._last_sig = sig
                     label = (
                         f"{cur['title']} — {cur['artist']}"

@@ -22,12 +22,27 @@ _RISKY_TASK_RE = re.compile(
 _BLOCKED_SCHEMES = ("file:", "javascript:", "chrome:", "data:", "vbscript:")
 
 
+def _openai_v1_url(raw_url: str) -> str:
+    clean = normalize_openai_base_url(raw_url).rstrip("/")
+    return clean if clean.endswith("/v1") else f"{clean}/v1"
+
+
 def _build_browser_use_llm(cfg: JarvisConfig) -> tuple[Any, bool, str]:
     """Select Browser-Use 1.0 LLM matching active `JarvisConfig` (local-first in local/hybrid)."""
     from browser_use.llm import ChatGoogle, ChatOpenAI
 
     prov = (cfg.llm_provider or "groq").strip().lower()
     use_hybrid_local = prov == "hybrid" and bool(cfg.local_llm_base_url)
+
+    if prov == "free_llm":
+        free_base = _openai_v1_url(
+            getattr(cfg, "free_llm_base_url", "") or "http://127.0.0.1:4000"
+        )
+        return (
+            ChatOpenAI("auto", base_url=free_base, api_key="free-llm", temperature=0.2),
+            False,
+            "free_llm:auto",
+        )
 
     if prov == "litellm":
         if cfg.groq_api_key:
@@ -46,23 +61,72 @@ def _build_browser_use_llm(cfg: JarvisConfig) -> tuple[Any, bool, str]:
             model = cfg.gemini_model or "gemini-3.5-flash-lite"
             if model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
                 model = "gemini-3.5-flash-lite"
-            return ChatGoogle(model, api_key=cfg.gemini_api_key), True, f"gemini:{model}"
+            return (
+                ChatGoogle(model, api_key=cfg.gemini_api_key),
+                True,
+                f"gemini:{model}",
+            )
+        if cfg.openrouter_api_key:
+            model = cfg.openrouter_model or "meta-llama/llama-3.3-70b-instruct:free"
+            return (
+                ChatOpenAI(
+                    model,
+                    base_url="https://openrouter.ai/api/v1",
+                    api_key=cfg.openrouter_api_key,
+                    temperature=0.2,
+                ),
+                False,
+                f"openrouter:{model}",
+            )
+        if cfg.openai_api_key:
+            model = cfg.openai_model or "gpt-4o-mini"
+            return (
+                ChatOpenAI(
+                    model,
+                    base_url="https://api.openai.com/v1",
+                    api_key=cfg.openai_api_key,
+                    temperature=0.2,
+                ),
+                True,
+                f"openai:{model}",
+            )
+        if cfg.local_llm_base_url:
+            base = _openai_v1_url(cfg.local_llm_base_url)
+            model = (cfg.local_llm_model or "").strip() or "Qwen3-1.7B-Q4_K_M"
+            key = (cfg.local_llm_api_key or "").strip() or "local"
+            return (
+                ChatOpenAI(model, base_url=base, api_key=key, temperature=0.2),
+                False,
+                f"local:{model}",
+            )
 
-    if prov == "local" or use_hybrid_local or (prov == "ollama" and cfg.local_llm_base_url and not cfg.ollama_base_url):
-        base = normalize_openai_base_url(cfg.local_llm_base_url or "http://127.0.0.1:8080/v1")
-        model = (cfg.local_llm_model or "").strip() or "Qwen3-4B-Q4_K_M"
+    if (
+        prov == "local"
+        or use_hybrid_local
+        or (prov == "ollama" and cfg.local_llm_base_url and not cfg.ollama_base_url)
+    ):
+        base = _openai_v1_url(cfg.local_llm_base_url or "http://127.0.0.1:8080/v1")
+        model = (cfg.local_llm_model or "").strip() or "Qwen3-1.7B-Q4_K_M"
         key = (cfg.local_llm_api_key or "").strip() or "local"
-        return ChatOpenAI(model, base_url=base, api_key=key, temperature=0.2), False, f"local:{model}"
+        return (
+            ChatOpenAI(model, base_url=base, api_key=key, temperature=0.2),
+            False,
+            f"local:{model}",
+        )
 
     if prov == "ollama" or cfg.runtime.offline_mode:
-        ol_base = normalize_openai_base_url(cfg.ollama_base_url or "http://127.0.0.1:11434")
+        ol_base = _openai_v1_url(cfg.ollama_base_url or "http://127.0.0.1:11434")
         model = (cfg.ollama_model or "qwen2.5:3b").strip()
-        return ChatOpenAI(model, base_url=ol_base, api_key="ollama", temperature=0.2), False, f"ollama:{model}"
+        return (
+            ChatOpenAI(model, base_url=ol_base, api_key="ollama", temperature=0.2),
+            False,
+            f"ollama:{model}",
+        )
 
     if prov == "groq" and cfg.groq_api_key:
         return (
             ChatOpenAI(
-                cfg.groq_model or "qwen/qwen3.8-27b",
+                cfg.groq_model or "openai/gpt-oss-120b",
                 base_url="https://api.groq.com/openai/v1",
                 api_key=cfg.groq_api_key,
                 temperature=0.2,
@@ -72,7 +136,7 @@ def _build_browser_use_llm(cfg: JarvisConfig) -> tuple[Any, bool, str]:
         )
 
     if prov == "gemini" and cfg.gemini_api_key:
-        model = cfg.gemini_model or "gemini-2.5-flash"
+        model = cfg.gemini_model or "gemini-3.5-flash-lite"
         return ChatGoogle(model, api_key=cfg.gemini_api_key), True, f"gemini:{model}"
 
     if prov == "openrouter" and cfg.openrouter_api_key:
@@ -87,14 +151,27 @@ def _build_browser_use_llm(cfg: JarvisConfig) -> tuple[Any, bool, str]:
             f"openrouter:{cfg.openrouter_model}",
         )
 
+    if prov == "openai" and cfg.openai_api_key:
+        model = cfg.openai_model or "gpt-4o-mini"
+        return (
+            ChatOpenAI(
+                model,
+                base_url="https://api.openai.com/v1",
+                api_key=cfg.openai_api_key,
+                temperature=0.2,
+            ),
+            True,
+            f"openai:{model}",
+        )
+
     if cfg.gemini_api_key:
-        model = cfg.gemini_model or "gemini-2.5-flash"
+        model = cfg.gemini_model or "gemini-3.5-flash-lite"
         return ChatGoogle(model, api_key=cfg.gemini_api_key), True, f"gemini:{model}"
 
     if cfg.groq_api_key:
         return (
             ChatOpenAI(
-                cfg.groq_model or "qwen/qwen3.8-27b",
+                cfg.groq_model or "openai/gpt-oss-120b",
                 base_url="https://api.groq.com/openai/v1",
                 api_key=cfg.groq_api_key,
                 temperature=0.2,
@@ -103,8 +180,30 @@ def _build_browser_use_llm(cfg: JarvisConfig) -> tuple[Any, bool, str]:
             f"groq:{cfg.groq_model}",
         )
 
-    ol_base = normalize_openai_base_url(cfg.ollama_base_url or "http://127.0.0.1:11434")
-    return ChatOpenAI(cfg.ollama_model or "qwen2.5:3b", base_url=ol_base, api_key="ollama", temperature=0.2), False, "ollama:fallback"
+    if cfg.openai_api_key:
+        model = cfg.openai_model or "gpt-4o-mini"
+        return (
+            ChatOpenAI(
+                model,
+                base_url="https://api.openai.com/v1",
+                api_key=cfg.openai_api_key,
+                temperature=0.2,
+            ),
+            True,
+            f"openai:{model}",
+        )
+
+    ol_base = _openai_v1_url(cfg.ollama_base_url or "http://127.0.0.1:11434")
+    return (
+        ChatOpenAI(
+            cfg.ollama_model or "qwen2.5:3b",
+            base_url=ol_base,
+            api_key="ollama",
+            temperature=0.2,
+        ),
+        False,
+        "ollama:fallback",
+    )
 
 
 def _normalize_start_url(raw: str) -> tuple[str, str | None]:
@@ -113,7 +212,10 @@ def _normalize_start_url(raw: str) -> tuple[str, str | None]:
         return "", None
     low = cleaned.lower()
     if low.startswith(_BLOCKED_SCHEMES):
-        return "", f"Blocked URL scheme for browser_use_task: {cleaned.split(':', 1)[0]}"
+        return (
+            "",
+            f"Blocked URL scheme for browser_use_task: {cleaned.split(':', 1)[0]}",
+        )
     if not low.startswith(("http://", "https://")):
         cleaned = f"https://{cleaned}"
     parsed = urlparse(cleaned)
@@ -175,7 +277,11 @@ def register_browser_use_tools(registry: ToolRegistry, config: JarvisConfig) -> 
         clean_url, url_err = _normalize_start_url(start_url)
         if url_err:
             return {"ok": False, "error": url_err}
-        full_task = f"Start by opening {clean_url}. Then complete this goal: {goal}" if clean_url else goal
+        full_task = (
+            f"Start by opening {clean_url}. Then complete this goal: {goal}"
+            if clean_url
+            else goal
+        )
         capped_steps = max(2, min(20, int(max_steps)))
 
         try:
@@ -183,6 +289,7 @@ def register_browser_use_tools(registry: ToolRegistry, config: JarvisConfig) -> 
         except ImportError as exc:
             return {"ok": False, "error": f"browser-use not installed: {exc}"}
 
+        browser = None
         try:
             llm, allow_vision, label = _build_browser_use_llm(config)
             exe, resolved_name = resolve_browser_exe("default", config)
@@ -190,13 +297,14 @@ def register_browser_use_tools(registry: ToolRegistry, config: JarvisConfig) -> 
             if exe:
                 browser_kw["executable_path"] = exe
             profile_dir = (
-                config.chrome_profile_directory or os.getenv("CHROME_PROFILE_DIRECTORY", "")
+                config.chrome_profile_directory
+                or os.getenv("CHROME_PROFILE_DIRECTORY", "")
             ).strip()
             if resolved_name == "chrome" and profile_dir:
                 browser = Browser("chrome", profile=profile_dir, **browser_kw)
             else:
                 browser = Browser("chromium", **browser_kw)
-            is_local_backend = label.startswith(("local:", "ollama:"))
+            is_local_backend = label.startswith(("local:", "ollama:", "free_llm:"))
             run_timeout = 120.0 if is_local_backend else 180.0
             agent_kwargs: dict[str, Any] = {
                 "task": full_task,
@@ -212,8 +320,16 @@ def register_browser_use_tools(registry: ToolRegistry, config: JarvisConfig) -> 
             history = await agent.run(max_steps=capped_steps, timeout=run_timeout)
             status = str(getattr(history, "status", "") or "").lower()
             run_err = getattr(history, "error", None)
-            final = history.final_result() if hasattr(history, "final_result") else str(history)
-            errors = [str(e) for e in (history.errors() if hasattr(history, "errors") else []) if e]
+            final = (
+                history.final_result()
+                if hasattr(history, "final_result")
+                else str(history)
+            )
+            errors = [
+                str(e)
+                for e in (history.errors() if hasattr(history, "errors") else [])
+                if e
+            ]
             if status in ("error", "timeout") and not str(final or "").strip():
                 return {
                     "ok": False,
@@ -230,6 +346,18 @@ def register_browser_use_tools(registry: ToolRegistry, config: JarvisConfig) -> 
         except Exception as exc:
             logger.warning("browser_use_task failed: %s", exc)
             return {"ok": False, "error": f"browser_use_task failed: {exc}"}
+        finally:
+            if browser is not None:
+                for close_name in ("close", "stop", "kill"):
+                    closer = getattr(browser, close_name, None)
+                    if callable(closer):
+                        try:
+                            res_c = closer()
+                            if hasattr(res_c, "__await__"):
+                                await res_c
+                            break
+                        except Exception:
+                            pass
 
 
 __all__ = ["register_browser_use_tools"]

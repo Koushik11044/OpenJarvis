@@ -16,11 +16,15 @@ from typing import Any, Callable, Coroutine
 
 import numpy as np
 
-from openjarvis.win32_hands.config import JarvisConfig
-from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker
-from openjarvis.voice_desktop.audio_utils import frame_rms, mic_meter_level, pcm16_to_wav
+from openjarvis.voice_desktop.audio_utils import (
+    frame_rms,
+    mic_meter_level,
+    pcm16_to_wav,
+)
 from openjarvis.voice_desktop.dictation import DictationController
+from openjarvis.win32_hands.bus import EventBus
+from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker
 
 logger = logging.getLogger("jarvis.smart_trigger")
 
@@ -30,7 +34,9 @@ _REWRITE_VERB_RE = re.compile(
     re.I,
 )
 
-_VK_RMENU = 0xA5  # Right Alt (also maps to AltGr = LControl + RMenu on en-IN / intl layouts)
+_VK_RMENU = (
+    0xA5  # Right Alt (also maps to AltGr = LControl + RMenu on en-IN / intl layouts)
+)
 _VK_LCONTROL = 0xA2
 _VK_RCONTROL = 0xA3
 _VK_SHIFT = 0x10
@@ -39,6 +45,7 @@ _VK_DELETE = 0x2E
 _VK_LWIN = 0x5B
 _VK_RWIN = 0x5C
 _VK_F4 = 0x73
+_VK_V = 0x56
 _BLOCKING_CHORD_VKS = (_VK_SHIFT, _VK_LWIN, _VK_RWIN, _VK_TAB, _VK_DELETE, _VK_F4)
 
 _SMART_TRIGGER_VKS = {
@@ -149,6 +156,7 @@ class SmartHoldTrigger:
         dictation: DictationController,
         on_agent_command: Callable[[str], Coroutine[Any, Any, Any]],
         on_barge_in: Callable[[], Coroutine[Any, Any, Any]] | None = None,
+        mic_release_fn: Callable[[float], Any] | None = None,
     ) -> None:
         self.config = config
         self.bus = bus
@@ -156,6 +164,7 @@ class SmartHoldTrigger:
         self.dictation = dictation
         self.on_agent_command = on_agent_command
         self.on_barge_in = on_barge_in
+        self.mic_release_fn = mic_release_fn
 
         self._loop: asyncio.AbstractEventLoop | None = None
         self._poll_thread: threading.Thread | None = None
@@ -172,10 +181,15 @@ class SmartHoldTrigger:
         # Audio capture state
         self._capturing = False
         self._capture_id = 0
+        self._dispatch_capture_id = 0
+        self._stream_lock = threading.Lock()
         self._frames_lock = threading.Lock()
         self._frames: list[np.ndarray] = []
         self._cap_start = 0.0
-        self._surface_ctx: dict[str, Any] = {"is_editable": False, "has_selection": False}
+        self._surface_ctx: dict[str, Any] = {
+            "is_editable": False,
+            "has_selection": False,
+        }
         self._surface_ready = threading.Event()
         self._target_hwnd = 0
         self._target_title = ""
@@ -186,7 +200,9 @@ class SmartHoldTrigger:
         self._running = True
         self._loop = loop
         self._poll_thread = threading.Thread(
-            target=self._poll_key_state_loop, daemon=True, name="jarvis-right-alt-poller"
+            target=self._poll_key_state_loop,
+            daemon=True,
+            name="jarvis-right-alt-poller",
         )
         self._poll_thread.start()
 
@@ -248,7 +264,9 @@ class SmartHoldTrigger:
             try:
                 if self.config.runtime.hold_key_enabled:
                     now = time.monotonic()
-                    key_name = (self.config.smart_trigger_key or "right_alt").strip().lower()
+                    key_name = (
+                        (self.config.smart_trigger_key or "right_alt").strip().lower()
+                    )
                     primary_vk = _SMART_TRIGGER_VKS.get(key_name, _VK_RMENU)
                     primary_down = bool(user32.GetAsyncKeyState(primary_vk) & 0x8000)
                     lctrl_down = bool(user32.GetAsyncKeyState(_VK_LCONTROL) & 0x8000)
@@ -262,12 +280,16 @@ class SmartHoldTrigger:
 
                     lctrl_preheld = bool(
                         self._lctrl_only_since is not None
-                        and (now - self._lctrl_only_since) >= 0.035
+                        and (now - self._lctrl_only_since) >= 0.015
                     )
                     block_vks = list(_BLOCKING_CHORD_VKS)
                     if primary_vk != _VK_RCONTROL:
                         block_vks.append(_VK_RCONTROL)
-                    blocking_down = any(bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in block_vks)
+                    blocking_down = any(
+                        bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in block_vks
+                    )
+                    if lctrl_down and bool(user32.GetAsyncKeyState(_VK_V) & 0x8000):
+                        blocking_down = True
 
                     effective_down = resolve_smart_key_effective_down(
                         primary_down=primary_down,
@@ -277,8 +299,12 @@ class SmartHoldTrigger:
                         using_right_alt=(primary_vk == _VK_RMENU),
                     )
                     self.process_key_state_tick(effective_down, now)
-                    hot = self._key_down or self._capturing or (now - self._last_tap_up_time) < 0.5
-                    sleep_s = 0.018 if hot else 0.045
+                    hot = (
+                        self._key_down
+                        or self._capturing
+                        or (now - self._last_tap_up_time) < 0.5
+                    )
+                    sleep_s = 0.015 if hot else 0.02
                 else:
                     if self._key_down or self._capturing or self._hands_free_locked:
                         self._key_down = False
@@ -302,7 +328,11 @@ class SmartHoldTrigger:
         self._capturing = True
         self._surface_ctx = {"is_editable": False, "has_selection": False}
         self._surface_ready.clear()
-        if self._loop is not None and self.on_barge_in is not None and not self._loop.is_closed():
+        if (
+            self._loop is not None
+            and self.on_barge_in is not None
+            and not self._loop.is_closed()
+        ):
             try:
                 asyncio.run_coroutine_threadsafe(self.on_barge_in(), self._loop)
             except RuntimeError:
@@ -359,40 +389,43 @@ class SmartHoldTrigger:
 
             timed_out = False
             try:
-                with sd.InputStream(
-                    samplerate=16000,
-                    channels=1,
-                    dtype="int16",
-                    blocksize=1280,
-                    device=self.config.mic_device_index,
-                ) as stream:
-                    tail_deadline: float | None = None
-                    while self._capture_id == my_id:
-                        now_loop = time.monotonic()
-                        if (now_loop - self._cap_start) >= 60.0:
-                            timed_out = True
-                            break
-                        if not self._capturing:
-                            if tail_deadline is None:
-                                tail_deadline = now_loop + 0.14
-                            elif now_loop >= tail_deadline:
+                if self.mic_release_fn is not None:
+                    self.mic_release_fn(0.4)
+                with self._stream_lock:
+                    with sd.InputStream(
+                        samplerate=16000,
+                        channels=1,
+                        dtype="int16",
+                        blocksize=1280,
+                        device=self.config.mic_device_index,
+                    ) as stream:
+                        tail_deadline: float | None = None
+                        while self._capture_id == my_id:
+                            now_loop = time.monotonic()
+                            if (now_loop - self._cap_start) >= 60.0:
+                                timed_out = True
                                 break
-                        data, _ = stream.read(1280)
-                        chunk = data[:, 0].copy()
-                        local_frames.append(chunk)
-                        with self._frames_lock:
-                            if self._capture_id == my_id:
-                                self._frames.append(chunk)
-                        rms = frame_rms(chunk)
-                        if self._loop and not self._loop.is_closed():
-                            asyncio.run_coroutine_threadsafe(
-                                self.bus.emit(
-                                    "audio_level",
-                                    source="mic",
-                                    level=round(mic_meter_level(rms), 3),
-                                ),
-                                self._loop,
-                            )
+                            if not self._capturing:
+                                if tail_deadline is None:
+                                    tail_deadline = now_loop + 0.14
+                                elif now_loop >= tail_deadline:
+                                    break
+                            data, _ = stream.read(1280)
+                            chunk = data[:, 0].copy()
+                            local_frames.append(chunk)
+                            with self._frames_lock:
+                                if self._capture_id == my_id:
+                                    self._frames.append(chunk)
+                            rms = frame_rms(chunk)
+                            if self._loop and not self._loop.is_closed():
+                                asyncio.run_coroutine_threadsafe(
+                                    self.bus.emit(
+                                        "audio_level",
+                                        source="mic",
+                                        level=round(mic_meter_level(rms), 3),
+                                    ),
+                                    self._loop,
+                                )
             except Exception as exc:
                 logger.debug("Hold-to-talk mic error: %s", exc)
             finally:
@@ -404,58 +437,52 @@ class SmartHoldTrigger:
                         )
                     except RuntimeError:
                         pass
-                if timed_out and self._capture_id == my_id:
-                    self._hands_free_locked = False
-                    self._capturing = False
+                should_dispatch = self._dispatch_capture_id == my_id or (
+                    timed_out and self._capture_id == my_id
+                )
+                if should_dispatch:
+                    if timed_out:
+                        self._hands_free_locked = False
+                        self._capturing = False
                     if self._loop and local_frames and not self._loop.is_closed():
                         dur = max(0.2, time.monotonic() - self._cap_start)
                         asyncio.run_coroutine_threadsafe(
                             self._dispatch_audio(
                                 local_frames,
                                 dur,
-                                surface_ctx=dict(self._surface_ctx),
-                                target_hwnd=self._target_hwnd,
-                                target_title=self._target_title,
+                                surface_ready_ev=self._surface_ready,
+                                capture_id=my_id,
+                            ),
+                            self._loop,
+                        )
+                    elif self._loop and not self._loop.is_closed():
+                        asyncio.run_coroutine_threadsafe(
+                            self.bus.set_status(
+                                "idle",
+                                "Ready",
+                                dnd=self.config.runtime.dnd_enabled,
+                                tts=self.config.runtime.tts_enabled,
+                                wake_word=self.config.runtime.wake_word_enabled,
                             ),
                             self._loop,
                         )
 
         if self._loop is not None:
-            threading.Thread(target=_probe_surface, daemon=True, name="jarvis-smart-uia").start()
-            threading.Thread(target=_cap_worker, daemon=True, name="jarvis-smart-cap").start()
+            threading.Thread(
+                target=_probe_surface, daemon=True, name="jarvis-smart-uia"
+            ).start()
+            threading.Thread(
+                target=_cap_worker, daemon=True, name="jarvis-smart-cap"
+            ).start()
 
     def _finish_capture_and_route(self) -> None:
         if not self._capturing:
             return
+        self._dispatch_capture_id = self._capture_id
         self._capturing = False
-        dur = max(0.2, time.monotonic() - self._cap_start)
-        # Wait briefly (up to 180ms) for _cap_worker's short release tail to land
-        time.sleep(0.16)
-        with self._frames_lock:
-            frames_copy = list(self._frames)
-            self._frames = []
-        if self._loop and frames_copy and not self._loop.is_closed():
-            asyncio.run_coroutine_threadsafe(
-                self._dispatch_audio(
-                    frames_copy,
-                    dur,
-                    surface_ctx=dict(self._surface_ctx),
-                    target_hwnd=self._target_hwnd,
-                    target_title=self._target_title,
-                ),
-                self._loop,
-            )
-        elif self._loop and not self._loop.is_closed():
-            asyncio.run_coroutine_threadsafe(
-                self.bus.set_status(
-                    "idle",
-                    "Ready",
-                    dnd=self.config.runtime.dnd_enabled,
-                    tts=self.config.runtime.tts_enabled,
-                    wake_word=self.config.runtime.wake_word_enabled,
-                ),
-                self._loop,
-            )
+        if self._loop is None:
+            with self._frames_lock:
+                self._frames = []
 
     async def _dispatch_audio(
         self,
@@ -465,6 +492,8 @@ class SmartHoldTrigger:
         surface_ctx: dict[str, Any] | None = None,
         target_hwnd: int | None = None,
         target_title: str | None = None,
+        surface_ready_ev: threading.Event | None = None,
+        capture_id: int | None = None,
     ) -> None:
         try:
             pcm = np.concatenate(frames)
@@ -472,8 +501,14 @@ class SmartHoldTrigger:
                 return
             win = 1280
             if pcm.size >= win:
-                blocks = pcm[: pcm.size - (pcm.size % win)].reshape(-1, win).astype(np.float32)
-                p92_rms = float(np.percentile(np.sqrt(np.mean(blocks * blocks, axis=1)), 92))
+                blocks = (
+                    pcm[: pcm.size - (pcm.size % win)]
+                    .reshape(-1, win)
+                    .astype(np.float32)
+                )
+                p92_rms = float(
+                    np.percentile(np.sqrt(np.mean(blocks * blocks, axis=1)), 92)
+                )
             else:
                 p92_rms = frame_rms(pcm)
             if p92_rms < 25.0:
@@ -488,8 +523,14 @@ class SmartHoldTrigger:
                 wake_word=self.config.runtime.wake_word_enabled,
             )
 
-            await asyncio.to_thread(self._surface_ready.wait, 0.35)
-            snap_ctx = surface_ctx if (surface_ctx and self._surface_ready.is_set()) else self._surface_ctx
+            ev = surface_ready_ev or self._surface_ready
+            await asyncio.to_thread(ev.wait, 0.35)
+            if surface_ctx is not None and surface_ready_ev is None:
+                snap_ctx = surface_ctx
+            elif capture_id is None or self._capture_id == capture_id:
+                snap_ctx = dict(self._surface_ctx)
+            else:
+                snap_ctx = surface_ctx or {"is_editable": False, "has_selection": False}
             snap_hwnd = self._target_hwnd if not target_hwnd else target_hwnd
             snap_title = self._target_title if not target_title else target_title
 

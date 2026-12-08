@@ -41,11 +41,10 @@ PRICING: Dict[str, tuple[float, float]] = {
     "claude-sonnet-4-6": (3.00, 15.00),
     "claude-haiku-4-5": (1.00, 5.00),
     "gemini-2.5-pro": (1.25, 10.00),
-    "gemini-2.5-flash": (0.30, 2.50),
+    "gemini-3.5-flash-lite": (0.30, 2.50),
     "gemini-3-pro": (2.00, 12.00),
     "gemini-3-flash": (0.50, 3.00),
     "gemini-3.1-pro-preview": (2.50, 15.00),
-    "gemini-3.1-flash-lite-preview": (0.30, 2.50),
     "gemini-3-flash-preview": (0.50, 3.00),
     "claude-haiku-4-5-20251001": (1.00, 5.00),
     "MiniMax-M3": (0.30, 1.20),
@@ -101,11 +100,10 @@ _ANTHROPIC_FIXED_SAMPLING_PREFIXES = (
 )
 _GOOGLE_MODELS = [
     "gemini-2.5-pro",
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3-pro",
     "gemini-3-flash",
     "gemini-3.1-pro-preview",
-    "gemini-3.1-flash-lite-preview",
     "gemini-3-flash-preview",
 ]
 _MINIMAX_MODELS = [
@@ -411,7 +409,7 @@ _GOOGLE_UNSUPPORTED_SCHEMA_KEYS = frozenset(
 
 
 def _sanitize_google_schema(node: Any) -> Any:
-    """Recursively strip JSON Schema fields rejected by Google Generative AI REST API."""
+    """Recursively strip JSON Schema fields rejected by Google Generative AI API."""
     if isinstance(node, list):
         return [_sanitize_google_schema(item) for item in node]
     if not isinstance(node, dict):
@@ -441,7 +439,9 @@ def _convert_tools_to_google(
     declarations = []
     for tool in openai_tools:
         func = tool.get("function", {})
-        params = _sanitize_google_schema(func.get("parameters", {}) or {"type": "object", "properties": {}})
+        params = _sanitize_google_schema(
+            func.get("parameters", {}) or {"type": "object", "properties": {}}
+        )
         declarations.append(
             {
                 "name": func.get("name", ""),

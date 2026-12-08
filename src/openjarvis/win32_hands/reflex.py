@@ -8,8 +8,8 @@ from typing import Any
 from urllib.parse import quote_plus
 
 from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
 
 _OPEN_APP_RE = re.compile(
     r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([A-Za-z0-9 .+_-]{2,32}?)(?:\s+app|\s+application)?[.!?]*$",
@@ -20,10 +20,33 @@ _VOL_SET_RE = re.compile(
     re.I,
 )
 _MEDIA_WORDS: list[tuple[re.Pattern[str], str, str]] = [
-    (re.compile(r"^(?:mute|unmute|toggle\s+mute)(?:\s+(?:audio|volume|pc))?[.!?]*$", re.I), "mute_toggle", "Toggled mute, Sir."),
-    (re.compile(r"^(?:pause|resume|play\s+pause)(?:\s+(?:music|media|video|playback))?[.!?]*$", re.I), "play_pause", "Toggled media playback, Sir."),
-    (re.compile(r"^(?:next\s+(?:song|track)|skip\s+(?:song|track))[.!?]*$", re.I), "next_track", "Skipped to the next track, Sir."),
-    (re.compile(r"^(?:previous\s+(?:song|track)|prev\s+(?:song|track))[.!?]*$", re.I), "prev_track", "Returned to the previous track, Sir."),
+    (
+        re.compile(
+            r"^(?:mute|unmute|toggle\s+mute)(?:\s+(?:audio|volume|pc))?[.!?]*$", re.I
+        ),
+        "mute_toggle",
+        "Toggled mute, Sir.",
+    ),
+    (
+        re.compile(
+            r"^(?:pause|resume|play\s+pause)(?:\s+(?:music|media|video|playback))?[.!?]*$",
+            re.I,
+        ),
+        "play_pause",
+        "Toggled media playback, Sir.",
+    ),
+    (
+        re.compile(r"^(?:next\s+(?:song|track)|skip\s+(?:song|track))[.!?]*$", re.I),
+        "next_track",
+        "Skipped to the next track, Sir.",
+    ),
+    (
+        re.compile(
+            r"^(?:previous\s+(?:song|track)|prev\s+(?:song|track))[.!?]*$", re.I
+        ),
+        "prev_track",
+        "Returned to the previous track, Sir.",
+    ),
 ]
 _BRIGHT_RE = re.compile(
     r"^(?:set\s+)?(?:screen\s+|display\s+)?brightness\s+(?:to\s+)?(\d{1,3})\s*%?[.!?]*$",
@@ -111,18 +134,68 @@ _COMMON_APP_NAMES: tuple[str, ...] = (
 
 
 def _normalize_single_open_typo(text: str) -> str:
-    """Fix glued/typoed single-clause open commands like 'openyoutbe' -> 'open youtube'."""
-    m = re.match(r"^(?:please\s+)?open\s*([A-Za-z0-9]{3,20})[.!?]*$", text.strip(), re.I)
+    """Fix glued/typoed single-clause open commands like 'openyoutbe' or 'ope youtube'."""
+    stripped = text.strip()
+    m_verb = re.match(
+        r"^(?:please\s+)?(?:ope|opn|opne|oepn)\s+([A-Za-z0-9 ._]{2,32})[.!?]*$",
+        stripped,
+        re.I,
+    )
+    if m_verb:
+        stripped = f"open {m_verb.group(1).strip()}"
+    m = re.match(r"^(?:please\s+)?open\s*([A-Za-z0-9]{2,20})[.!?]*$", stripped, re.I)
     if not m:
-        return text
+        return stripped
     cand = m.group(1).lower()
+    if cand == "yt":
+        return "open youtube"
     vocab = list(_COMMON_SITE_MAP.keys()) + list(_COMMON_APP_NAMES)
     if cand in _COMMON_SITE_MAP or cand in _COMMON_APP_NAMES:
         return f"open {cand}"
-    matches = difflib.get_close_matches(cand, vocab, n=1, cutoff=0.75)
+    matches = difflib.get_close_matches(cand, vocab, n=1, cutoff=0.72)
     if matches:
         return f"open {matches[0]}"
-    return text
+    return stripped
+
+
+_LOCAL_FILE_EXTS = frozenset(
+    {
+        "pdf",
+        "py",
+        "js",
+        "ts",
+        "jsx",
+        "tsx",
+        "txt",
+        "md",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "csv",
+        "json",
+        "png",
+        "jpg",
+        "jpeg",
+        "webp",
+        "gif",
+        "mp4",
+        "mp3",
+        "zip",
+        "exe",
+        "bat",
+        "ps1",
+        "ppt",
+        "pptx",
+        "log",
+        "yaml",
+        "yml",
+        "toml",
+        "sql",
+        "ini",
+        "env",
+    }
+)
 
 
 def _unit_multiplier(unit: str) -> int:
@@ -151,7 +224,9 @@ class LocalReflexEngine:
         self.bus = bus
         self.last_tool_name: str | None = None
 
-    async def _call(self, name: str, args: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    async def _call(
+        self, name: str, args: dict[str, Any]
+    ) -> tuple[bool, dict[str, Any]]:
         tool = self.registry.get(name)
         if not tool:
             return False, {"error": f"Tool {name} not registered"}
@@ -215,7 +290,9 @@ class LocalReflexEngine:
         m_vol = _VOL_SET_RE.match(q)
         if m_vol:
             lvl = max(0, min(100, int(m_vol.group(1))))
-            approved, out = await self._call("control_volume_and_media", {"volume_percent": lvl})
+            approved, out = await self._call(
+                "control_volume_and_media", {"volume_percent": lvl}
+            )
             if approved and out.get("ok"):
                 return f"Master volume set to {lvl}%, Sir."
             return None
@@ -223,7 +300,9 @@ class LocalReflexEngine:
         # 4) Media / Mute transport
         for pat, action, reply in _MEDIA_WORDS:
             if pat.match(q):
-                approved, out = await self._call("control_volume_and_media", {"media_action": action})
+                approved, out = await self._call(
+                    "control_volume_and_media", {"media_action": action}
+                )
                 return reply if (approved and out.get("ok")) else None
 
         # 5) Laptop Screen Brightness
@@ -249,7 +328,11 @@ class LocalReflexEngine:
             act = act_map.get(raw_act, "lock")
             if act == "lock" and self.registry.get("lock_pc"):
                 _, out = await self._call("lock_pc", {})
-                return "Workstation locked, Sir." if out.get("ok") else "Unable to lock workstation."
+                return (
+                    "Workstation locked, Sir."
+                    if out.get("ok")
+                    else "Unable to lock workstation."
+                )
             if self.registry.get("system_power_action"):
                 approved, out = await self._call("system_power_action", {"action": act})
                 if not approved:
@@ -318,7 +401,10 @@ class LocalReflexEngine:
         if m_yt and self.registry.get("smart_open_web_or_youtube"):
             song = m_yt.group(1).strip()
             low_song = f" {song.lower()} "
-            if song and not any(sep in low_song for sep in (",", ";", " then ", " in brave ", " in edge ")):
+            if song and not any(
+                sep in low_song
+                for sep in (",", ";", " then ", " in brave ", " in edge ")
+            ):
                 approved, out = await self._call(
                     "smart_open_web_or_youtube",
                     {"mode": "youtube", "query_or_url": song},
@@ -338,7 +424,7 @@ class LocalReflexEngine:
                         return f"Playing '{song}' on YouTube, Sir."
                     return f"Opened YouTube search results for '{song}', Sir."
 
-        # 11b) Direct Web / Site Launch & Web Search (<50ms, uses configured Chrome profile)
+        # 11b) Direct Web / Site Launch & Web Search (<50ms, uses configured default browser)
         m_search = _SEARCH_WEB_RE.match(q)
         if m_search:
             query = m_search.group(1).strip()
@@ -349,7 +435,9 @@ class LocalReflexEngine:
                 else f"https://www.google.com/search?q={quote_plus(query)}"
             )
             if self.registry.get("open_url"):
-                approved, out = await self._call("open_url", {"url": target_url, "browser": "chrome"})
+                approved, out = await self._call(
+                    "open_url", {"url": target_url, "browser": "default"}
+                )
                 if approved and out.get("ok"):
                     site_lbl = "YouTube" if eng.startswith("y") else "Google"
                     return f"Opened {site_lbl} search for '{query}', Sir."
@@ -357,7 +445,7 @@ class LocalReflexEngine:
                 mode = "youtube_search" if eng.startswith("y") else "google_search"
                 approved, out = await self._call(
                     "smart_open_web_or_youtube",
-                    {"mode": mode, "query_or_url": query, "browser": "chrome"},
+                    {"mode": mode, "query_or_url": query, "browser": "default"},
                 )
                 if approved and out.get("ok"):
                     return f"Opened search for '{query}', Sir."
@@ -367,22 +455,34 @@ class LocalReflexEngine:
             raw_site = m_site.group(1).strip().lower()
             raw_browser = (m_site.group(2) or "default").strip().lower()
             browser_arg = "chrome" if "chrome" in raw_browser else raw_browser
-            site_url = _COMMON_SITE_MAP.get(raw_site)
-            if site_url is None and "." in raw_site and not raw_site.endswith("."):
-                site_url = raw_site
-            elif site_url is None:
-                close = difflib.get_close_matches(raw_site, list(_COMMON_SITE_MAP.keys()), n=1, cutoff=0.78)
-                if close:
-                    site_url = _COMMON_SITE_MAP[close[0]]
+            ext = raw_site.rsplit(".", 1)[-1] if "." in raw_site else ""
+            if ext in _LOCAL_FILE_EXTS:
+                site_url = None
+            else:
+                site_url = _COMMON_SITE_MAP.get(raw_site)
+                if site_url is None and "." in raw_site and not raw_site.endswith("."):
+                    site_url = raw_site
+                elif site_url is None:
+                    close = difflib.get_close_matches(
+                        raw_site, list(_COMMON_SITE_MAP.keys()), n=1, cutoff=0.78
+                    )
+                    if close:
+                        site_url = _COMMON_SITE_MAP[close[0]]
             if site_url:
                 if self.registry.get("open_url"):
-                    approved, out = await self._call("open_url", {"url": site_url, "browser": browser_arg})
+                    approved, out = await self._call(
+                        "open_url", {"url": site_url, "browser": browser_arg}
+                    )
                     if approved and out.get("ok"):
                         return f"Opened {site_url} in {out.get('browser', browser_arg)}, Sir."
                 if self.registry.get("smart_open_web_or_youtube"):
                     approved, out = await self._call(
                         "smart_open_web_or_youtube",
-                        {"mode": "direct_url", "query_or_url": site_url, "browser": browser_arg},
+                        {
+                            "mode": "direct_url",
+                            "query_or_url": site_url,
+                            "browser": browser_arg,
+                        },
                     )
                     if approved and out.get("ok"):
                         return f"Opened {site_url}, Sir."
@@ -392,7 +492,9 @@ class LocalReflexEngine:
         if m_app and self.registry.get("open_application"):
             app_name = m_app.group(1).strip()
             if app_name.lower() in ("google chrome", "chrome", "brave", "edge"):
-                approved, out = await self._call("open_application", {"app_name": app_name})
+                approved, out = await self._call(
+                    "open_application", {"app_name": app_name}
+                )
                 if approved and out.get("ok"):
                     return f"Opened {app_name}, Sir."
             app_words = set(re.findall(r"[a-z0-9]+", app_name.lower()))
@@ -442,10 +544,23 @@ class LocalReflexEngine:
                 and not (app_words & skip_words)
                 and not any(
                     sep in low_app
-                    for sep in (",", ";", " then ", " to ", " with ", " on ", " in ", " at ", " for ", " from ")
+                    for sep in (
+                        ",",
+                        ";",
+                        " then ",
+                        " to ",
+                        " with ",
+                        " on ",
+                        " in ",
+                        " at ",
+                        " for ",
+                        " from ",
+                    )
                 )
             ):
-                approved, out = await self._call("open_application", {"app_name": app_name})
+                approved, out = await self._call(
+                    "open_application", {"app_name": app_name}
+                )
                 if approved and out.get("ok"):
                     return f"Opened {app_name}, Sir."
 

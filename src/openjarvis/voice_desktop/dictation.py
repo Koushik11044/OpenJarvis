@@ -4,36 +4,36 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from difflib import SequenceMatcher
 import logging
-from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any, Callable, Coroutine
 
 import numpy as np
 import pyperclip
 
-from openjarvis.win32_hands.config import VOICE_CACHE_DIR, JarvisConfig
-from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
-from openjarvis.win32_hands.undo_manager import UndoManager
-from openjarvis.win32_hands.memory_store import MemoryStore
-from openjarvis.win32_hands.llm_compat import LLMRouter
-from openjarvis.voice_desktop.stt import STTProvider
-from openjarvis.win32_hands.desktop_agent import (
-    ExternalWindowTracker,
-    focus_and_paste_text,
-    force_focus_hwnd,
-    safe_copy_selection_sync,
-)
 from openjarvis.voice_desktop.audio_utils import (
     adaptive_speech_threshold,
     frame_rms,
     mic_meter_level,
     pcm16_to_wav,
 )
+from openjarvis.voice_desktop.stt import STTProvider
+from openjarvis.win32_hands.bus import EventBus
+from openjarvis.win32_hands.config import VOICE_CACHE_DIR, JarvisConfig
+from openjarvis.win32_hands.desktop_agent import (
+    ExternalWindowTracker,
+    focus_and_paste_text,
+    force_focus_hwnd,
+    safe_copy_selection_sync,
+)
+from openjarvis.win32_hands.llm_compat import LLMRouter
+from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
+from openjarvis.win32_hands.undo_manager import UndoManager
 
 logger = logging.getLogger("jarvis.dictation")
 
@@ -50,8 +50,25 @@ _SNIPPET_PREFIX_RE = re.compile(
     re.I,
 )
 _COMMON_WORDS = {
-    "the", "and", "for", "that", "this", "with", "from", "have", "will", "your",
-    "what", "when", "where", "there", "their", "about", "would", "could", "should",
+    "the",
+    "and",
+    "for",
+    "that",
+    "this",
+    "with",
+    "from",
+    "have",
+    "will",
+    "your",
+    "what",
+    "when",
+    "where",
+    "there",
+    "their",
+    "about",
+    "would",
+    "could",
+    "should",
 }
 
 
@@ -80,18 +97,30 @@ def _apply_self_correction(match: re.Match[str]) -> str:
 
 def detect_app_tone(window_title: str) -> str:
     low = window_title.lower()
-    if any(k in low for k in ("visual studio code", "cursor", "antigravity", "pycharm", "powershell", "terminal", "cmd")):
+    if any(
+        k in low
+        for k in (
+            "visual studio code",
+            "cursor",
+            "antigravity",
+            "pycharm",
+            "powershell",
+            "terminal",
+            "cmd",
+        )
+    ):
         return "code"
     if any(k in low for k in ("whatsapp", "discord", "slack", "teams", "messenger")):
         return "chat"
-    if any(k in low for k in ("gmail", "outlook", "mail", "word", "docs", "notion", "linkedin")):
+    if any(
+        k in low
+        for k in ("gmail", "outlook", "mail", "word", "docs", "notion", "linkedin")
+    ):
         return "email_doc"
     return "general"
 
 
-def match_voice_snippet(
-    spoken_text: str, snippets: list[dict[str, Any]]
-) -> str | None:
+def match_voice_snippet(spoken_text: str, snippets: list[dict[str, Any]]) -> str | None:
     """Match 'insert <trigger>' or exact '<trigger>' against saved voice snippets (<1ms, 0 tokens)."""
     cleaned = re.sub(r"[.!?]+$", "", spoken_text.strip()).strip().lower()
     if not cleaned or not snippets:
@@ -112,7 +141,9 @@ def extract_auto_learned_words(pasted_text: str, edited_text: str) -> list[str]:
     if not p_words or not e_words or abs(len(p_words) - len(e_words)) > 2:
         return []
 
-    matcher = SequenceMatcher(None, [w.lower() for w in p_words], [w.lower() for w in e_words])
+    matcher = SequenceMatcher(
+        None, [w.lower() for w in p_words], [w.lower() for w in e_words]
+    )
     learned: list[str] = []
     replacements = 0
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -120,7 +151,11 @@ def extract_auto_learned_words(pasted_text: str, edited_text: str) -> list[str]:
             for off in range(i2 - i1):
                 old_w = p_words[i1 + off]
                 new_w = e_words[j1 + off]
-                if old_w != new_w and new_w.lower() not in _COMMON_WORDS and len(new_w) >= 3:
+                if (
+                    old_w != new_w
+                    and new_w.lower() not in _COMMON_WORDS
+                    and len(new_w) >= 3
+                ):
                     replacements += 1
                     learned.append(new_w)
         elif tag == "replace" and (i2 - i1) == 1 and (j2 - j1) == 1:
@@ -198,7 +233,11 @@ def _save_wav_to_cache(wav_bytes: bytes) -> str:
     VOICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     path = VOICE_CACHE_DIR / f"voice_{int(time.time() * 1000)}.wav"
     path.write_bytes(wav_bytes)
-    clips = sorted(VOICE_CACHE_DIR.glob("voice_*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+    clips = sorted(
+        VOICE_CACHE_DIR.glob("voice_*.wav"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
     for old in clips[15:]:
         old.unlink(missing_ok=True)
     return str(path)
@@ -217,6 +256,8 @@ class DictationController:
         llm: LLMRouter,
         tracker: ExternalWindowTracker,
         undo_manager: UndoManager | None = None,
+        on_barge_in: Callable[[], Coroutine[Any, Any, Any]] | None = None,
+        mic_release_fn: Callable[[float], Any] | None = None,
     ) -> None:
         self.config = config
         self.bus = bus
@@ -225,6 +266,8 @@ class DictationController:
         self.llm = llm
         self.tracker = tracker
         self.undo_manager = undo_manager
+        self.on_barge_in = on_barge_in
+        self.mic_release_fn = mic_release_fn
         self._recording = False
         self._frames: list[np.ndarray] = []
         self._started_at: float = 0.0
@@ -232,6 +275,8 @@ class DictationController:
         self._target_title: str = ""
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._toggle_lock = asyncio.Lock()
+        self._rewrite_lock = asyncio.Lock()
 
     @property
     def is_recording(self) -> bool:
@@ -252,7 +297,10 @@ class DictationController:
         if not custom_app_rule and len(cleaned.split()) <= 5:
             return cleaned
 
-        if self.llm.active_provider_name() == "unconfigured" or self.config.runtime.offline_mode:
+        if (
+            self.llm.active_provider_name() == "unconfigured"
+            or self.config.runtime.offline_mode
+        ):
             return cleaned
 
         tone = detect_app_tone(window_title)
@@ -288,7 +336,9 @@ class DictationController:
             logger.debug("Dictation LLM polish skipped, using fast heuristic: %s", exc)
             return cleaned
 
-    def _schedule_post_paste_autolearn(self, pasted_text: str, *, target_hwnd: int = 0) -> None:
+    def _schedule_post_paste_autolearn(
+        self, pasted_text: str, *, target_hwnd: int = 0
+    ) -> None:
         if len(pasted_text) < 4 or len(pasted_text) > 600:
             return
 
@@ -306,7 +356,10 @@ class DictationController:
                 return
             # Compare trailing window if field had prior text
             tail = after_val[-len(pasted_text) - 40 :]
-            learned = extract_auto_learned_words(pasted_text, tail if len(after_val) > len(pasted_text) + 30 else after_val)
+            learned = extract_auto_learned_words(
+                pasted_text,
+                tail if len(after_val) > len(pasted_text) + 30 else after_val,
+            )
             for word in learned:
                 self.store.upsert_dictionary_term(word, hint="auto-learned from edit")
                 logger.info("Auto-learned dictionary spelling: %s", word)
@@ -326,7 +379,11 @@ class DictationController:
         raw_text: str | None = None,
     ) -> dict[str, Any]:
         wav_path = await asyncio.to_thread(_save_wav_to_cache, wav_bytes)
-        raw_txt = raw_text if raw_text is not None else await self.stt.transcribe_wav(wav_bytes)
+        raw_txt = (
+            raw_text
+            if raw_text is not None
+            else await self.stt.transcribe_wav(wav_bytes)
+        )
         if not raw_txt.strip():
             return {"ok": False, "reason": "empty_speech", "wav_path": wav_path}
 
@@ -345,7 +402,9 @@ class DictationController:
                 self.tracker.last_hwnd = target_hwnd
                 self.tracker.last_title = target_title
             if self.undo_manager is not None:
-                self.undo_manager.push_window_paste_undo(target_hwnd, target_title, "", self.tracker)
+                self.undo_manager.push_window_paste_undo(
+                    target_hwnd, target_title, "", self.tracker
+                )
             await asyncio.to_thread(
                 focus_and_paste_text,
                 polished,
@@ -360,7 +419,10 @@ class DictationController:
         """Ctrl+Alt+V Failsafe: paste the most recent voice dictation into the currently active window."""
         last = self.store.get_voice_session()
         if not last or not last.get("final_text"):
-            return {"ok": False, "error": "No recent dictation transcript available to paste."}
+            return {
+                "ok": False,
+                "error": "No recent dictation transcript available to paste.",
+            }
         text = str(last["final_text"])
         self.tracker._sample_once()
         res = await asyncio.to_thread(
@@ -382,39 +444,54 @@ class DictationController:
         raw_txt = await self.stt.transcribe_wav(wav_p.read_bytes())
         if not raw_txt.strip():
             return {"ok": False, "error": "Retranscription returned empty text."}
-        polished = await self.polish_dictation_text(raw_txt, str(sess.get("app_title") or ""))
+        polished = await self.polish_dictation_text(
+            raw_txt, str(sess.get("app_title") or "")
+        )
         self.store.update_voice_session_text(session_id, raw_txt, polished)
         try:
             pyperclip.copy(polished)
         except Exception:
             pass
-        return {"ok": True, "session_id": session_id, "final_text": polished, "copied_to_clipboard": True}
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "final_text": polished,
+            "copied_to_clipboard": True,
+        }
 
     async def toggle_dictation(self) -> dict[str, Any]:
-        if self._recording:
-            self._recording = False
-            return {"ok": True, "status": "stopping_and_typing"}
+        async with self._toggle_lock:
+            if self._recording:
+                self._recording = False
+                return {"ok": True, "status": "stopping_and_typing"}
 
-        self.tracker._sample_once()
-        self._target_hwnd = self.tracker.last_hwnd
-        self._target_title = self.tracker.last_title
-        self._frames = []
-        self._started_at = time.monotonic()
-        self._recording = True
-        self._loop = asyncio.get_running_loop()
+            if self.on_barge_in is not None:
+                try:
+                    await self.on_barge_in()
+                except Exception:
+                    pass
+            self.tracker._sample_once()
+            self._target_hwnd = self.tracker.last_hwnd
+            self._target_title = self.tracker.last_title
+            self._frames = []
+            self._started_at = time.monotonic()
+            self._recording = True
+            self._loop = asyncio.get_running_loop()
 
-        await self.bus.set_status(
-            "dictating",
-            f"Dictating into {self._target_title[:36] or 'active app'}...",
-            dnd=self.config.runtime.dnd_enabled,
-            tts=self.config.runtime.tts_enabled,
-            wake_word=self.config.runtime.wake_word_enabled,
-        )
-        self._thread = threading.Thread(
-            target=self._record_worker, daemon=True, name="jarvis-wispr-dictation"
-        )
-        self._thread.start()
-        return {"ok": True, "status": "dictating", "target": self._target_title}
+            await self.bus.set_status(
+                "dictating",
+                f"Dictating into {self._target_title[:36] or 'active app'}...",
+                dnd=self.config.runtime.dnd_enabled,
+                tts=self.config.runtime.tts_enabled,
+                wake_word=self.config.runtime.wake_word_enabled,
+            )
+            self._thread = threading.Thread(
+                target=self._record_worker,
+                daemon=True,
+                name="jarvis-wispr-dictation",
+            )
+            self._thread.start()
+            return {"ok": True, "status": "dictating", "target": self._target_title}
 
     def _record_worker(self) -> None:
         import sounddevice as sd
@@ -429,6 +506,14 @@ class DictationController:
         target_title = self._target_title
 
         try:
+            try:
+                from openjarvis.voice_desktop.sherpa_runtime import reset_silero_vad
+
+                reset_silero_vad()
+            except Exception:
+                pass
+            if self.mic_release_fn is not None:
+                self.mic_release_fn(0.4)
             with sd.InputStream(
                 samplerate=sample_rate,
                 channels=1,
@@ -450,12 +535,30 @@ class DictationController:
                             ),
                             self._loop,
                         )
-                    if rms >= adaptive_speech_threshold(noise_floor):
+                    try:
+                        from openjarvis.voice_desktop.sherpa_runtime import (
+                            is_speech_silero,
+                        )
+
+                        silero_speech = is_speech_silero(
+                            chunk.astype(np.float32) / 32768.0
+                        )
+                    except Exception:
+                        silero_speech = None
+                    thresh = adaptive_speech_threshold(noise_floor)
+                    if silero_speech is True:
+                        is_voiced = rms >= max(14.0, noise_floor * 1.15)
+                    elif silero_speech is False:
+                        is_voiced = rms >= (thresh * 1.7)
+                    else:
+                        is_voiced = rms >= thresh
+
+                    if is_voiced:
                         heard_speech = True
                         silent_blocks = 0
                     elif heard_speech:
                         silent_blocks += 1
-                        if silent_blocks >= 18:
+                        if silent_blocks >= 32:
                             break
                     else:
                         if rms >= 5.0:
@@ -463,6 +566,12 @@ class DictationController:
         except Exception as exc:
             logger.warning("Dictation mic stream error: %s", exc)
         finally:
+            try:
+                from openjarvis.voice_desktop.sherpa_runtime import reset_silero_vad
+
+                reset_silero_vad()
+            except Exception:
+                pass
             self._recording = False
             dur = max(0.2, time.monotonic() - self._started_at)
             if self._loop and not self._loop.is_closed():
@@ -519,8 +628,15 @@ class DictationController:
             )
 
     async def rewrite_active_selection(
-        self, instruction: str = "Polish grammar, clarity, and flow while preserving exact intent."
+        self,
+        instruction: str = (
+            "Polish grammar, clarity, and flow while preserving exact intent."
+        ),
     ) -> dict[str, Any]:
+        async with self._rewrite_lock:
+            return await self._rewrite_active_selection_impl(instruction)
+
+    async def _rewrite_active_selection_impl(self, instruction: str) -> dict[str, Any]:
         self.tracker._sample_once()
         target_hwnd = self.tracker.last_hwnd
         target_title = self.tracker.last_title
@@ -570,7 +686,9 @@ class DictationController:
                 return {"ok": False, "reason": "empty_rewrite"}
 
             if self.undo_manager is not None:
-                self.undo_manager.push_window_paste_undo(target_hwnd, target_title, selected, self.tracker)
+                self.undo_manager.push_window_paste_undo(
+                    target_hwnd, target_title, selected, self.tracker
+                )
 
             if target_hwnd:
                 self.tracker.last_hwnd = target_hwnd
@@ -584,7 +702,11 @@ class DictationController:
                 prev_clipboard=prev_clip,
             )
             pasted_ok = True
-            return {"ok": True, "original_chars": len(selected), "rewritten_chars": len(rewritten)}
+            return {
+                "ok": True,
+                "original_chars": len(selected),
+                "rewritten_chars": len(rewritten),
+            }
         finally:
             if not pasted_ok and prev_clip:
                 try:
@@ -613,8 +735,14 @@ def register_dictation_tools(registry: ToolRegistry, store: MemoryStore) -> None
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["add", "remove", "list"]},
-                "term": {"type": "string", "description": "Exact preferred spelling (e.g. 'Veera Soora', 'FastAPI')."},
-                "hint": {"type": "string", "description": "Optional pronunciation or category note."},
+                "term": {
+                    "type": "string",
+                    "description": "Exact preferred spelling (e.g. 'Veera Soora', 'FastAPI').",
+                },
+                "hint": {
+                    "type": "string",
+                    "description": "Optional pronunciation or category note.",
+                },
             },
             "required": ["action"],
         },
@@ -627,7 +755,11 @@ def register_dictation_tools(registry: ToolRegistry, store: MemoryStore) -> None
             if not term.strip():
                 return {"ok": False, "error": "term is required."}
             store.upsert_dictionary_term(term, hint)
-            return {"ok": True, "added": term.strip(), "total": len(store.list_dictionary_terms())}
+            return {
+                "ok": True,
+                "added": term.strip(),
+                "total": len(store.list_dictionary_terms()),
+            }
         if action == "remove":
             return {"ok": store.remove_dictionary_term(term), "removed": term.strip()}
         terms = store.list_dictionary_terms()
@@ -643,8 +775,14 @@ def register_dictation_tools(registry: ToolRegistry, store: MemoryStore) -> None
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["set", "remove", "list"]},
-                "app_pattern": {"type": "string", "description": "App or site name substring (e.g. 'WhatsApp', 'Gmail', 'Code')."},
-                "style_rule": {"type": "string", "description": "Formatting/tone instruction for that app."},
+                "app_pattern": {
+                    "type": "string",
+                    "description": "App or site name substring (e.g. 'WhatsApp', 'Gmail', 'Code').",
+                },
+                "style_rule": {
+                    "type": "string",
+                    "description": "Formatting/tone instruction for that app.",
+                },
             },
             "required": ["action"],
         },
@@ -655,11 +793,21 @@ def register_dictation_tools(registry: ToolRegistry, store: MemoryStore) -> None
     ) -> dict[str, Any]:
         if action in ("set", "add"):
             if not app_pattern.strip() or not style_rule.strip():
-                return {"ok": False, "error": "Both app_pattern and style_rule are required."}
+                return {
+                    "ok": False,
+                    "error": "Both app_pattern and style_rule are required.",
+                }
             store.upsert_writing_context(app_pattern, style_rule)
-            return {"ok": True, "app_pattern": app_pattern.strip(), "style_rule": style_rule.strip()}
+            return {
+                "ok": True,
+                "app_pattern": app_pattern.strip(),
+                "style_rule": style_rule.strip(),
+            }
         if action == "remove":
-            return {"ok": store.remove_writing_context(app_pattern), "removed": app_pattern.strip()}
+            return {
+                "ok": store.remove_writing_context(app_pattern),
+                "removed": app_pattern.strip(),
+            }
         items = store.list_writing_contexts()
         return {"count": len(items), "writing_contexts": items}
 
@@ -673,8 +821,14 @@ def register_dictation_tools(registry: ToolRegistry, store: MemoryStore) -> None
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["set", "add", "remove", "list"]},
-                "trigger_phrase": {"type": "string", "description": "Spoken trigger phrase (e.g. 'my github', 'email signoff')."},
-                "expansion_text": {"type": "string", "description": "Full text pasted instantly when triggered."},
+                "trigger_phrase": {
+                    "type": "string",
+                    "description": "Spoken trigger phrase (e.g. 'my github', 'email signoff').",
+                },
+                "expansion_text": {
+                    "type": "string",
+                    "description": "Full text pasted instantly when triggered.",
+                },
             },
             "required": ["action"],
         },
@@ -685,10 +839,20 @@ def register_dictation_tools(registry: ToolRegistry, store: MemoryStore) -> None
     ) -> dict[str, Any]:
         if action in ("set", "add"):
             if not trigger_phrase.strip() or not expansion_text:
-                return {"ok": False, "error": "Both trigger_phrase and expansion_text are required."}
+                return {
+                    "ok": False,
+                    "error": "Both trigger_phrase and expansion_text are required.",
+                }
             store.upsert_voice_snippet(trigger_phrase, expansion_text)
-            return {"ok": True, "trigger_phrase": trigger_phrase.strip(), "chars": len(expansion_text)}
+            return {
+                "ok": True,
+                "trigger_phrase": trigger_phrase.strip(),
+                "chars": len(expansion_text),
+            }
         if action == "remove":
-            return {"ok": store.remove_voice_snippet(trigger_phrase), "removed": trigger_phrase.strip()}
+            return {
+                "ok": store.remove_voice_snippet(trigger_phrase),
+                "removed": trigger_phrase.strip(),
+            }
         snips = store.list_voice_snippets()
         return {"count": len(snips), "snippets": snips}

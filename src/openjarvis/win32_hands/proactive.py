@@ -8,11 +8,11 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import psutil
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-from openjarvis.win32_hands.config import GOOGLE_TOKEN_PATH, JarvisConfig
 from openjarvis.agents.guarded_desktop import JarvisOrchestrator
+from openjarvis.win32_hands.config import GOOGLE_TOKEN_PATH, JarvisConfig
 from openjarvis.win32_hands.memory_store import MemoryStore
 from openjarvis.win32_hands.productivity import (
     fetch_upcoming_calendar_events_sync,
@@ -41,7 +41,9 @@ class ProactiveDaemon:
         self._next_timer_sync_ts = 0.0
 
     def start(self) -> None:
-        self._scheduler.add_job(self._check_timers, "interval", seconds=2, id="timers_tick")
+        self._scheduler.add_job(
+            self._check_timers, "interval", seconds=2, id="timers_tick"
+        )
         self._scheduler.add_job(
             self._check_calendar_and_briefing,
             "interval",
@@ -69,7 +71,9 @@ class ProactiveDaemon:
             store_ver != self._cached_timer_ver
             or (now_mono - self._next_timer_sync_ts) >= 10.0
         )
-        if not needs_sync and (self._next_timer_due is None or now_iso < self._next_timer_due):
+        if not needs_sync and (
+            self._next_timer_due is None or now_iso < self._next_timer_due
+        ):
             return
 
         due = self.store.get_due_timers(now_iso)
@@ -131,7 +135,12 @@ class ProactiveDaemon:
                 if r.get("subject_filter"):
                     clauses.append(f"subject:{r['subject_filter']}")
                 q = " ".join(clauses)
-                res = svc.users().messages().list(userId="me", q=q, maxResults=1).execute()
+                res = (
+                    svc.users()
+                    .messages()
+                    .list(userId="me", q=q, maxResults=1)
+                    .execute()
+                )
                 msgs = res.get("messages", [])
                 if not msgs:
                     continue
@@ -142,10 +151,18 @@ class ProactiveDaemon:
                 meta = (
                     svc.users()
                     .messages()
-                    .get(userId="me", id=mid, format="metadata", metadataHeaders=["Subject", "From"])
+                    .get(
+                        userId="me",
+                        id=mid,
+                        format="metadata",
+                        metadataHeaders=["Subject", "From"],
+                    )
                     .execute()
                 )
-                hdrs = {h["name"].lower(): h["value"] for h in meta.get("payload", {}).get("headers", [])}
+                hdrs = {
+                    h["name"].lower(): h["value"]
+                    for h in meta.get("payload", {}).get("headers", [])
+                }
                 subj = hdrs.get("subject", "(No subject)")
                 sender = hdrs.get("from", "Unknown sender")
                 seen_ids.append(mid)
@@ -200,16 +217,19 @@ class ProactiveDaemon:
             if days_rule == "weekends" and weekday_idx < 5:
                 continue
             self.store.mark_scheduled_job_ran(job["id"], today_str)
-            asyncio.create_task(
+            task = asyncio.create_task(
                 self.orchestrator.handle_user_input(
                     job["command_text"],
                     channel="scheduler",
                     speak_reply=not self.config.runtime.dnd_enabled,
                 )
             )
+            self._scheduled_tasks = getattr(self, "_scheduled_tasks", set())
+            self._scheduled_tasks.add(task)
+            task.add_done_callback(lambda t: self._scheduled_tasks.discard(t))
 
         if (
-            now_local.hour >= self.config.morning_briefing_hour
+            self.config.morning_briefing_hour <= now_local.hour < 18
             and self.store.get_kv("last_briefing_date") != today_str
         ):
             self.store.set_kv("last_briefing_date", today_str)
@@ -229,19 +249,27 @@ class ProactiveDaemon:
         timers = self.store.get_active_timers()
         events = await asyncio.to_thread(fetch_upcoming_calendar_events_sync, 720)
 
-        parts = [f"{greeting}, Sir. It is {now_local.strftime('%I:%M %p on %A, %B %d')}."]
+        parts = [
+            f"{greeting}, Sir. It is {now_local.strftime('%I:%M %p on %A, %B %d')}."
+        ]
         if todos:
             top = ", ".join(t["task"] for t in todos[:3])
-            parts.append(f"You have {len(todos)} open task{'s' if len(todos) != 1 else ''}, led by: {top}.")
+            parts.append(
+                f"You have {len(todos)} open task{'s' if len(todos) != 1 else ''}, led by: {top}."
+            )
         else:
             parts.append("Your to-do list is currently clear.")
 
         if events:
             next_ev = events[0].get("summary", "an event")
-            parts.append(f"You have {len(events)} calendar event{'s' if len(events) != 1 else ''} coming up, starting with {next_ev}.")
+            parts.append(
+                f"You have {len(events)} calendar event{'s' if len(events) != 1 else ''} coming up, starting with {next_ev}."
+            )
 
         if timers:
-            parts.append(f"There {'is' if len(timers) == 1 else 'are'} {len(timers)} active timer{'s' if len(timers) != 1 else ''}.")
+            parts.append(
+                f"There {'is' if len(timers) == 1 else 'are'} {len(timers)} active timer{'s' if len(timers) != 1 else ''}."
+            )
 
         summary = " ".join(parts)
         await self.orchestrator.announce_proactive(

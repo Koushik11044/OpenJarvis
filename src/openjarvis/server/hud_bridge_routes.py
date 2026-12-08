@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 import mss
 import psutil
 import pyperclip
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from PIL import Image
 from pydantic import BaseModel
 
@@ -77,11 +77,14 @@ def _is_allowed_ws_origin(ws: WebSocket, *, extension_only: bool = False) -> boo
     parsed = urlparse(origin)
     scheme = (parsed.scheme or "").lower()
     if scheme == "chrome-extension":
+        allowed_id = os.environ.get("CHROME_EXTENSION_ID", "").strip()
+        if allowed_id:
+            return parsed.netloc == allowed_id
         return bool(parsed.netloc)
     if extension_only:
         return False
     if scheme == "file":
-        return True
+        return parsed.netloc in ("", "localhost")
     host = (parsed.hostname or "").lower()
     return scheme in ("http", "https", "tauri") and host in _ALLOWED_WS_HOSTS
 
@@ -142,7 +145,9 @@ class RuntimePatch(BaseModel):
 
 
 class RewritePayload(BaseModel):
-    instruction: str = "Polish grammar, clarity, and flow while preserving exact intent."
+    instruction: str = (
+        "Polish grammar, clarity, and flow while preserving exact intent."
+    )
 
 
 class SettingsUpdate(BaseModel):
@@ -208,17 +213,30 @@ def _unpack_attachments(req: ChatRequest) -> tuple[bytes | None, str, str]:
     if req.image_base64:
         raw_b64 = req.image_base64.split(",", 1)[-1]
         if len(raw_b64) > _MAX_UPLOAD_B64_CHARS:
-            raise ValueError(f"Image attachment exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+            raise ValueError(
+                f"Image attachment exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+            )
         img_bytes = base64.b64decode(raw_b64)
+        if len(img_bytes) > _MAX_UPLOAD_BYTES:
+            raise ValueError(
+                f"Image attachment exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+            )
 
     if req.file_name and req.file_base64:
-        safe_name = _SAFE_UPLOAD_RE.sub("_", Path(req.file_name).name).lstrip("._") or "upload.bin"
+        safe_name = (
+            _SAFE_UPLOAD_RE.sub("_", Path(req.file_name).name).lstrip("._")
+            or "upload.bin"
+        )
         raw_b64_file = req.file_base64.split(",", 1)[-1]
         if len(raw_b64_file) > _MAX_UPLOAD_B64_CHARS:
-            raise ValueError(f"Attachment '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+            raise ValueError(
+                f"Attachment '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+            )
         raw_file = base64.b64decode(raw_b64_file)
         if len(raw_file) > _MAX_UPLOAD_BYTES:
-            raise ValueError(f"Attachment '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit")
+            raise ValueError(
+                f"Attachment '{safe_name}' exceeds {_MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+            )
         UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
         uploads_root = UPLOADS_DIR.resolve()
         dest = (uploads_root / safe_name).resolve()
@@ -252,7 +270,9 @@ def create_hud_bridge_router() -> APIRouter:
         }
 
     @router.get("/api/telemetry")
-    async def get_telemetry(request: Request, probe_ollama: bool = False) -> dict[str, Any]:
+    async def get_telemetry(
+        request: Request, probe_ollama: bool = False
+    ) -> dict[str, Any]:
         st = request.app.state
         cfg = st.desktop_config
         vm = psutil.virtual_memory()
@@ -354,14 +374,18 @@ def create_hud_bridge_router() -> APIRouter:
 
     @router.get("/api/messages")
     async def list_recent_messages(request: Request, limit: int = 30) -> dict[str, Any]:
-        msgs = request.app.state.store.get_recent_messages(limit=max(1, min(100, int(limit))))
+        msgs = request.app.state.store.get_recent_messages(
+            limit=max(1, min(100, int(limit)))
+        )
         return {"messages": msgs}
 
     @router.post("/api/chat")
     async def chat_async(req: ChatRequest, request: Request) -> dict[str, Any]:
         st = request.app.state
         try:
-            img_bytes, img_mime, att_ctx = await asyncio.to_thread(_unpack_attachments, req)
+            img_bytes, img_mime, att_ctx = await asyncio.to_thread(
+                _unpack_attachments, req
+            )
         except Exception as exc:
             return {"queued": False, "error": str(exc)}
         prompt = req.text
@@ -383,7 +407,12 @@ def create_hud_bridge_router() -> APIRouter:
     @router.post("/api/chat/sync")
     async def chat_sync(req: ChatRequest, request: Request) -> dict[str, Any]:
         st = request.app.state
-        img_bytes, img_mime, att_ctx = await asyncio.to_thread(_unpack_attachments, req)
+        try:
+            img_bytes, img_mime, att_ctx = await asyncio.to_thread(
+                _unpack_attachments, req
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         reply = await st.orchestrator.handle_user_input(
             req.text,
             channel=req.channel,
@@ -395,7 +424,9 @@ def create_hud_bridge_router() -> APIRouter:
         return {"reply": reply}
 
     @router.post("/api/approve")
-    async def approve_action(payload: ApprovalPayload, request: Request) -> dict[str, Any]:
+    async def approve_action(
+        payload: ApprovalPayload, request: Request
+    ) -> dict[str, Any]:
         resolved = await request.app.state.orchestrator.gate.resolve(
             payload.approval_id, payload.approved
         )
@@ -438,7 +469,9 @@ def create_hud_bridge_router() -> APIRouter:
     async def retranscribe_voice_session(
         payload: RetranscribePayload, request: Request
     ) -> dict[str, Any]:
-        return await request.app.state.dictation.retranscribe_session(int(payload.session_id))
+        return await request.app.state.dictation.retranscribe_session(
+            int(payload.session_id)
+        )
 
     @router.post("/api/live/toggle")
     async def toggle_gemini_live_copilot(request: Request) -> dict[str, Any]:
@@ -449,11 +482,21 @@ def create_hud_bridge_router() -> APIRouter:
         payload: LassoVisionPayload, request: Request
     ) -> dict[str, Any]:
         st = request.app.state
-        w = max(20, int(payload.width))
-        h = max(20, int(payload.height))
+        w = max(20, min(7680, int(payload.width)))
+        h = max(20, min(4320, int(payload.height)))
         if payload.image_base64:
-            png_bytes = base64.b64decode(payload.image_base64.split(",", 1)[-1])
+            raw_b64 = payload.image_base64.split(",", 1)[-1]
+            if len(raw_b64) > _MAX_UPLOAD_B64_CHARS:
+                raise HTTPException(
+                    status_code=400, detail="Lasso image exceeds size limit."
+                )
+            png_bytes = base64.b64decode(raw_b64)
+            if len(png_bytes) > _MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=400, detail="Lasso image exceeds size limit."
+                )
         else:
+
             def _grab_region() -> bytes:
                 with mss.MSS() as sct:
                     raw = sct.grab(
@@ -496,7 +539,10 @@ def create_hud_bridge_router() -> APIRouter:
             if payload is not None
             else "Polish grammar, clarity, and flow while preserving exact intent."
         )
-        _spawn_bg(request.app.state, request.app.state.dictation.rewrite_active_selection(instr))
+        _spawn_bg(
+            request.app.state,
+            request.app.state.dictation.rewrite_active_selection(instr),
+        )
         return {"ok": True, "queued": True}
 
     @router.post("/api/copilot/selection")
@@ -542,7 +588,12 @@ def create_hud_bridge_router() -> APIRouter:
             cfg.runtime.edge_halo_enabled = patch.edge_halo_enabled
         if patch.ui_sound_enabled is not None:
             cfg.runtime.ui_sound_enabled = patch.ui_sound_enabled
-        if patch.hud_theme is not None and patch.hud_theme in ("cyber", "cyan", "friday", "stealth"):
+        if patch.hud_theme is not None and patch.hud_theme in (
+            "cyber",
+            "cyan",
+            "friday",
+            "stealth",
+        ):
             cfg.runtime.hud_theme = patch.hud_theme
         if patch.hold_key_enabled is not None:
             cfg.runtime.hold_key_enabled = patch.hold_key_enabled
@@ -556,10 +607,16 @@ def create_hud_bridge_router() -> APIRouter:
             cfg.runtime.obsidian_vault_path = patch.obsidian_vault_path.strip()
         if patch.agent_mode is not None and hasattr(st.orchestrator, "set_agent_mode"):
             st.orchestrator.set_agent_mode(patch.agent_mode)
-        if patch.tts_provider is not None and patch.tts_provider.lower() in ("winrt", "edge", "sherpa"):
+        if patch.tts_provider is not None and patch.tts_provider.lower() in (
+            "winrt",
+            "edge",
+            "sherpa",
+        ):
             cfg.tts_provider = patch.tts_provider.lower()
+        llm_changed = False
         if patch.llm_provider is not None and patch.llm_provider.lower() in (
             "litellm",
+            "free_llm",
             "groq",
             "gemini",
             "ollama",
@@ -567,36 +624,77 @@ def create_hud_bridge_router() -> APIRouter:
             "hybrid",
             "openai",
             "openrouter",
+            "cerebras",
+            "nvidia",
             "auto",
         ):
             cfg.llm_provider = patch.llm_provider.lower()
             cfg.runtime.offline_mode = cfg.llm_provider in ("ollama", "local")
+            llm_changed = True
         if patch.offline_mode is not None:
             cfg.runtime.offline_mode = bool(patch.offline_mode)
             if patch.offline_mode:
                 if cfg.llm_provider not in ("ollama", "local"):
                     cfg.llm_provider = "ollama"
+                    llm_changed = True
             elif cfg.llm_provider in ("ollama", "local"):
                 cfg.llm_provider = "groq"
+                llm_changed = True
         if patch.ollama_model is not None and patch.ollama_model.strip():
             cfg.ollama_model = patch.ollama_model.strip()
+            llm_changed = True
 
         env_persist: dict[str, str] = {}
         if patch.tts_enabled is not None:
             env_persist["TTS_ENABLED"] = "true" if cfg.runtime.tts_enabled else "false"
         if patch.wake_word_enabled is not None:
-            env_persist["WAKE_WORD_ENABLED"] = "true" if cfg.runtime.wake_word_enabled else "false"
+            env_persist["WAKE_WORD_ENABLED"] = (
+                "true" if cfg.runtime.wake_word_enabled else "false"
+            )
         if patch.hud_theme is not None:
             env_persist["HUD_THEME"] = cfg.runtime.hud_theme
         if patch.ambient_autohide is not None:
-            env_persist["AMBIENT_AUTOHIDE"] = "true" if cfg.runtime.ambient_autohide else "false"
+            env_persist["AMBIENT_AUTOHIDE"] = (
+                "true" if cfg.runtime.ambient_autohide else "false"
+            )
         if patch.ambient_sleep_seconds is not None:
-            env_persist["AMBIENT_SLEEP_SECONDS"] = f"{cfg.runtime.ambient_sleep_seconds:.1f}"
+            env_persist["AMBIENT_SLEEP_SECONDS"] = (
+                f"{cfg.runtime.ambient_sleep_seconds:.1f}"
+            )
+        if patch.llm_provider is not None or patch.offline_mode is not None:
+            env_persist["LLM_PROVIDER"] = cfg.llm_provider
+            os.environ["LLM_PROVIDER"] = cfg.llm_provider
+        if patch.ollama_model is not None and patch.ollama_model.strip():
+            env_persist["OLLAMA_MODEL"] = cfg.ollama_model
+            os.environ["OLLAMA_MODEL"] = cfg.ollama_model
+        if patch.tts_provider is not None:
+            env_persist["TTS_PROVIDER"] = cfg.tts_provider
+            os.environ["TTS_PROVIDER"] = cfg.tts_provider
+        if patch.agent_mode is not None:
+            env_persist["AGENT_MODE"] = getattr(
+                st.orchestrator, "agent_mode", cfg.agent_mode
+            )
+            os.environ["AGENT_MODE"] = env_persist["AGENT_MODE"]
+
+        saved_provider = cfg.llm_provider
+        saved_ollama = cfg.ollama_model
+        saved_offline = cfg.runtime.offline_mode
         if env_persist and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 cfg.save_env_updates(env_persist)
             except Exception:
                 pass
+        cfg.llm_provider = saved_provider
+        cfg.ollama_model = saved_ollama
+        cfg.runtime.offline_mode = saved_offline
+
+        if llm_changed:
+            for eng in (
+                getattr(st, "oj_engine", None),
+                getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
+            ):
+                if eng is not None and hasattr(eng, "reload_from_env"):
+                    eng.reload_from_env()
 
         await st.bus.set_status(
             st.bus.state,
@@ -627,7 +725,9 @@ def create_hud_bridge_router() -> APIRouter:
         }
 
     @router.post("/api/timers/cancel")
-    async def cancel_timer_api(payload: TimerCancelPayload, request: Request) -> dict[str, Any]:
+    async def cancel_timer_api(
+        payload: TimerCancelPayload, request: Request
+    ) -> dict[str, Any]:
         st = request.app.state
         ok = st.store.cancel_timer(int(payload.timer_id))
         active = st.store.get_active_timers()
@@ -635,7 +735,9 @@ def create_hud_bridge_router() -> APIRouter:
         return {"ok": ok, "active_timers": active}
 
     @router.post("/api/timers/snooze")
-    async def snooze_timer_api(payload: TimerSnoozePayload, request: Request) -> dict[str, Any]:
+    async def snooze_timer_api(
+        payload: TimerSnoozePayload, request: Request
+    ) -> dict[str, Any]:
         st = request.app.state
         snoozed = st.store.snooze_timer(
             payload.timer_id,
@@ -646,7 +748,9 @@ def create_hud_bridge_router() -> APIRouter:
         return {"ok": snoozed is not None, "snoozed": snoozed, "active_timers": active}
 
     @router.post("/api/media/quick")
-    async def media_quick_api(payload: MediaQuickPayload, request: Request) -> dict[str, Any]:
+    async def media_quick_api(
+        payload: MediaQuickPayload, request: Request
+    ) -> dict[str, Any]:
         st = request.app.state
         act = payload.action.strip().lower()
         if act == "close_tab":
@@ -654,7 +758,10 @@ def create_hud_bridge_router() -> APIRouter:
             if chrome_tool:
                 res = await st.orchestrator.gate.execute(
                     chrome_tool,
-                    {"action": "close_tab", "tab_query": payload.tab_query or "YouTube"},
+                    {
+                        "action": "close_tab",
+                        "tab_query": payload.tab_query or "YouTube",
+                    },
                 )
                 return {"ok": True, "result": res.output}
             return {"ok": False, "error": "chrome_tabs_and_page unavailable"}
@@ -701,7 +808,9 @@ def create_hud_bridge_router() -> APIRouter:
         return {"ok": True, "action": "open", "path": str(resolved)}
 
     @router.post("/api/chrome/link-helper")
-    async def chrome_link_helper(payload: ChromeLinkPayload, request: Request) -> dict[str, Any]:
+    async def chrome_link_helper(
+        payload: ChromeLinkPayload, request: Request
+    ) -> dict[str, Any]:
         st = request.app.state
         ext_dir = str((ROOT_DIR / "chrome-extension").resolve())
         try:
@@ -731,6 +840,11 @@ def create_hud_bridge_router() -> APIRouter:
             "default_browser": cfg.default_browser,
             "gemini_model": cfg.gemini_model,
             "groq_model": cfg.groq_model,
+            "openai_model": cfg.openai_model,
+            "cerebras_model": cfg.cerebras_model,
+            "nvidia_model": cfg.nvidia_model,
+            "free_llm_base_url": cfg.free_llm_base_url,
+            "ollama_base_url": cfg.ollama_base_url,
             "ollama_model": cfg.ollama_model,
             "local_llm_base_url": cfg.local_llm_base_url,
             "local_llm_model": cfg.local_llm_model,
@@ -753,7 +867,13 @@ def create_hud_bridge_router() -> APIRouter:
             "has_groq_key": bool(cfg.groq_api_key),
             "has_openai_key": bool(cfg.openai_api_key),
             "has_openrouter_key": bool(cfg.openrouter_api_key),
+            "has_cerebras_key": bool(cfg.cerebras_api_key),
+            "has_nvidia_key": bool(cfg.nvidia_api_key),
             "has_local_llm_key": bool(cfg.local_llm_api_key),
+            "has_bridge_token": bool(os.environ.get("CHROME_BRIDGE_TOKEN", "").strip()),
+            "api_token_required": bool(
+                os.environ.get("OPENJARVIS_API_KEY", "").strip()
+            ),
             "windows_startup_enabled": cfg.is_windows_startup_enabled,
             "wake_chime_enabled": cfg.runtime.wake_chime_enabled,
             "morning_briefing_hour": cfg.morning_briefing_hour,
@@ -761,7 +881,9 @@ def create_hud_bridge_router() -> APIRouter:
         }
 
     @router.post("/api/settings")
-    async def save_settings(payload: SettingsUpdate, request: Request) -> dict[str, Any]:
+    async def save_settings(
+        payload: SettingsUpdate, request: Request
+    ) -> dict[str, Any]:
         st = request.app.state
         cfg = st.desktop_config
         if payload.updates:
@@ -775,7 +897,9 @@ def create_hud_bridge_router() -> APIRouter:
                 )
             if "HUD_OPACITY" in payload.updates:
                 try:
-                    cfg.runtime.hud_opacity = max(70, min(100, int(payload.updates["HUD_OPACITY"])))
+                    cfg.runtime.hud_opacity = max(
+                        70, min(100, int(payload.updates["HUD_OPACITY"]))
+                    )
                 except ValueError:
                     pass
             if "EDGE_HALO_ENABLED" in payload.updates:
@@ -809,7 +933,9 @@ def create_hud_bridge_router() -> APIRouter:
                 cfg.runtime.obsidian_vault_path = str(
                     payload.updates["OBSIDIAN_VAULT_PATH"]
                 ).strip()
-            if "AGENT_MODE" in payload.updates and hasattr(st.orchestrator, "set_agent_mode"):
+            if "AGENT_MODE" in payload.updates and hasattr(
+                st.orchestrator, "set_agent_mode"
+            ):
                 st.orchestrator.set_agent_mode(str(payload.updates["AGENT_MODE"]))
             cfg.save_env_updates(payload.updates)
             cfg.runtime.offline_mode = cfg.llm_provider in ("ollama", "local")
@@ -859,14 +985,20 @@ def create_hud_bridge_router() -> APIRouter:
         st = request.app.state
         all_tools = st.registry.all_tools()
         oj_tools = sum(1 for t in all_tools if t.description.startswith("[OpenJarvis]"))
-        skill_md_tools = sum(1 for t in all_tools if t.description.startswith("[Skill.md]"))
+        skill_md_tools = sum(
+            1 for t in all_tools if t.description.startswith("[Skill.md]")
+        )
         mcp_tools = sum(1 for t in all_tools if t.description.startswith("[MCP:"))
         v8_tools = len(all_tools) - oj_tools - skill_md_tools - mcp_tools
 
         eco = (
             st.store.get_ecosystem_summary()
             if hasattr(st.store, "get_ecosystem_summary")
-            else {"openjarvis_rust": RUST_AVAILABLE, "knowledge_chunks": 0, "pending_approvals": []}
+            else {
+                "openjarvis_rust": RUST_AVAILABLE,
+                "knowledge_chunks": 0,
+                "pending_approvals": [],
+            }
         )
 
         recent_traces: list[dict[str, Any]] = []
@@ -893,7 +1025,11 @@ def create_hud_bridge_router() -> APIRouter:
         ollama_st = (
             await asyncio.to_thread(st.orchestrator.llm.ollama_status, force=True)
             if hasattr(st.orchestrator.llm, "ollama_status")
-            else {"online": False, "models": [], "active_model": st.desktop_config.ollama_model}
+            else {
+                "online": False,
+                "models": [],
+                "active_model": st.desktop_config.ollama_model,
+            }
         )
 
         return {
@@ -915,7 +1051,9 @@ def create_hud_bridge_router() -> APIRouter:
         }
 
     @router.post("/api/openjarvis/agent-mode")
-    async def switch_agent_mode(payload: AgentModePayload, request: Request) -> dict[str, Any]:
+    async def switch_agent_mode(
+        payload: AgentModePayload, request: Request
+    ) -> dict[str, Any]:
         st = request.app.state
         res = st.orchestrator.set_agent_mode(payload.agent_mode)
         await st.bus.emit(
@@ -923,7 +1061,10 @@ def create_hud_bridge_router() -> APIRouter:
             event="agent_mode_changed",
             agent_mode=getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
         )
-        return {**res, "available_agents": sorted(set(AgentRegistry.keys()) | {"universal_os"})}
+        return {
+            **res,
+            "available_agents": sorted(set(AgentRegistry.keys()) | {"universal_os"}),
+        }
 
     @router.post("/api/openjarvis/connectors/sync")
     async def sync_connectors_api(
@@ -939,7 +1080,11 @@ def create_hud_bridge_router() -> APIRouter:
         )
         synced = await asyncio.to_thread(st.store.sync_connectors, vault or "")
         eco = st.store.get_ecosystem_summary()
-        return {"ok": True, "synced": synced, "knowledge_chunks": eco.get("knowledge_chunks", 0)}
+        return {
+            "ok": True,
+            "synced": synced,
+            "knowledge_chunks": eco.get("knowledge_chunks", 0),
+        }
 
     @router.post("/api/openjarvis/approvals/decide")
     async def decide_openjarvis_approval(
@@ -960,7 +1105,17 @@ def create_hud_bridge_router() -> APIRouter:
                 "always_approve" if payload.approved else "always_deny",
                 approved=payload.approved,
             )
-        return {"ok": True, "action_id": payload.action_id, "status": new_status}
+        gate_resolved = None
+        if hasattr(st, "orchestrator") and hasattr(st.orchestrator, "gate"):
+            gate_resolved = await st.orchestrator.gate.resolve(
+                payload.action_id, payload.approved
+            )
+        return {
+            "ok": True,
+            "action_id": payload.action_id,
+            "status": new_status,
+            "gate_resolved": gate_resolved is not None,
+        }
 
     @router.post("/api/openjarvis/learning/run")
     async def run_learning_cycle(request: Request) -> dict[str, Any]:
@@ -976,14 +1131,18 @@ def create_hud_bridge_router() -> APIRouter:
             from openjarvis.core.paths import get_config_dir
             from openjarvis.learning.learning_orchestrator import LearningOrchestrator
 
-            lo = LearningOrchestrator(trace_store=ts, config_dir=get_config_dir() / "agents")
+            lo = LearningOrchestrator(
+                trace_store=ts, config_dir=get_config_dir() / "agents"
+            )
             result = await asyncio.to_thread(lo.run)
             return {"ok": True, **result}
         except Exception as exc:
             return {"ok": False, "status": "error", "error": str(exc)}
 
     @router.get("/api/openjarvis/traces")
-    async def list_openjarvis_traces(request: Request, limit: int = 15) -> dict[str, Any]:
+    async def list_openjarvis_traces(
+        request: Request, limit: int = 15
+    ) -> dict[str, Any]:
         ts = getattr(request.app.state, "trace_store", None)
         if ts is None:
             return {"traces": []}
@@ -1018,7 +1177,8 @@ def create_hud_bridge_router() -> APIRouter:
             await ws.close(code=1008)
             return
         expected_key = (
-            getattr(ws.app.state, "api_key", "") or os.environ.get("OPENJARVIS_API_KEY", "")
+            getattr(ws.app.state, "api_key", "")
+            or os.environ.get("OPENJARVIS_API_KEY", "")
         ).strip()
         selected_proto: str | None = None
         if expected_key:

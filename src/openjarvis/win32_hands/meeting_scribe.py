@@ -3,22 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 import io
 import logging
-from pathlib import Path
+import queue
 import threading
 import time
-from typing import Any
 import wave
+from datetime import datetime
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
-from openjarvis.win32_hands.config import MEETINGS_DIR
-from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
-from openjarvis.win32_hands.memory_store import MemoryStore
 from openjarvis.voice_desktop.stt import STTProvider
+from openjarvis.win32_hands.bus import EventBus
+from openjarvis.win32_hands.config import MEETINGS_DIR
+from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.meeting_scribe")
 
@@ -92,7 +93,10 @@ class SystemAudioScribe:
             }
         MEETINGS_DIR.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_title = "".join(c if c.isalnum() or c in " _-" else "" for c in title).strip() or "Session"
+        safe_title = (
+            "".join(c if c.isalnum() or c in " _-" else "" for c in title).strip()
+            or "Session"
+        )
         self._session_title = safe_title
         self._session_file = MEETINGS_DIR / f"{stamp}_{safe_title.replace(' ', '_')}.md"
         self._session_file.write_text(
@@ -157,6 +161,19 @@ class SystemAudioScribe:
             channels = max(1, int(loopback_dev.get("maxInputChannels", 2)))
             chunk_frames = 2048
 
+            pcm_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=400)
+
+            def _pa_callback(
+                in_data: bytes, _frame_count: int, _time_info: Any, _status: Any
+            ) -> tuple[None, int]:
+                if in_data:
+                    arr_cb = np.frombuffer(in_data, dtype=np.int16).copy()
+                    try:
+                        pcm_q.put_nowait(arr_cb)
+                    except queue.Full:
+                        pass
+                return (None, pyaudio.paContinue)
+
             stream = pa.open(
                 format=pyaudio.paInt16,
                 channels=channels,
@@ -164,22 +181,58 @@ class SystemAudioScribe:
                 input=True,
                 input_device_index=int(loopback_dev["index"]),
                 frames_per_buffer=chunk_frames,
+                stream_callback=_pa_callback,
             )
+            stream.start_stream()
 
             buf_arrays: list[np.ndarray] = []
             window_start = time.monotonic()
 
             while self._running:
-                raw = stream.read(chunk_frames, exception_on_overflow=False)
-                arr = np.frombuffer(raw, dtype=np.int16)
-                buf_arrays.append(arr)
+                try:
+                    arr = pcm_q.get(timeout=0.25)
+                    buf_arrays.append(arr)
+                except queue.Empty:
+                    pass
 
                 if (time.monotonic() - window_start) >= 18.0:
-                    combined = np.concatenate(buf_arrays) if buf_arrays else np.array([], dtype=np.int16)
+                    combined = (
+                        np.concatenate(buf_arrays)
+                        if buf_arrays
+                        else np.array([], dtype=np.int16)
+                    )
                     buf_arrays = []
                     window_start = time.monotonic()
-                    wav_bytes, rms = pcm_float_or_int16_to_16k_wav(combined, rate, channels)
-                    if rms >= 0.008 and wav_bytes and self._loop:
+                    wav_bytes, rms = pcm_float_or_int16_to_16k_wav(
+                        combined, rate, channels
+                    )
+                    if (
+                        rms >= 0.008
+                        and wav_bytes
+                        and self._loop
+                        and not self._loop.is_closed()
+                    ):
+                        asyncio.run_coroutine_threadsafe(
+                            self._transcribe_and_append(wav_bytes), self._loop
+                        )
+
+            while not pcm_q.empty():
+                try:
+                    buf_arrays.append(pcm_q.get_nowait())
+                except queue.Empty:
+                    break
+            if buf_arrays:
+                combined = np.concatenate(buf_arrays)
+                if combined.size >= (rate * channels):
+                    wav_bytes, rms = pcm_float_or_int16_to_16k_wav(
+                        combined, rate, channels
+                    )
+                    if (
+                        rms >= 0.008
+                        and wav_bytes
+                        and self._loop
+                        and not self._loop.is_closed()
+                    ):
                         asyncio.run_coroutine_threadsafe(
                             self._transcribe_and_append(wav_bytes), self._loop
                         )
@@ -273,12 +326,18 @@ def register_meeting_scribe_tools(
                 "active": scribe.is_active,
                 "title": scribe._session_title,
                 "segments_captured": len(scribe._lines),
-                "transcript_file": str(scribe._session_file) if scribe._session_file else "",
+                "transcript_file": str(scribe._session_file)
+                if scribe._session_file
+                else "",
             }
         return {
             "active": scribe.is_active,
             "title": scribe._session_title,
             "segments_captured": len(scribe._lines),
-            "transcript_file": str(scribe._session_file) if scribe._session_file else "",
-            "transcript": scribe.get_transcript_text(max_chars=max(500, min(20000, int(max_chars)))),
+            "transcript_file": str(scribe._session_file)
+            if scribe._session_file
+            else "",
+            "transcript": scribe.get_transcript_text(
+                max_chars=max(500, min(20000, int(max_chars)))
+            ),
         }

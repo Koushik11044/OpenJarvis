@@ -87,7 +87,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         """
         return (
             path.startswith("/v1/")
-            or path.startswith("/api/")
+            or (path.startswith("/api/") and path != "/api/health")
             or path == "/metrics"
             or path.startswith("/metrics/")
             or path in ("/openapi.json", "/docs", "/redoc")

@@ -17,9 +17,92 @@ logger = logging.getLogger("jarvis.litellm")
 _THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
 
 
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
 def _strip_think(text: str) -> str:
     cleaned = _THINK_TAG_RE.sub("", text or "")
     return re.sub(r"</think>", "", cleaned, flags=re.I).strip()
+
+
+def _detect_image_mime(raw: bytes, fallback: str = "image/png") -> str:
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    return fallback or "image/png"
+
+
+def _trailing_tag_prefix_len(buf: str, tag: str) -> int:
+    low = buf.lower()
+    max_k = min(len(low), len(tag) - 1)
+    for k in range(max_k, 0, -1):
+        if tag.startswith(low[-k:]):
+            return k
+    return 0
+
+
+class _ThinkStreamFilter:
+    """Stateful tag-boundary `<think>...</think>` stripper safe across arbitrary token splits."""
+
+    def __init__(self) -> None:
+        self.buf = ""
+        self.in_think = False
+
+    def feed(self, piece: str) -> str:
+        if not piece:
+            return ""
+        self.buf += piece
+        out_parts: list[str] = []
+        while self.buf:
+            low = self.buf.lower()
+            if self.in_think:
+                end_idx = low.find(_THINK_CLOSE)
+                if end_idx != -1:
+                    self.buf = self.buf[end_idx + len(_THINK_CLOSE) :]
+                    self.in_think = False
+                    continue
+                keep = _trailing_tag_prefix_len(self.buf, _THINK_CLOSE)
+                self.buf = self.buf[-keep:] if keep else ""
+                break
+            start_idx = low.find(_THINK_OPEN)
+            if start_idx != -1:
+                if start_idx > 0:
+                    out_parts.append(self.buf[:start_idx])
+                self.buf = self.buf[start_idx + len(_THINK_OPEN) :]
+                self.in_think = True
+                continue
+            keep = _trailing_tag_prefix_len(self.buf, _THINK_OPEN)
+            if keep:
+                emit = self.buf[:-keep]
+                self.buf = self.buf[-keep:]
+                if emit:
+                    out_parts.append(emit)
+                break
+            out_parts.append(self.buf)
+            self.buf = ""
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        if self.in_think:
+            self.buf = ""
+            return ""
+        rem = self.buf
+        self.buf = ""
+        return rem
+
+
+def _probe_port_fast(host: str, port: int, timeout: float = 0.25) -> bool:
+    import socket
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
@@ -32,8 +115,11 @@ def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
         if not raw_imgs and isinstance(meta.get("image_bytes"), (bytes, bytearray)):
             import base64
 
-            mime = str(meta.get("image_mime") or "image/png")
-            b64 = base64.b64encode(bytes(meta["image_bytes"])).decode("ascii")
+            raw_bytes = bytes(meta["image_bytes"])
+            mime = _detect_image_mime(
+                raw_bytes, str(meta.get("image_mime") or "image/png")
+            )
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
             raw_imgs.append(f"data:{mime};base64,{b64}")
 
         if raw_imgs and role == "user":
@@ -59,6 +145,18 @@ def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
                 for tc in m.tool_calls
             ]
         out.append(msg_dict)
+        if raw_imgs and role == "tool":
+            # Providers reject image_url inside role='tool'; attach a follow-up user vision frame so tools aren't blind.
+            vis_content: list[dict[str, Any]] = [
+                {
+                    "type": "text",
+                    "text": f"[Visual screenshot captured by `{m.name or 'tool'}`]",
+                }
+            ]
+            for img in raw_imgs:
+                url = img if img.startswith("data:") else f"data:image/png;base64,{img}"
+                vis_content.append({"type": "image_url", "image_url": {"url": url}})
+            out.append({"role": "user", "content": vis_content})
     return out
 
 
@@ -73,6 +171,7 @@ class LiteLLMRouterBridge:
 
     def _env_signature(self) -> tuple[str, ...]:
         keys = (
+            "LLM_PROVIDER",
             "GROQ_API_KEY",
             "GROQ_MODEL",
             "CEREBRAS_API_KEY",
@@ -81,6 +180,9 @@ class LiteLLMRouterBridge:
             "GEMINI_MODEL",
             "OPENROUTER_API_KEY",
             "OPENROUTER_MODEL",
+            "NVIDIA_API_KEY",
+            "NVIDIA_MODEL",
+            "FREE_LLM_BASE_URL",
             "OPENAI_API_KEY",
             "OPENAI_MODEL",
             "LOCAL_LLM_BASE_URL",
@@ -90,7 +192,9 @@ class LiteLLMRouterBridge:
         return tuple(os.environ.get(k, "").strip() for k in keys)
 
     def _ensure_router(self) -> Any:
-        sig = self._env_signature()
+        free_url = os.environ.get("FREE_LLM_BASE_URL", "").strip()
+        free_live = _probe_port_fast("127.0.0.1", 4000) if not free_url else True
+        sig = (*self._env_signature(), "1" if free_live else "0")
         if self._router is not None and sig == self._signature:
             return self._router
 
@@ -102,26 +206,66 @@ class LiteLLMRouterBridge:
         logging.getLogger("LiteLLM").setLevel(logging.WARNING)
         logging.getLogger("LiteLLM Router").setLevel(logging.WARNING)
 
+        pref = os.environ.get("LLM_PROVIDER", "litellm").strip().lower()
         groq_key = os.environ.get("GROQ_API_KEY", "").strip()
-        groq_model = (os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip() or "openai/gpt-oss-120b")
+        groq_model = (
+            os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+            or "openai/gpt-oss-120b"
+        )
         cerebras_key = os.environ.get("CEREBRAS_API_KEY", "").strip()
-        cerebras_model = (os.environ.get("CEREBRAS_MODEL", "llama-3.3-70b").strip() or "llama-3.3-70b")
+        cerebras_model = (
+            os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b").strip() or "gpt-oss-120b"
+        )
+        if cerebras_model == "llama-3.3-70b":
+            cerebras_model = "gpt-oss-120b"
         gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        gemini_model = (os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite")
+        gemini_model = (
+            os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+            or "gemini-3.5-flash-lite"
+        )
         or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         or_model = (
-            os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
+            os.environ.get(
+                "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+            ).strip()
             or "meta-llama/llama-3.3-70b-instruct:free"
         )
+        nvidia_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+        nvidia_model = (
+            os.environ.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct").strip()
+            or "meta/llama-3.3-70b-instruct"
+        )
         openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
-        openai_model = (os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini")
+        openai_model = (
+            os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+        )
         local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
-        local_model = (os.environ.get("LOCAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M").strip() or "Qwen3-1.7B-Q4_K_M")
+        local_model = (
+            os.environ.get("LOCAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M").strip()
+            or "Qwen3-1.7B-Q4_K_M"
+        )
         local_key = os.environ.get("LOCAL_LLM_API_KEY", "").strip() or "local"
 
         model_list: list[dict[str, Any]] = []
         text_chain: list[str] = []
         vision_chain: list[str] = []
+
+        if pref == "free_llm" and (free_url or free_live):
+            base = (
+                normalize_openai_base_url(free_url or "http://127.0.0.1:4000") + "/v1"
+            )
+            model_list.append(
+                {
+                    "model_name": "free-llm-router",
+                    "litellm_params": {
+                        "model": "openai/auto",
+                        "api_base": base,
+                        "api_key": "free-llm",
+                        "timeout": 35.0,
+                    },
+                }
+            )
+            text_chain.append("free-llm-router")
 
         if groq_key:
             model_list.append(
@@ -135,7 +279,11 @@ class LiteLLMRouterBridge:
                 }
             )
             text_chain.append("groq-primary")
-            backup_groq = "qwen/qwen3.8-27b" if groq_model == "openai/gpt-oss-120b" else "openai/gpt-oss-120b"
+            backup_groq = (
+                "qwen/qwen3.8-27b"
+                if groq_model == "openai/gpt-oss-120b"
+                else "openai/gpt-oss-120b"
+            )
             model_list.append(
                 {
                     "model_name": "groq-backup",
@@ -187,7 +335,48 @@ class LiteLLMRouterBridge:
                 }
             )
             text_chain.append("openrouter-tier")
-            vision_chain.append("openrouter-tier")
+            if any(
+                v in or_model.lower()
+                for v in (
+                    "vl",
+                    "vision",
+                    "gemini",
+                    "gpt-4o",
+                    "claude-3",
+                    "claude-sonnet",
+                )
+            ):
+                vision_chain.append("openrouter-tier")
+
+        if nvidia_key:
+            model_list.append(
+                {
+                    "model_name": "nvidia-nim-tier",
+                    "litellm_params": {
+                        "model": f"nvidia_nim/{nvidia_model}",
+                        "api_key": nvidia_key,
+                        "timeout": 35.0,
+                    },
+                }
+            )
+            text_chain.append("nvidia-nim-tier")
+
+        if pref != "free_llm" and (free_url or free_live):
+            base = (
+                normalize_openai_base_url(free_url or "http://127.0.0.1:4000") + "/v1"
+            )
+            model_list.append(
+                {
+                    "model_name": "free-llm-router",
+                    "litellm_params": {
+                        "model": "openai/auto",
+                        "api_base": base,
+                        "api_key": "free-llm",
+                        "timeout": 35.0,
+                    },
+                }
+            )
+            text_chain.append("free-llm-router")
 
         if openai_key:
             model_list.append(
@@ -217,7 +406,8 @@ class LiteLLMRouterBridge:
                 }
             )
             text_chain.append("local-mx330")
-            vision_chain.append("local-mx330")
+            if any(v in local_model.lower() for v in ("vl", "vision", "llava")):
+                vision_chain.append("local-mx330")
 
         fallbacks: list[dict[str, list[str]]] = []
         if len(text_chain) > 1:
@@ -247,7 +437,9 @@ class LiteLLMRouterBridge:
         self._ensure_router()
         chain = self._vision_chain if multimodal else self._text_chain
         if not chain:
-            raise RuntimeError("LiteLLM Router has no configured cloud or local providers.")
+            raise RuntimeError(
+                "LiteLLM Router has no configured cloud or local providers."
+            )
         return chain[0]
 
     def generate(
@@ -322,31 +514,54 @@ class LiteLLMRouterBridge:
             kw["tools"] = tools
             kw["tool_choice"] = tool_choice or "auto"
         resp = await router.acompletion(**kw)
-        in_think = False
-        buf = ""
+        think_filter = _ThinkStreamFilter()
+        tc_acc: dict[int, dict[str, str]] = {}
         any_emitted = False
         async for chunk in resp:
             choices = getattr(chunk, "choices", None) or []
             if not choices:
                 continue
             delta = getattr(choices[0], "delta", None)
-            piece = str(getattr(delta, "content", None) or "") if delta else ""
-            if not piece:
+            if delta is None:
                 continue
-            buf += piece
-            if "<think>" in buf:
-                in_think = True
-            if in_think:
-                if "</think>" in buf:
-                    after = _strip_think(buf)
-                    buf = ""
-                    in_think = False
-                    if after:
-                        any_emitted = True
-                        yield StreamChunk(content=after)
-                continue
+            for tc_delta in getattr(delta, "tool_calls", None) or []:
+                idx = int(getattr(tc_delta, "index", 0) or 0)
+                entry = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                tc_id = getattr(tc_delta, "id", None)
+                if tc_id:
+                    entry["id"] = str(tc_id)
+                fn = getattr(tc_delta, "function", None)
+                if fn is not None:
+                    fn_name = getattr(fn, "name", None)
+                    fn_args = getattr(fn, "arguments", None)
+                    if fn_name:
+                        entry["name"] += str(fn_name)
+                    if fn_args:
+                        entry["arguments"] += str(fn_args)
+
+            piece = str(getattr(delta, "content", None) or "")
+            if piece:
+                clean = think_filter.feed(piece)
+                if clean:
+                    any_emitted = True
+                    yield StreamChunk(content=clean)
+
+        rem = think_filter.flush()
+        if rem:
             any_emitted = True
-            yield StreamChunk(content=piece)
-            buf = ""
-        if any_emitted:
+            yield StreamChunk(content=rem)
+
+        collected_tcs = [
+            {
+                "id": entry["id"] or f"tc_{idx}",
+                "name": entry["name"],
+                "arguments": entry["arguments"] or "{}",
+            }
+            for idx, entry in sorted(tc_acc.items())
+            if entry["name"]
+        ]
+        if collected_tcs:
+            any_emitted = True
+            yield StreamChunk(tool_calls=collected_tcs, finish_reason="tool_calls")
+        elif any_emitted:
             yield StreamChunk(finish_reason="stop")

@@ -48,7 +48,12 @@ _UNTRUSTED_OUTPUT_TOOLS = frozenset(
 _SKIP_OVERLAP_WITH_V8 = frozenset({"web_search", "get_weather"})
 
 
-def _run_handler_sync(handler: Any, params: dict[str, Any]) -> Any:
+def _run_handler_sync(
+    handler: Any,
+    params: dict[str, Any],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> Any:
     """Execute sync or async desktop tool handlers cleanly from OpenJarvis worker threads."""
     if not inspect.iscoroutinefunction(handler):
         raw = handler(**params)
@@ -56,6 +61,15 @@ def _run_handler_sync(handler: Any, params: dict[str, Any]) -> Any:
             return raw
     else:
         raw = handler(**params)
+
+    if loop is not None and loop.is_running():
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not loop:
+            fut = asyncio.run_coroutine_threadsafe(raw, loop)
+            return fut.result(timeout=185.0)
 
     try:
         asyncio.get_running_loop()
@@ -79,7 +93,12 @@ def _run_handler_sync(handler: Any, params: dict[str, Any]) -> Any:
     return result_box[0] if result_box else None
 
 
-def wrap_tool_def(tool_def: ToolDef, *, gate: Any | None = None) -> BaseTool:
+def wrap_tool_def(
+    tool_def: ToolDef,
+    *,
+    gate: Any | None = None,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> BaseTool:
     """Wrap one v8 ToolDef as a first-class OpenJarvis BaseTool without duplicating logic."""
 
     class _Win32DesktopTool(BaseTool):
@@ -99,11 +118,16 @@ def wrap_tool_def(tool_def: ToolDef, *, gate: Any | None = None) -> BaseTool:
         def execute(self, **params: Any) -> ToolResult:
             try:
                 if gate is not None:
-                    raw = _run_handler_sync(gate.execute, {"tool": tool_def, "args": params})
+                    raw = _run_handler_sync(
+                        gate.execute, {"tool": tool_def, "args": params}, loop=loop
+                    )
                 else:
-                    raw = _run_handler_sync(tool_def.handler, params)
+                    raw = _run_handler_sync(tool_def.handler, params, loop=loop)
                 if isinstance(raw, ToolExecutionResult):
-                    meta: dict[str, Any] = {"tier": tool_def.tier.value, "approved": raw.approved}
+                    meta: dict[str, Any] = {
+                        "tier": tool_def.tier.value,
+                        "approved": raw.approved,
+                    }
                     if raw.image_bytes:
                         meta["image_bytes"] = raw.image_bytes
                         meta["image_mime"] = raw.image_mime
@@ -121,9 +145,17 @@ def wrap_tool_def(tool_def: ToolDef, *, gate: Any | None = None) -> BaseTool:
                         tool_name=tool_def.name,
                         content=json.dumps(copy_d, ensure_ascii=False, default=str),
                         success=True,
-                        metadata={"tier": tool_def.tier.value, "image_bytes": img, "image_mime": mime},
+                        metadata={
+                            "tier": tool_def.tier.value,
+                            "image_bytes": img,
+                            "image_mime": mime,
+                        },
                     )
-                text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False, default=str)
+                text = (
+                    raw
+                    if isinstance(raw, str)
+                    else json.dumps(raw, ensure_ascii=False, default=str)
+                )
                 return ToolResult(
                     tool_name=tool_def.name,
                     content=text,
@@ -177,10 +209,25 @@ def _create_configured_openjarvis_tool(
     if key in ("knowledge_sql", "knowledge_search") and knowledge_store is not None:
         return OpenJarvisToolRegistry.create(key, store=knowledge_store)
     if key == "scan_chunks" and knowledge_store is not None:
-        return OpenJarvisToolRegistry.create(key, store=knowledge_store, engine=engine, model=model)
-    if key in ("retrieval", "memory_store", "memory_retrieve", "memory_search", "memory_index") and knowledge_store is not None:
+        return OpenJarvisToolRegistry.create(
+            key, store=knowledge_store, engine=engine, model=model
+        )
+    if (
+        key
+        in (
+            "retrieval",
+            "memory_store",
+            "memory_retrieve",
+            "memory_search",
+            "memory_index",
+        )
+        and knowledge_store is not None
+    ):
         return OpenJarvisToolRegistry.create(key, backend=knowledge_store)
-    if key in ("kg_add_entity", "kg_add_relation", "kg_query", "kg_neighbors") and kg_backend is not None:
+    if (
+        key in ("kg_add_entity", "kg_add_relation", "kg_query", "kg_neighbors")
+        and kg_backend is not None
+    ):
         return OpenJarvisToolRegistry.create(key, backend=kg_backend)
     if key == "memory_manage" and base_dir is not None:
         return OpenJarvisToolRegistry.create(key, memory_path=base_dir / "MEMORY.md")
@@ -311,7 +358,8 @@ def load_openjarvis_skills_into_desktop(
                 ToolDef(
                     name=st.spec.name,
                     description=f"[Skill.md] {st.spec.description}",
-                    parameters=st.spec.parameters or {"type": "object", "properties": {}},
+                    parameters=st.spec.parameters
+                    or {"type": "object", "properties": {}},
                     handler=_make_skill_exec(st),
                     tier=PermissionTier.AUTO_SAFE,
                 )

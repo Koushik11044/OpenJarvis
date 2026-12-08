@@ -41,6 +41,24 @@ STARTUP_VBS_PATH = (
 load_dotenv(ROOT_DIR / ".env", override=False)
 
 
+def _safe_int(raw: str | None, default: int) -> int:
+    try:
+        return (
+            int(str(raw).strip()) if raw is not None and str(raw).strip() else default
+        )
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(raw: str | None, default: float) -> float:
+    try:
+        return (
+            float(str(raw).strip()) if raw is not None and str(raw).strip() else default
+        )
+    except (TypeError, ValueError):
+        return default
+
+
 class RuntimeSettings(BaseModel):
     """Mutable runtime settings controllable from HUD & Tray."""
 
@@ -52,25 +70,30 @@ class RuntimeSettings(BaseModel):
         default_factory=lambda: os.getenv("WAKE_WORD_ENABLED", "true").lower() == "true"
     )
     wake_chime_enabled: bool = Field(
-        default_factory=lambda: os.getenv("WAKE_CHIME_ENABLED", "true").lower()
-        == "true"
+        default_factory=lambda: (
+            os.getenv("WAKE_CHIME_ENABLED", "true").lower() == "true"
+        )
     )
     auto_duck_audio: bool = Field(
         default_factory=lambda: os.getenv("AUTO_DUCK_AUDIO", "true").lower() == "true"
     )
     hud_opacity: int = Field(
-        default_factory=lambda: int(os.getenv("HUD_OPACITY", "94"))
+        default_factory=lambda: max(
+            70, min(100, _safe_int(os.getenv("HUD_OPACITY"), 94))
+        )
     )
     edge_halo_enabled: bool = Field(
-        default_factory=lambda: os.getenv("EDGE_HALO_ENABLED", "false").lower()
-        == "true"
+        default_factory=lambda: (
+            os.getenv("EDGE_HALO_ENABLED", "false").lower() == "true"
+        )
     )
     ui_sound_enabled: bool = Field(
         default_factory=lambda: os.getenv("UI_SOUND_ENABLED", "true").lower() == "true"
     )
     hud_theme: str = Field(
-        default_factory=lambda: os.getenv("HUD_THEME", "cyber").strip().lower()
-        or "cyber"
+        default_factory=lambda: (
+            os.getenv("HUD_THEME", "cyber").strip().lower() or "cyber"
+        )
     )
     hold_key_enabled: bool = Field(
         default_factory=lambda: os.getenv("HOLD_KEY_ENABLED", "true").lower() == "true"
@@ -80,7 +103,7 @@ class RuntimeSettings(BaseModel):
     )
     ambient_sleep_seconds: float = Field(
         default_factory=lambda: max(
-            5.0, min(120.0, float(os.getenv("AMBIENT_SLEEP_SECONDS", "13.5")))
+            5.0, min(120.0, _safe_float(os.getenv("AMBIENT_SLEEP_SECONDS"), 13.5))
         )
     )
     obsidian_vault_path: str = Field(
@@ -106,6 +129,15 @@ class JarvisConfig(BaseModel):
     openrouter_api_key: str = Field(
         default_factory=lambda: os.getenv("OPENROUTER_API_KEY", "").strip()
     )
+    cerebras_api_key: str = Field(
+        default_factory=lambda: os.getenv("CEREBRAS_API_KEY", "").strip()
+    )
+    nvidia_api_key: str = Field(
+        default_factory=lambda: os.getenv("NVIDIA_API_KEY", "").strip()
+    )
+    free_llm_base_url: str = Field(
+        default_factory=lambda: os.getenv("FREE_LLM_BASE_URL", "").strip()
+    )
 
     ollama_base_url: str = Field(
         default_factory=lambda: os.getenv(
@@ -129,8 +161,9 @@ class JarvisConfig(BaseModel):
         default_factory=lambda: os.getenv("LLM_PROVIDER", "groq").strip().lower()
     )
     agent_mode: str = Field(
-        default_factory=lambda: os.getenv("AGENT_MODE", "jarvis_desktop").strip()
-        or "jarvis_desktop"
+        default_factory=lambda: (
+            os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
+        )
     )
     gemini_model: str = Field(
         default_factory=lambda: os.getenv(
@@ -146,6 +179,14 @@ class JarvisConfig(BaseModel):
     openrouter_model: str = Field(
         default_factory=lambda: os.getenv(
             "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+        ).strip()
+    )
+    cerebras_model: str = Field(
+        default_factory=lambda: os.getenv("CEREBRAS_MODEL", "llama-3.3-70b").strip()
+    )
+    nvidia_model: str = Field(
+        default_factory=lambda: os.getenv(
+            "NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"
         ).strip()
     )
 
@@ -166,24 +207,26 @@ class JarvisConfig(BaseModel):
         default_factory=lambda: os.getenv("CHROME_PROFILE_NAME", "").strip()
     )
     followup_window_seconds: float = Field(
-        default_factory=lambda: float(os.getenv("FOLLOWUP_WINDOW_SECONDS", "4.5"))
+        default_factory=lambda: _safe_float(os.getenv("FOLLOWUP_WINDOW_SECONDS"), 4.5)
     )
 
     wake_word_model: str = Field(
         default_factory=lambda: os.getenv("WAKE_WORD_MODEL", "hey_jarvis").strip()
     )
     wake_word_threshold: float = Field(
-        default_factory=lambda: float(os.getenv("WAKE_WORD_THRESHOLD", "0.38"))
+        default_factory=lambda: _safe_float(os.getenv("WAKE_WORD_THRESHOLD"), 0.38)
     )
     smart_trigger_key: str = Field(
-        default_factory=lambda: os.getenv("SMART_TRIGGER_KEY", "right_alt")
-        .strip()
-        .lower()
+        default_factory=lambda: (
+            os.getenv("SMART_TRIGGER_KEY", "right_alt").strip().lower()
+        )
     )
     mic_device_index: int | None = Field(
-        default_factory=lambda: int(v)
-        if (v := os.getenv("MIC_DEVICE_INDEX", "").strip()).lstrip("-").isdigit()
-        else None
+        default_factory=lambda: (
+            int(v)
+            if (v := os.getenv("MIC_DEVICE_INDEX", "").strip()).lstrip("-").isdigit()
+            else None
+        )
     )
     hotkey_toggle: str = Field(
         default_factory=lambda: os.getenv("HOTKEY_TOGGLE", "Alt+Space").strip()
@@ -197,13 +240,13 @@ class JarvisConfig(BaseModel):
     )
 
     morning_briefing_hour: int = Field(
-        default_factory=lambda: int(os.getenv("MORNING_BRIEFING_HOUR", "9"))
+        default_factory=lambda: _safe_int(os.getenv("MORNING_BRIEFING_HOUR"), 9)
     )
     backend_host: str = Field(
         default_factory=lambda: os.getenv("BACKEND_HOST", "127.0.0.1").strip()
     )
     backend_port: int = Field(
-        default_factory=lambda: int(os.getenv("BACKEND_PORT", "8765"))
+        default_factory=lambda: _safe_int(os.getenv("BACKEND_PORT"), 8765)
     )
     ntfy_topic_url: str = Field(
         default_factory=lambda: os.getenv("NTFY_TOPIC_URL", "").strip()
@@ -229,6 +272,9 @@ class JarvisConfig(BaseModel):
         self.groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
         self.openai_api_key = os.getenv("OPENAI_API_KEY", "").strip()
         self.openrouter_api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        self.cerebras_api_key = os.getenv("CEREBRAS_API_KEY", "").strip()
+        self.nvidia_api_key = os.getenv("NVIDIA_API_KEY", "").strip()
+        self.free_llm_base_url = os.getenv("FREE_LLM_BASE_URL", "").strip()
         self.ollama_base_url = os.getenv(
             "OLLAMA_BASE_URL", "http://127.0.0.1:11434"
         ).strip()
@@ -242,6 +288,10 @@ class JarvisConfig(BaseModel):
         self.openrouter_model = os.getenv(
             "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
         ).strip()
+        self.cerebras_model = os.getenv("CEREBRAS_MODEL", "llama-3.3-70b").strip()
+        self.nvidia_model = os.getenv(
+            "NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"
+        ).strip()
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
         self.local_llm_base_url = os.getenv("LOCAL_LLM_BASE_URL", "").strip()
         self.local_llm_model = os.getenv("LOCAL_LLM_MODEL", "").strip()
@@ -250,7 +300,11 @@ class JarvisConfig(BaseModel):
         self.tts_provider = os.getenv("TTS_PROVIDER", "winrt").strip().lower()
         self.tts_voice = os.getenv("TTS_VOICE", "en-GB-RyanNeural").strip()
         self.tts_rate = os.getenv("TTS_RATE", "+15%").strip()
-        self.wake_word_threshold = float(os.getenv("WAKE_WORD_THRESHOLD", "0.38"))
+        self.followup_window_seconds = _safe_float(
+            os.getenv("FOLLOWUP_WINDOW_SECONDS"), 4.5
+        )
+        self.wake_word_threshold = _safe_float(os.getenv("WAKE_WORD_THRESHOLD"), 0.38)
+        self.morning_briefing_hour = _safe_int(os.getenv("MORNING_BRIEFING_HOUR"), 9)
         self.smart_trigger_key = (
             os.getenv("SMART_TRIGGER_KEY", "right_alt").strip().lower()
         )
@@ -265,7 +319,7 @@ class JarvisConfig(BaseModel):
             os.getenv("AUTO_DUCK_AUDIO", "true").lower() == "true"
         )
         self.runtime.hud_opacity = max(
-            70, min(100, int(os.getenv("HUD_OPACITY", "94")))
+            70, min(100, _safe_int(os.getenv("HUD_OPACITY"), 94))
         )
         self.runtime.edge_halo_enabled = (
             os.getenv("EDGE_HALO_ENABLED", "false").lower() == "true"
@@ -289,12 +343,9 @@ class JarvisConfig(BaseModel):
         self.runtime.ambient_autohide = (
             os.getenv("AMBIENT_AUTOHIDE", "true").lower() == "true"
         )
-        try:
-            self.runtime.ambient_sleep_seconds = max(
-                5.0, min(120.0, float(os.getenv("AMBIENT_SLEEP_SECONDS", "13.5")))
-            )
-        except ValueError:
-            self.runtime.ambient_sleep_seconds = 13.5
+        self.runtime.ambient_sleep_seconds = max(
+            5.0, min(120.0, _safe_float(os.getenv("AMBIENT_SLEEP_SECONDS"), 13.5))
+        )
         self.runtime.obsidian_vault_path = os.getenv("OBSIDIAN_VAULT_PATH", "").strip()
         self.runtime.offline_mode = self.llm_provider in ("ollama", "local")
 
@@ -312,11 +363,19 @@ class JarvisConfig(BaseModel):
             "GEMINI_API_KEY",
             "GROQ_API_KEY",
             "OPENAI_API_KEY",
+            "OPENAI_MODEL",
             "OPENROUTER_API_KEY",
             "OPENROUTER_MODEL",
+            "CEREBRAS_API_KEY",
+            "CEREBRAS_MODEL",
+            "NVIDIA_API_KEY",
+            "NVIDIA_MODEL",
+            "FREE_LLM_BASE_URL",
+            "OLLAMA_BASE_URL",
             "LOCAL_LLM_BASE_URL",
             "LOCAL_LLM_MODEL",
             "LOCAL_LLM_API_KEY",
+            "LOCAL_LLM_CTX_SIZE",
             "LLM_PROVIDER",
             "GEMINI_MODEL",
             "GROQ_MODEL",

@@ -105,6 +105,7 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
         ),
         (
             "browser_inspect_page",
+            "browser_navigate_url",
             "browser_interact",
             "browser_submit_form",
             "agent_browser",
@@ -484,9 +485,7 @@ def select_relevant_tools(
     if prior_tools and (is_followup or asked_question):
         for pname in prior_tools:
             ptool = (
-                registry.get(pname)
-                if hasattr(registry, "get")
-                else by_name.get(pname)
+                registry.get(pname) if hasattr(registry, "get") else by_name.get(pname)
             )
             if ptool is not None:
                 prior_set.add(pname)
@@ -510,7 +509,9 @@ def select_relevant_tools(
                 for w in re.findall(r"[a-z0-9]{3,}", desc.lower())
                 if w not in _STOPWORDS
             }
-            if (name_toks and (name_toks & scan_words)) or len(desc_toks & scan_words) >= 2:
+            if (name_toks and (name_toks & scan_words)) or len(
+                desc_toks & scan_words
+            ) >= 2:
                 chosen[tool.name] = tool
                 bucket_hits[tool.name] = bucket_hits.get(tool.name, 0) + 1
 
@@ -573,15 +574,23 @@ def register_tool_search_meta(registry: Any) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Keyword(s) to match against tool names/descriptions."},
-                "limit": {"type": "integer", "description": "Max tools to return (default 12)."},
+                "query": {
+                    "type": "string",
+                    "description": "Keyword(s) to match against tool names/descriptions.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max tools to return (default 12).",
+                },
             },
             "required": ["query"],
         },
         tier=PermissionTier.AUTO_READ,
     )
     def search_tools(query: str, limit: int = 12) -> dict[str, Any]:
-        q_tokens = [w for w in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(w) >= 2]
+        q_tokens = [
+            w for w in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(w) >= 2
+        ]
         cap = max(1, min(30, int(limit)))
         all_tools = registry.all_tools() if hasattr(registry, "all_tools") else []
         scored: list[tuple[int, str, Any]] = []

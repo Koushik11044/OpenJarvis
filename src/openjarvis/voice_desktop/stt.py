@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
 import re
 import subprocess
 import tempfile
 import threading
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -24,10 +24,11 @@ _FW_LOCK = threading.Lock()
 _FW_CACHE: Any | None = None
 
 _PHANTOM_CAPTIONS_RE = re.compile(
-    r"(?:thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|subtitles\s+by|amara\.org|please\s+subscribe)",
+    r"(?:thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|subtitles\s+by|amara\.org|please\s+subscribe|以上です|ご視聴ありがとうございました|字幕|mbc\s*뉴스|시청해\s*주셔서\s*감사합니다)",
     re.I,
 )
-_SILENCE_HALLUCINATIONS = frozenset({"thank you", "thanks", "you", "bye", "okay"})
+_SILENCE_HALLUCINATIONS = frozenset({"thank you", "you", "bye"})
+_SOFT_HALLUCINATIONS = frozenset({"thanks", "okay"})
 
 
 def clean_stt_transcript(
@@ -43,9 +44,12 @@ def clean_stt_transcript(
     norm = re.sub(r"[\s.,!?;:\"'`~…-]+", " ", cleaned).strip().lower()
     if not norm:
         return ""
-    if _PHANTOM_CAPTIONS_RE.search(norm):
+    if _PHANTOM_CAPTIONS_RE.search(norm) or _PHANTOM_CAPTIONS_RE.search(cleaned):
         return ""
-    if norm in _SILENCE_HALLUCINATIONS:
+    if norm in _SOFT_HALLUCINATIONS:
+        if max_no_speech_prob is not None and max_no_speech_prob >= 0.70:
+            return ""
+    elif norm in _SILENCE_HALLUCINATIONS:
         if max_no_speech_prob is not None:
             if max_no_speech_prob >= 0.50:
                 return ""
@@ -84,7 +88,11 @@ class STTProvider:
         if self.store is None:
             return base + "."
         try:
-            terms = [t["term"] for t in self.store.list_dictionary_terms()[:40] if t.get("term")]
+            terms = [
+                t["term"]
+                for t in self.store.list_dictionary_terms()[:40]
+                if t.get("term")
+            ]
             if terms:
                 return f"{base}, {', '.join(terms)}."
         except Exception:
@@ -96,7 +104,9 @@ class STTProvider:
         if self._http is None or self._http.is_closed or self._http_loop is not loop:
             self._http = httpx.AsyncClient(
                 timeout=20.0,
-                limits=httpx.Limits(max_keepalive_connections=6, keepalive_expiry=120.0),
+                limits=httpx.Limits(
+                    max_keepalive_connections=6, keepalive_expiry=120.0
+                ),
             )
             self._http_loop = loop
         return self._http
@@ -122,7 +132,9 @@ class STTProvider:
 
             if self.config.gemini_api_key:
                 try:
-                    gem_txt = await self._transcribe_gemini(wav_bytes, mime_type=mime_type)
+                    gem_txt = await self._transcribe_gemini(
+                        wav_bytes, mime_type=mime_type
+                    )
                     return clean_stt_transcript(gem_txt, wav_bytes=wav_bytes)
                 except Exception as exc:
                     logger.warning("Gemini audio STT failed: %s", exc)
@@ -136,16 +148,7 @@ class STTProvider:
                 except Exception as exc:
                     logger.warning("OpenAI STT failed: %s", exc)
 
-        # OpenJarvis local Faster-Whisper offline engine (when offline or cloud keys unavailable)
-        if mime_type == "audio/wav":
-            fw_txt = clean_stt_transcript(
-                await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes),
-                wav_bytes=wav_bytes,
-            )
-            if fw_txt:
-                return fw_txt
-
-        # Local sherpa-onnx Moonshine CPU fallback (100% offline ONNX weights on E:\)
+        # Local sherpa-onnx Moonshine CPU primary offline (fast ONNX)
         if mime_type == "audio/wav":
             sh_txt = clean_stt_transcript(
                 await asyncio.to_thread(self._transcribe_sherpa, wav_bytes),
@@ -153,6 +156,15 @@ class STTProvider:
             )
             if sh_txt:
                 return sh_txt
+
+        # OpenJarvis local Faster-Whisper offline engine fallback
+        if mime_type == "audio/wav":
+            fw_txt = clean_stt_transcript(
+                await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes),
+                wav_bytes=wav_bytes,
+            )
+            if fw_txt:
+                return fw_txt
 
         # Zero-Internet Survival Mode: built-in Windows .NET System.Speech offline recognizer
         if mime_type == "audio/wav":
@@ -194,7 +206,11 @@ class STTProvider:
             return ""
 
     async def _transcribe_groq(
-        self, wav_bytes: bytes, *, filename: str = "speech.wav", mime_type: str = "audio/wav"
+        self,
+        wav_bytes: bytes,
+        *,
+        filename: str = "speech.wav",
+        mime_type: str = "audio/wav",
     ) -> str:
         client = self._get_http()
         resp = await client.post(
@@ -244,13 +260,19 @@ class STTProvider:
                 "Add-Type -AssemblyName System.Speech; "
                 "$rec = New-Object System.Speech.Recognition.SpeechRecognitionEngine; "
                 "$rec.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar)); "
-                f"$rec.SetInputToWaveFile('{str(tmp_path).replace(chr(39), chr(39)*2)}'); "
+                f"$rec.SetInputToWaveFile('{str(tmp_path).replace(chr(39), chr(39) * 2)}'); "
                 "$chunks = @(); while ($r = $rec.Recognize()) { if ($r.Text) { $chunks += $r.Text } }; "
                 "if ($chunks.Count -gt 0) { [Console]::Out.Write(($chunks -join ' ')) }; "
                 "$rec.Dispose()"
             )
             proc = subprocess.run(  # noqa: S603
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    ps_script,
+                ],
                 capture_output=True,
                 text=True,
                 timeout=8.0,
@@ -273,7 +295,10 @@ class STTProvider:
         from google import genai
         from google.genai import types
 
-        if self._gemini_client is None or self._gemini_client_key != self.config.gemini_api_key:
+        if (
+            self._gemini_client is None
+            or self._gemini_client_key != self.config.gemini_api_key
+        ):
             self._gemini_client = genai.Client(
                 api_key=self.config.gemini_api_key,
                 http_options=types.HttpOptions(
@@ -301,13 +326,21 @@ class STTProvider:
                 return (resp.text or "").strip()
             except Exception as exc:
                 last_exc = exc
-                logger.warning("Gemini STT model '%s' failed (%s); trying fallback...", model_name, exc)
+                logger.warning(
+                    "Gemini STT model '%s' failed (%s); trying fallback...",
+                    model_name,
+                    exc,
+                )
         if last_exc is not None:
             raise last_exc
         return ""
 
     async def _transcribe_openai(
-        self, wav_bytes: bytes, *, filename: str = "speech.wav", mime_type: str = "audio/wav"
+        self,
+        wav_bytes: bytes,
+        *,
+        filename: str = "speech.wav",
+        mime_type: str = "audio/wav",
     ) -> str:
         client = self._get_http()
         resp = await client.post(
@@ -318,3 +351,11 @@ class STTProvider:
         )
         resp.raise_for_status()
         return (resp.json().get("text") or "").strip()
+
+    async def aclose(self) -> None:
+        if self._http is not None and not self._http.is_closed:
+            try:
+                await self._http.aclose()
+            except Exception:
+                pass
+            self._http = None

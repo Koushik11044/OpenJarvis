@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import subprocess
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -22,6 +23,7 @@ _BROWSER_PATHS: dict[str, list[str]] = {
     "chrome": [
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
     ],
     "brave": [
         r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
@@ -51,7 +53,9 @@ _YT_VIDEO_RE = re.compile(
 )
 
 
-def resolve_browser_exe(preference: str, config: JarvisConfig) -> tuple[str | None, str]:
+def resolve_browser_exe(
+    preference: str, config: JarvisConfig
+) -> tuple[str | None, str]:
     """Resolve user browser name ('google'/'chrome', 'brave', 'edge', or 'default') to an executable."""
     pref = (preference or "").strip().lower()
     if pref in ("", "default", "auto"):
@@ -85,7 +89,9 @@ def launch_in_browser(url: str, browser: str, config: JarvisConfig) -> dict[str,
     exe, resolved_name = resolve_browser_exe(browser, config)
     if exe:
         cmd = [exe]
-        profile_dir = (config.chrome_profile_directory or os.getenv("CHROME_PROFILE_DIRECTORY", "")).strip()
+        profile_dir = (
+            config.chrome_profile_directory or os.getenv("CHROME_PROFILE_DIRECTORY", "")
+        ).strip()
         if resolved_name == "chrome" and profile_dir:
             cmd.append(f"--profile-directory={profile_dir}")
         cmd.append(target)
@@ -98,7 +104,9 @@ def launch_in_browser(url: str, browser: str, config: JarvisConfig) -> dict[str,
     return {"ok": True, "browser": "system_default", "url": target}
 
 
-async def resolve_youtube_videos(query: str, max_results: int = 5) -> list[tuple[str, str]]:
+async def resolve_youtube_videos(
+    query: str, max_results: int = 5
+) -> list[tuple[str, str]]:
     """Return top `(video_id, title)` matches from YouTube in ~0.35s without browser DOM wait."""
     try:
         async with httpx.AsyncClient(
@@ -149,43 +157,56 @@ class BraveController:
         self.config = config
         self._playwright = None
         self._context = None
+        self._lock: asyncio.Lock | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def _resolve_executable(self) -> str | None:
         exe, _ = resolve_browser_exe(self.config.default_browser, self.config)
         return exe
 
     async def ensure_page(self):
-        if self._context is not None:
-            try:
-                pages = [p for p in self._context.pages if not p.is_closed()]
-                if pages:
-                    return pages[-1]
-                return await self._context.new_page()
-            except Exception:
+        async with self._get_lock():
+            if self._context is not None:
                 try:
-                    await self._context.close()
+                    pages = [p for p in self._context.pages if not p.is_closed()]
+                    if pages:
+                        return pages[-1]
+                    return await self._context.new_page()
                 except Exception:
-                    pass
-                self._context = None
+                    try:
+                        await self._context.close()
+                    except Exception:
+                        pass
+                    self._context = None
 
-        from playwright.async_api import async_playwright
+            from playwright.async_api import async_playwright
 
-        if self._playwright is None:
-            self._playwright = await async_playwright().start()
+            if self._playwright is None:
+                self._playwright = await async_playwright().start()
 
-        exe = self._resolve_executable()
-        BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
-        launch_kwargs: dict[str, Any] = {
-            "user_data_dir": str(BROWSER_PROFILE_DIR),
-            "headless": False,
-            "no_viewport": True,
-            "args": ["--disable-blink-features=AutomationControlled"],
-        }
-        if exe:
-            launch_kwargs["executable_path"] = exe
+            exe = self._resolve_executable()
+            BROWSER_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            launch_kwargs: dict[str, Any] = {
+                "user_data_dir": str(BROWSER_PROFILE_DIR),
+                "headless": False,
+                "no_viewport": True,
+                "args": ["--disable-blink-features=AutomationControlled"],
+            }
+            if exe:
+                launch_kwargs["executable_path"] = exe
 
-        self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
-        return self._context.pages[0] if self._context.pages else await self._context.new_page()
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                **launch_kwargs
+            )
+            return (
+                self._context.pages[0]
+                if self._context.pages
+                else await self._context.new_page()
+            )
 
     async def close(self) -> None:
         if self._context is not None:
@@ -250,7 +271,13 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["direct_url", "youtube", "youtube_search", "web_search_open", "google_search"],
+                    "enum": [
+                        "direct_url",
+                        "youtube",
+                        "youtube_search",
+                        "web_search_open",
+                        "google_search",
+                    ],
                     "description": "Action mode ('youtube_search' shows search results; 'youtube' plays a video).",
                 },
                 "query_or_url": {
@@ -291,7 +318,12 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         if mode == "youtube_search":
             search_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
             res = launch_in_browser(search_url, browser, cfg)
-            return {**res, "mode": "youtube_search", "status": "opened_search", "query": q}
+            return {
+                **res,
+                "mode": "youtube_search",
+                "status": "opened_search",
+                "query": q,
+            }
 
         if mode == "youtube":
             videos = await resolve_youtube_videos(q, max_results=max(rank, 3))
@@ -307,7 +339,9 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
                     "video_title": title,
                     "alternatives": [t for _, t in videos[:3]],
                 }
-            fallback_yt = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+            fallback_yt = (
+                f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+            )
             res = launch_in_browser(fallback_yt, browser, cfg)
             return {**res, "status": "opened_search", "query": q}
 
@@ -329,13 +363,48 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         return launch_in_browser(g_url, browser, cfg)
 
     @registry.register(
+        name="browser_navigate_url",
+        description="Navigate the Playwright automation tab to an http/https URL so browser_inspect_page/browser_interact operate on it.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Destination http/https URL."},
+            },
+            "required": ["url"],
+        },
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    async def browser_navigate_url(url: str) -> dict[str, Any]:
+        clean = (url or "").strip()
+        if not clean:
+            return {"ok": False, "error": "URL is required."}
+        if not clean.lower().startswith(("http://", "https://")):
+            clean = f"https://{clean}"
+        page = await controller.ensure_page()
+        await page.goto(clean, wait_until="domcontentloaded", timeout=20000)
+        return {"ok": True, "url": page.url, "title": await page.title()}
+
+    @registry.register(
         name="browser_inspect_page",
-        description="Inspect the automation browser tab: returns URL, title, interactive elements, and screenshot.",
-        parameters={"type": "object", "properties": {}},
+        description="Inspect the automation browser tab (optionally navigating to `url` first): returns URL, title, interactive elements, and screenshot.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Optional URL to navigate to before inspecting.",
+                },
+            },
+        },
         tier=PermissionTier.AUTO_READ,
     )
-    async def browser_inspect_page() -> ToolResult:
+    async def browser_inspect_page(url: str = "") -> ToolResult:
         page = await controller.ensure_page()
+        if url and url.strip():
+            clean = url.strip()
+            if not clean.lower().startswith(("http://", "https://")):
+                clean = f"https://{clean}"
+            await page.goto(clean, wait_until="domcontentloaded", timeout=20000)
         png_bytes = await page.screenshot(type="png", full_page=False)
         elements = await page.evaluate(
             """() => {
@@ -369,14 +438,22 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
                     "enum": ["click_text", "click_selector", "fill_selector"],
                     "description": "Interaction mode.",
                 },
-                "target": {"type": "string", "description": "Visible text or CSS selector."},
-                "value": {"type": "string", "description": "Text to fill when action='fill_selector'."},
+                "target": {
+                    "type": "string",
+                    "description": "Visible text or CSS selector.",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Text to fill when action='fill_selector'.",
+                },
             },
             "required": ["action", "target"],
         },
         tier=PermissionTier.AUTO_SAFE,
     )
-    async def browser_interact(action: str, target: str, value: str = "") -> dict[str, Any]:
+    async def browser_interact(
+        action: str, target: str, value: str = ""
+    ) -> dict[str, Any]:
         page = await controller.ensure_page()
         if action == "click_text":
             await page.get_by_text(target, exact=False).first.click(timeout=8000)
@@ -392,13 +469,21 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         parameters={
             "type": "object",
             "properties": {
-                "button_text_or_selector": {"type": "string", "description": "Submit button text or CSS selector."},
-                "description": {"type": "string", "description": "Summary of what submitting this form does."},
+                "button_text_or_selector": {
+                    "type": "string",
+                    "description": "Submit button text or CSS selector.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Summary of what submitting this form does.",
+                },
             },
             "required": ["button_text_or_selector", "description"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"Submit Web Form: {a.get('description', a.get('button_text_or_selector'))}",
+        summary_fn=lambda a: (
+            f"Submit Web Form: {a.get('description', a.get('button_text_or_selector'))}"
+        ),
     )
     async def browser_submit_form(
         button_text_or_selector: str, description: str
@@ -408,5 +493,7 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         if await loc.count() > 0:
             await loc.first.click(timeout=8000)
         else:
-            await page.get_by_role("button", name=button_text_or_selector).first.click(timeout=8000)
+            await page.get_by_role("button", name=button_text_or_selector).first.click(
+                timeout=8000
+            )
         return {"status": "submitted", "description": description, "url": page.url}

@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
-from enum import Enum
 import inspect
 import json
 import logging
-from typing import Any, Callable
 import uuid
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable
 
 from openjarvis.win32_hands.bus import EventBus
 
@@ -20,8 +20,10 @@ class PermissionTier(str, Enum):
     """Execution policy tiers."""
 
     AUTO_READ = "auto_read"  # Tier 1: Read-only lookups, screen capture, search
-    AUTO_SAFE = "auto_safe"  # Tier 2: Safe reversible actions (open app, volume, timers, notes)
-    CONFIRM = "confirm"      # Tier 3: Mutations, shell commands, file moves/recycle, email, form submit
+    AUTO_SAFE = (
+        "auto_safe"  # Tier 2: Safe reversible actions (open app, volume, timers, notes)
+    )
+    CONFIRM = "confirm"  # Tier 3: Mutations, shell commands, file moves/recycle, email, form submit
 
 
 @dataclass
@@ -97,7 +99,10 @@ def _validate_and_coerce_call_args(
         and pname not in filtered
     ]
     if missing:
-        return filtered, f"Missing required parameter(s) for '{tool.name}': {', '.join(missing)}"
+        return (
+            filtered,
+            f"Missing required parameter(s) for '{tool.name}': {', '.join(missing)}",
+        )
     return filtered, None
 
 
@@ -211,7 +216,8 @@ class PermissionGate:
         self,
         *,
         bus: EventBus,
-        audit_callback: Callable[[str, str, dict[str, Any], str, str], None] | None = None,
+        audit_callback: Callable[[str, str, dict[str, Any], str, str], None]
+        | None = None,
         on_prompt_voice: Callable[[str], Any] | None = None,
         approval_timeout: float = 120.0,
         approval_store: Any | None = None,
@@ -271,7 +277,12 @@ class PermissionGate:
         return count
 
     def _record_audit(
-        self, tool_name: str, tier: str, args: dict[str, Any], decision: str, preview: str
+        self,
+        tool_name: str,
+        tier: str,
+        args: dict[str, Any],
+        decision: str,
+        preview: str,
     ) -> None:
         if self.audit_callback:
             try:
@@ -286,7 +297,9 @@ class PermissionGate:
         call_args, arg_err = _validate_and_coerce_call_args(tool, raw_args)
         summary = tool.describe_action(call_args)
         if arg_err:
-            self._record_audit(tool.name, tool.tier.value, raw_args, "invalid_args", arg_err)
+            self._record_audit(
+                tool.name, tool.tier.value, raw_args, "invalid_args", arg_err
+            )
             return ToolExecutionResult(
                 output={"ok": False, "error": arg_err},
                 approved=False,
@@ -294,15 +307,23 @@ class PermissionGate:
 
         if tool.tier == PermissionTier.CONFIRM:
             remembered_allow = False
-            if self.approval_store is not None and tool.name not in _NEVER_AUTO_REMEMBER:
+            if (
+                self.approval_store is not None
+                and tool.name not in _NEVER_AUTO_REMEMBER
+            ):
                 try:
                     rule = self.approval_store.get_permission(f"{tool.name}:default")
                     if rule and rule.decision == "always_approve":
                         remembered_allow = True
                     elif rule and rule.decision == "always_deny":
                         msg = f"Blocked by ApprovalStore rule for {tool.name}"
-                        self._record_audit(tool.name, tool.tier.value, call_args, "denied", msg)
-                        return ToolExecutionResult(output={"ok": False, "denied": True, "message": msg}, approved=False)
+                        self._record_audit(
+                            tool.name, tool.tier.value, call_args, "denied", msg
+                        )
+                        return ToolExecutionResult(
+                            output={"ok": False, "denied": True, "message": msg},
+                            approved=False,
+                        )
                 except Exception:
                     pass
 
@@ -338,7 +359,9 @@ class PermissionGate:
                         logger.debug("Approval voice prompt skipped: %s", exc)
 
                 try:
-                    approved = await asyncio.wait_for(fut, timeout=self.approval_timeout)
+                    approved = await asyncio.wait_for(
+                        fut, timeout=self.approval_timeout
+                    )
                 except asyncio.TimeoutError:
                     self._pending.pop(approval_id, None)
                     approved = False
@@ -352,7 +375,9 @@ class PermissionGate:
 
                 if not approved:
                     msg = f"User declined or timed out confirmation for: {summary}"
-                    self._record_audit(tool.name, tool.tier.value, call_args, "denied", msg)
+                    self._record_audit(
+                        tool.name, tool.tier.value, call_args, "denied", msg
+                    )
                     await self.bus.emit(
                         "tool_call",
                         name=tool.name,
@@ -375,10 +400,15 @@ class PermissionGate:
             result_preview=summary,
         )
 
-        timeout_s = float(getattr(self, "tool_timeout", 90.0))
+        timeout_overrides = {"browser_use_task": 180.0}
+        timeout_s = float(
+            timeout_overrides.get(tool.name, getattr(self, "tool_timeout", 90.0))
+        )
         try:
             if inspect.iscoroutinefunction(tool.handler):
-                raw = await asyncio.wait_for(tool.handler(**call_args), timeout=timeout_s)
+                raw = await asyncio.wait_for(
+                    tool.handler(**call_args), timeout=timeout_s
+                )
             else:
                 raw = await asyncio.wait_for(
                     asyncio.to_thread(tool.handler, **call_args), timeout=timeout_s
@@ -389,9 +419,18 @@ class PermissionGate:
             if isinstance(raw, ToolExecutionResult):
                 exec_res = raw
             elif isinstance(raw, dict) and "_image_bytes" in raw:
-                img = raw.pop("_image_bytes")
-                mime = raw.pop("_image_mime", "image/png")
-                exec_res = ToolExecutionResult(output=raw, image_bytes=img, image_mime=mime)
+                raw_copy = dict(raw)
+                img = raw_copy.pop("_image_bytes")
+                mime = raw_copy.pop("_image_mime", "image/png")
+                if raw_copy.get("isError"):
+                    raw_copy["ok"] = False
+                exec_res = ToolExecutionResult(
+                    output=raw_copy, image_bytes=img, image_mime=mime
+                )
+            elif isinstance(raw, dict) and raw.get("isError"):
+                raw_copy = dict(raw)
+                raw_copy["ok"] = False
+                exec_res = ToolExecutionResult(output=raw_copy)
             else:
                 exec_res = ToolExecutionResult(output=raw)
 
@@ -411,7 +450,9 @@ class PermissionGate:
         except asyncio.TimeoutError:
             err_msg = f"Tool '{tool.name}' timed out after {timeout_s:.0f}s."
             logger.warning(err_msg)
-            self._record_audit(tool.name, tool.tier.value, call_args, "timeout", err_msg)
+            self._record_audit(
+                tool.name, tool.tier.value, call_args, "timeout", err_msg
+            )
             await self.bus.emit(
                 "tool_call",
                 name=tool.name,
@@ -420,7 +461,9 @@ class PermissionGate:
                 status="error",
                 result_preview=err_msg,
             )
-            return ToolExecutionResult(output={"ok": False, "error": err_msg, "timeout": True})
+            return ToolExecutionResult(
+                output={"ok": False, "error": err_msg, "timeout": True}
+            )
 
         except Exception as exc:
             logger.exception("Tool '%s' raised an exception", tool.name)

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import ctypes
-from datetime import datetime
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -42,7 +42,9 @@ def _build_local_file_entry(fpath: Path) -> dict[str, Any] | None:
         return {
             "path": str(fpath),
             "size_kb": round(st.st_size / 1024, 1),
-            "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="minutes"),
+            "modified": datetime.fromtimestamp(st.st_mtime).isoformat(
+                timespec="minutes"
+            ),
         }
     except OSError:
         return None
@@ -58,7 +60,6 @@ _KNOWN_APPS: dict[str, str] = {
     "calc": "calc.exe",
     "explorer": "explorer.exe",
     "paint": "mspaint.exe",
-    "terminal": "wt.exe",
     "task manager": "taskmgr.exe",
     "settings": "ms-settings:",
     "vscode": "code",
@@ -77,6 +78,12 @@ _BLOCKED_CLI_TOOLS = {
     "powershell.exe",
     "pwsh",
     "pwsh.exe",
+    "wt",
+    "wt.exe",
+    "windowsterminal",
+    "windowsterminal.exe",
+    "conhost",
+    "conhost.exe",
     "reg",
     "reg.exe",
     "regedit",
@@ -114,7 +121,8 @@ def _find_start_menu_shortcut(app_name: str) -> Path | None:
     needle = app_name.lower().strip()
     roots = [
         Path(os.environ.get("APPDATA", "")) / r"Microsoft\Windows\Start Menu\Programs",
-        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / r"Microsoft\Windows\Start Menu\Programs",
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / r"Microsoft\Windows\Start Menu\Programs",
     ]
     best: Path | None = None
     for root in roots:
@@ -205,12 +213,24 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         key = app_name.strip().lower()
         if not key:
             return {"ok": False, "error": "app_name is required."}
-        if key in _BLOCKED_CLI_TOOLS or key.split()[0] in _BLOCKED_CLI_TOOLS:
+        head = key.split()[0]
+        if (
+            key in _BLOCKED_CLI_TOOLS
+            or head in _BLOCKED_CLI_TOOLS
+            or Path(key).name in _BLOCKED_CLI_TOOLS
+            or Path(head).name in _BLOCKED_CLI_TOOLS
+        ):
             return {
                 "ok": False,
                 "error": f"'{app_name}' is a system/shell CLI utility and cannot be run via open_application. Use confirmation-gated `run_powershell` or `system_power_action`.",
             }
         target = _KNOWN_APPS.get(key)
+        if key in ("chrome", "google chrome") and target and not Path(target).exists():
+            local_chrome = os.path.expandvars(
+                r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+            )
+            if Path(local_chrome).exists():
+                target = local_chrome
 
         if target and target.endswith(":"):
             os.startfile(target)  # noqa: S606
@@ -231,7 +251,9 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             return cmd
 
         resolved_target = (
-            target if target and Path(target).exists() else (shutil.which(target) if target else None)
+            target
+            if target and Path(target).exists()
+            else (shutil.which(target) if target else None)
         )
         if resolved_target:
             subprocess.Popen(_launch_cmd(resolved_target), shell=False)  # noqa: S603
@@ -245,7 +267,11 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         shortcut = _find_start_menu_shortcut(app_name)
         if shortcut:
             os.startfile(str(shortcut))  # noqa: S606
-            return {"ok": True, "launched": shortcut.name, "shortcut_path": str(shortcut)}
+            return {
+                "ok": True,
+                "launched": shortcut.name,
+                "shortcut_path": str(shortcut),
+            }
 
         return {
             "ok": False,
@@ -284,6 +310,7 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         media_action: str | None = None,
     ) -> dict[str, Any]:
         actions_done: list[str] = []
+        vol_error: str | None = None
 
         if volume_percent is not None:
             clamped = max(0, min(100, int(volume_percent)))
@@ -300,13 +327,19 @@ def register_windows_tools(registry: ToolRegistry) -> None:
                 finally:
                     comtypes.CoUninitialize()
             except Exception as exc:
-                actions_done.append(f"Volume scalar fallback ({exc})")
+                vol_error = f"Failed to set master volume: {exc}"
 
         if media_action and media_action in _VK_MEDIA:
             _tap_vk(_VK_MEDIA[media_action])
             actions_done.append(f"Triggered {media_action}")
 
-        return {"ok": True, "actions": actions_done}
+        if vol_error and not actions_done:
+            return {"ok": False, "error": vol_error, "actions": actions_done}
+        return {
+            "ok": vol_error is None,
+            "actions": actions_done,
+            **({"error": vol_error} if vol_error else {}),
+        }
 
     @registry.register(
         name="clipboard_tool",
@@ -365,7 +398,14 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         folder_clean = folder.strip()
         if not folder_clean:
             roots = [home / "Downloads", home / "Documents", home / "Desktop"]
-        elif folder_clean.lower() in ("downloads", "documents", "desktop", "pictures", "music", "videos"):
+        elif folder_clean.lower() in (
+            "downloads",
+            "documents",
+            "desktop",
+            "pictures",
+            "music",
+            "videos",
+        ):
             roots = [home / folder_clean.capitalize()]
         else:
             roots = [Path(folder_clean).expanduser()]
@@ -445,7 +485,10 @@ def register_windows_tools(registry: ToolRegistry) -> None:
                     "enum": ["move", "copy", "recycle"],
                     "description": "Operation to perform. 'recycle' safely sends the file to the Windows Recycle Bin.",
                 },
-                "source_path": {"type": "string", "description": "Full path of the source file."},
+                "source_path": {
+                    "type": "string",
+                    "description": "Full path of the source file.",
+                },
                 "destination_path": {
                     "type": "string",
                     "description": "Full destination path (required for move and copy).",
@@ -519,11 +562,13 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         summary_fn=lambda a: f"Run PowerShell: {a.get('command', '')}",
     )
     def run_powershell(command: str) -> dict[str, Any]:
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", command],
             capture_output=True,
             text=True,
             timeout=30,
+            creationflags=no_win,
         )
         return {
             "ok": proc.returncode == 0,
@@ -553,14 +598,20 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods "
             f"| Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={clamped}}} | Out-Null"
         )
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-Command", ps_cmd],
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=no_win,
         )
         if proc.returncode != 0:
-            return {"ok": False, "error": proc.stderr.strip() or "Display does not support WMI brightness."}
+            return {
+                "ok": False,
+                "error": proc.stderr.strip()
+                or "Display does not support WMI brightness.",
+            }
         return {"ok": True, "brightness_percent": clamped}
 
     @registry.register(
@@ -588,22 +639,39 @@ def register_windows_tools(registry: ToolRegistry) -> None:
             "required": ["action"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"System Power Action: {str(a.get('action', '')).upper()} this PC",
+        summary_fn=lambda a: (
+            f"System Power Action: {str(a.get('action', '')).upper()} this PC"
+        ),
     )
     def system_power_action(action: str) -> dict[str, Any]:
         act = action.strip().lower()
+        no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if act == "sleep":
             ps_sleep = (
                 "Add-Type -AssemblyName System.Windows.Forms; "
                 "[System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false) | Out-Null"
             )
-            subprocess.Popen(["powershell", "-NoProfile", "-Command", ps_sleep], shell=False)  # noqa: S603
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", ps_sleep],
+                shell=False,
+                creationflags=no_win,
+            )  # noqa: S603
             return {"ok": True, "action": "sleep"}
         if act == "restart":
-            subprocess.run(["shutdown", "/r", "/t", "5"], check=True)  # noqa: S603
+            subprocess.run(
+                ["shutdown", "/r", "/t", "5"],
+                check=True,
+                timeout=15,
+                creationflags=no_win,
+            )  # noqa: S603
             return {"ok": True, "action": "restart_in_5s"}
         if act == "shutdown":
-            subprocess.run(["shutdown", "/s", "/t", "5"], check=True)  # noqa: S603
+            subprocess.run(
+                ["shutdown", "/s", "/t", "5"],
+                check=True,
+                timeout=15,
+                creationflags=no_win,
+            )  # noqa: S603
             return {"ok": True, "action": "shutdown_in_5s"}
         return {"ok": False, "error": f"Unsupported power action: {action}"}
 
@@ -632,7 +700,11 @@ def register_windows_tools(registry: ToolRegistry) -> None:
 
         win = None
         if title_query.strip():
-            matches = [w for w in gw.getAllWindows() if title_query.lower() in (w.title or "").lower()]
+            matches = [
+                w
+                for w in gw.getAllWindows()
+                if title_query.lower() in (w.title or "").lower()
+            ]
             win = matches[0] if matches else None
         else:
             win = gw.getActiveWindow()
@@ -647,5 +719,21 @@ def register_windows_tools(registry: ToolRegistry) -> None:
         else:
             if win.isMinimized:
                 win.restore()
-            win.activate()
+            hwnd = int(getattr(win, "_hWnd", 0) or 0)
+            focused = False
+            if hwnd:
+                try:
+                    from openjarvis.win32_hands.desktop_agent import force_focus_hwnd
+
+                    focused = force_focus_hwnd(hwnd)
+                except Exception:
+                    focused = False
+            if not focused:
+                try:
+                    win.activate()
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "error": f"Failed to focus window '{win.title}': {exc}",
+                    }
         return {"ok": True, "action": action, "window": win.title}

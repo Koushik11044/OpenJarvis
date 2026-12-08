@@ -8,14 +8,13 @@ import logging
 import os
 import re
 import secrets
-from typing import Any
 import uuid
+from typing import Any
 
 from fastapi import WebSocket
 
-from openjarvis.win32_hands.config import JarvisConfig
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.browser import launch_in_browser
+from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     _find_window_by_query,
@@ -23,6 +22,7 @@ from openjarvis.win32_hands.desktop_agent import (
     send_key_chord,
     switch_chrome_tab_via_shortcut,
 )
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.chrome_bridge")
 
@@ -72,7 +72,9 @@ class ChromeBridgeHub:
                 presented.encode("utf-8"), expected_token.encode("utf-8")
             ):
                 self.last_auth_error = True
-                logger.warning("Rejected Chrome WebSocket connection with invalid bridge token.")
+                logger.warning(
+                    "Rejected Chrome WebSocket connection with invalid bridge token."
+                )
                 try:
                     await ws.close(code=1008)
                 except Exception:
@@ -101,6 +103,12 @@ class ChromeBridgeHub:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                if msg.get("type") == "ping":
+                    try:
+                        await ws.send_text(json.dumps({"type": "pong"}))
+                    except Exception:
+                        pass
+                    continue
                 req_id = msg.get("id")
                 if req_id and req_id in self._pending:
                     fut = self._pending.pop(req_id)
@@ -113,10 +121,14 @@ class ChromeBridgeHub:
                 self._ws = None
                 for fut in list(self._pending.values()):
                     if not fut.done():
-                        fut.set_exception(ConnectionError("Chrome extension disconnected"))
+                        fut.set_exception(
+                            ConnectionError("Chrome extension disconnected")
+                        )
                 self._pending.clear()
 
-    async def call(self, action: str, params: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+    async def call(
+        self, action: str, params: dict[str, Any] | None = None, timeout: float = 8.0
+    ) -> dict[str, Any]:
         if self._ws is None:
             return {"ok": False, "error": "chrome_extension_not_connected"}
         req_id = uuid.uuid4().hex[:10]
@@ -213,7 +225,9 @@ def register_chrome_bridge_tools(
                 return await hub.call("list_tabs")
             if action == "switch_tab":
                 fb = _SITE_FALLBACKS.get(q_clean.lower(), "")
-                return await hub.call("switch_tab", {"query": q_clean, "fallback_url": fb})
+                return await hub.call(
+                    "switch_tab", {"query": q_clean, "fallback_url": fb}
+                )
             if action == "close_tab":
                 return await hub.call("close_tab", {"query": q_clean})
             if action == "read_tab":
@@ -230,14 +244,22 @@ def register_chrome_bridge_tools(
             if action == "media_control":
                 return await hub.call(
                     "media_control",
-                    {"tab_query": q_clean, "command": text_or_target or "toggle", "value": value},
+                    {
+                        "tab_query": q_clean,
+                        "command": text_or_target or "toggle",
+                        "value": value,
+                    },
                 )
 
         # Automatic Focus-Safe Fallback when unpacked Chrome extension isn't loaded yet
         if action == "switch_tab":
-            res = await asyncio.to_thread(switch_chrome_tab_via_shortcut, q_clean, tracker)
+            res = await asyncio.to_thread(
+                switch_chrome_tab_via_shortcut, q_clean, tracker
+            )
             if not res.get("ok") and q_clean.lower() in _SITE_FALLBACKS:
-                return launch_in_browser(_SITE_FALLBACKS[q_clean.lower()], "chrome", config)
+                return launch_in_browser(
+                    _SITE_FALLBACKS[q_clean.lower()], "chrome", config
+                )
             return res
 
         if action == "type_in_tab":
@@ -251,15 +273,23 @@ def register_chrome_bridge_tools(
             }
 
         if action == "close_tab":
+
             def _close_chrome_tabs_fallback() -> dict[str, Any]:
                 import time
 
                 hwnd, title = _find_window_by_query("chrome")
                 if not hwnd or not force_focus_hwnd(hwnd):
-                    return {"ok": False, "error": "Google Chrome window is not currently open."}
+                    return {
+                        "ok": False,
+                        "error": "Google Chrome window is not currently open.",
+                    }
                 if "all" in q_clean.lower():
                     send_key_chord("ctrl+shift+w")
-                    return {"ok": True, "closed": "all_tabs_in_chrome_window", "window": title}
+                    return {
+                        "ok": True,
+                        "closed": "all_tabs_in_chrome_window",
+                        "window": title,
+                    }
                 if q_clean.lower() not in ("", "active", "current"):
                     switch_chrome_tab_via_shortcut(q_clean, tracker)
                     time.sleep(0.25)
@@ -280,18 +310,31 @@ def register_chrome_bridge_tools(
         parameters={
             "type": "object",
             "properties": {
-                "tab_query": {"type": "string", "description": "Target Chrome tab title/site."},
-                "target": {"type": "string", "description": "Button text or CSS selector to click."},
-                "summary": {"type": "string", "description": "Clear description of what clicking this button will do."},
+                "tab_query": {
+                    "type": "string",
+                    "description": "Target Chrome tab title/site.",
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Button text or CSS selector to click.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Clear description of what clicking this button will do.",
+                },
             },
             "required": ["target", "summary"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"Chrome Click Confirmation: {a.get('summary', a.get('target'))}",
+        summary_fn=lambda a: (
+            f"Chrome Click Confirmation: {a.get('summary', a.get('target'))}"
+        ),
     )
     async def chrome_confirm_click(
         target: str, summary: str, tab_query: str = "active"
     ) -> dict[str, Any]:
         if not hub.is_connected:
             return {"ok": False, "error": "Chrome Bridge Extension is not connected."}
-        return await hub.call("click_in_tab", {"tab_query": tab_query, "target": target})
+        return await hub.call(
+            "click_in_tab", {"tab_query": tab_query, "target": target}
+        )

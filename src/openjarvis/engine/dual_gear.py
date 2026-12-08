@@ -10,7 +10,8 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator, Sequence
-from dataclasses import is_dataclass, replace as _dc_replace
+from dataclasses import is_dataclass
+from dataclasses import replace as _dc_replace
 from typing import Any, Dict, List
 
 import httpx
@@ -30,7 +31,7 @@ from openjarvis.engine.openai_compat_engines import (
 logger = logging.getLogger(__name__)
 
 _GEMINI_CANDIDATES = (
-    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-flash-latest",
     "gemini-3-flash-preview",
@@ -51,7 +52,9 @@ def _estimate_ollama_num_ctx(
             return int(env_val)
         except ValueError:
             pass
-    msg_chars = sum(len(m.text) + (120 if getattr(m, "tool_calls", None) else 0) for m in messages)
+    msg_chars = sum(
+        len(m.text) + (120 if getattr(m, "tool_calls", None) else 0) for m in messages
+    )
     tool_chars = 0
     if tools:
         try:
@@ -73,23 +76,12 @@ def _estimate_ollama_num_ctx(
 def _needs_multimodal_or_long_ctx(
     messages: Sequence[Message], *, tools: Any = None
 ) -> bool:
-    total_chars = 0
     for m in messages:
         if getattr(m, "images", None):
             return True
         if m.metadata and m.metadata.get("image_bytes"):
             return True
-        total_chars += len(m.text)
-        for tc in getattr(m, "tool_calls", None) or ():
-            total_chars += len(str(getattr(tc, "name", ""))) + len(
-                str(getattr(tc, "arguments", ""))
-            )
-    if tools:
-        try:
-            total_chars += len(json.dumps(tools, ensure_ascii=False, default=str))
-        except Exception:
-            total_chars += len(str(tools))
-    return total_chars > 14500
+    return False
 
 
 def _decode_image_b64(raw_b64: str) -> bytes:
@@ -157,7 +149,11 @@ def _with_msg_content(msg: Any, text: str) -> Any:
 
 
 def _msg_chars(msg: Any) -> int:
-    tcalls = msg.get("tool_calls") if isinstance(msg, dict) else getattr(msg, "tool_calls", None)
+    tcalls = (
+        msg.get("tool_calls")
+        if isinstance(msg, dict)
+        else getattr(msg, "tool_calls", None)
+    )
     tc_len = 0
     if tcalls:
         for tc in tcalls:
@@ -214,7 +210,9 @@ def _fit_messages_for_local(
         sys_txt = _msg_content(sys_msg)
         sys_cap = max(800, char_budget // 2)
         if len(sys_txt) > sys_cap:
-            sys_msg = _with_msg_content(sys_msg, sys_txt[: sys_cap - len(suffix)] + suffix)
+            sys_msg = _with_msg_content(
+                sys_msg, sys_txt[: sys_cap - len(suffix)] + suffix
+            )
         head = [sys_msg]
         used = _msg_chars(sys_msg)
 
@@ -237,14 +235,17 @@ def _fit_messages_for_local(
     # If still over budget after keeping at least final turn, trim oversized non-system messages
     tail = body[start_idx:]
     total_tail = sum(_msg_chars(m) for m in tail)
-    avail_tail = max(800, char_budget - used + total_tail)
+    head_used = _msg_chars(head[0]) if head else 0
+    avail_tail = max(800, char_budget - head_used)
     if total_tail > avail_tail and tail:
         per_cap = max(400, avail_tail // len(tail))
         trimmed_tail: list[Any] = []
         for m in tail:
             txt = _msg_content(m)
             if len(txt) > per_cap:
-                trimmed_tail.append(_with_msg_content(m, txt[: per_cap - len(suffix)] + suffix))
+                trimmed_tail.append(
+                    _with_msg_content(m, txt[: per_cap - len(suffix)] + suffix)
+                )
             else:
                 trimmed_tail.append(m)
         tail = trimmed_tail
@@ -272,9 +273,10 @@ class DualGearEngine(InferenceEngine):
         self._openrouter_key = ""
         self._groq: GroqEngine | None = None
         self._cloud = CloudEngine()
-        self._ollama = OllamaEngine(
-            host=os.environ.get("OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
+        self._ollama_host = os.environ.get(
+            "OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
         )
+        self._ollama = OllamaEngine(host=self._ollama_host)
         self._local: OpenAICompatEngine | None = None
         self._openrouter: OpenAICompatEngine | None = None
         self._local_model_cache: tuple[float, str] | None = None
@@ -295,15 +297,25 @@ class DualGearEngine(InferenceEngine):
         if self._openrouter is not None:
             self._openrouter.close()
 
+        if self._cloud is not None and hasattr(self._cloud, "close"):
+            try:
+                self._cloud.close()
+            except Exception:
+                pass
+
         self._gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
         self._groq_key = os.environ.get("GROQ_API_KEY", "").strip()
         self._openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
         self._openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
         self._groq = GroqEngine(api_key=self._groq_key) if self._groq_key else None
         self._cloud = CloudEngine()
-        ollama_host = os.environ.get("OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
-        self._ollama.close()
-        self._ollama = OllamaEngine(host=ollama_host)
+        ollama_host = os.environ.get(
+            "OLLAMA_HOST", os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        )
+        if ollama_host != getattr(self, "_ollama_host", None):
+            self._ollama.close()
+            self._ollama = OllamaEngine(host=ollama_host)
+            self._ollama_host = ollama_host
         local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
         self._local = (
             OpenAICompatEngine(
@@ -346,7 +358,9 @@ class DualGearEngine(InferenceEngine):
             if (now - ts) < 30.0:
                 return dict(cached)
 
-        configured = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b").strip() or "qwen2.5:3b"
+        configured = (
+            os.environ.get("OLLAMA_MODEL", "qwen2.5:3b").strip() or "qwen2.5:3b"
+        )
         models: list[str] = []
         online = False
         try:
@@ -367,7 +381,9 @@ class DualGearEngine(InferenceEngine):
 
     def _resolve_ollama_model(self) -> str:
         st = self.ollama_status()
-        return str(st.get("active_model") or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")).strip()
+        return str(
+            st.get("active_model") or os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
+        ).strip()
 
     def _get_google_client(self) -> Any:
         if self._google_client is None and self._gemini_key:
@@ -402,7 +418,11 @@ class DualGearEngine(InferenceEngine):
                 )
                 resp.raise_for_status()
                 data = resp.json().get("data") or []
-                models = [str(m.get("id") or "") for m in data if isinstance(m, dict) and m.get("id")]
+                models = [
+                    str(m.get("id") or "")
+                    for m in data
+                    if isinstance(m, dict) and m.get("id")
+                ]
             except Exception:
                 models = []
         if models:
@@ -413,20 +433,22 @@ class DualGearEngine(InferenceEngine):
 
     @staticmethod
     def _resolve_openrouter_model(requested_model: str) -> str:
-        configured_groq = os.environ.get("GROQ_MODEL", "").strip()
-        req = (requested_model or "").strip()
-        if req and "/" in req and req != configured_groq:
-            return req
-        return (
-            os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
+        or_default = (
+            os.environ.get(
+                "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
+            ).strip()
             or "meta-llama/llama-3.3-70b-instruct:free"
         )
+        req = (requested_model or "").strip()
+        if req and "/" in req and (req.endswith(":free") or req == or_default):
+            return req
+        return or_default
 
     def _provider_order(self, *, multimodal: bool = False) -> list[str]:
         pref = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
         has_local = self._local is not None
-        if pref == "litellm":
-            return ["litellm", "local", "ollama"] if has_local else ["litellm", "ollama"]
+        if pref in ("litellm", "free_llm"):
+            return ["litellm", "ollama"]
         if pref == "local":
             return ["local", "ollama"] if has_local else ["local"]
         if pref == "hybrid":
@@ -449,10 +471,16 @@ class DualGearEngine(InferenceEngine):
             chain.append("ollama")
             return chain
         if pref == "ollama":
-            return ["local", "ollama"] if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1" else ["ollama"]
+            return (
+                ["local", "ollama"]
+                if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1"
+                else ["ollama"]
+            )
         if pref == "openrouter":
             chain: list[str] = ["openrouter"]
-            fb_order = ("gemini", "openai") if multimodal else ("groq", "gemini", "openai")
+            fb_order = (
+                ("gemini", "openai") if multimodal else ("groq", "gemini", "openai")
+            )
             for fb in fb_order:
                 if {
                     "groq": bool(self._groq_key),
@@ -495,20 +523,29 @@ class DualGearEngine(InferenceEngine):
         return chain
 
     def _gemini_model_candidates(self, requested_model: str) -> list[str]:
-        primary = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+        primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
         if requested_model and "gemini" in requested_model.lower():
             primary = requested_model.strip()
         out: list[str] = []
         for c in (primary, *_GEMINI_CANDIDATES):
             if c and c not in self._dead_gemini_models and c not in out:
                 out.append(c)
-        return out or ["gemini-2.5-flash", "gemini-flash-latest"]
+        return out or ["gemini-3.5-flash-lite", "gemini-flash-latest"]
 
     @staticmethod
     def _resolve_groq_model(requested_model: str) -> str:
-        groq_model = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
+        groq_model = (
+            os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+            or "openai/gpt-oss-120b"
+        )
         req = (requested_model or "").strip()
-        if req and "/" in req and not req.endswith(":free"):
+        or_cfg = os.environ.get("OPENROUTER_MODEL", "").strip()
+        if (
+            req
+            and req != or_cfg
+            and not req.endswith(":free")
+            and not req.startswith(("anthropic/", "google/"))
+        ):
             return req
         return groq_model
 
@@ -530,6 +567,7 @@ class DualGearEngine(InferenceEngine):
         system_parts: list[str] = []
         contents: list[Any] = []
         unsigned_tool_call_ids: set[str] = set()
+
         def _append_user_parts(parts_list: list[Any]) -> None:
             if not parts_list:
                 return
@@ -546,7 +584,8 @@ class DualGearEngine(InferenceEngine):
                 t_name = m.name or "tool"
                 t_cid = m.tool_call_id or ""
                 if t_cid in unsigned_tool_call_ids or (
-                    t_cid not in self._native_gemini_calls and t_cid not in self._thought_sigs
+                    t_cid not in self._native_gemini_calls
+                    and t_cid not in self._thought_sigs
                 ):
                     parts_list: list[Any] = [
                         genai_types.Part.from_text(
@@ -564,7 +603,9 @@ class DualGearEngine(InferenceEngine):
                     parts_list.append(
                         genai_types.Part.from_bytes(
                             data=bytes(raw_img),
-                            mime_type=str((m.metadata or {}).get("image_mime") or "image/png"),
+                            mime_type=str(
+                                (m.metadata or {}).get("image_mime") or "image/png"
+                            ),
                         )
                     )
                 _append_user_parts(parts_list)
@@ -575,7 +616,10 @@ class DualGearEngine(InferenceEngine):
                 tcs = m.tool_calls or []
                 if tcs:
                     all_native = all(
-                        (tc.id in self._native_gemini_calls or tc.id in self._thought_sigs)
+                        (
+                            tc.id in self._native_gemini_calls
+                            or tc.id in self._thought_sigs
+                        )
                         for tc in tcs
                     )
                     if all_native:
@@ -601,30 +645,43 @@ class DualGearEngine(InferenceEngine):
                             called_desc.append(f"{tc.name}({tc.arguments})")
                         parts_list.append(
                             genai_types.Part.from_text(
-                                text="[Previously executed tools: " + "; ".join(called_desc) + "]"
+                                text="[Previously executed tools: "
+                                + "; ".join(called_desc)
+                                + "]"
                             )
                         )
                 if parts_list:
                     contents.append(genai_types.Content(role="model", parts=parts_list))
             else:
-                parts_list = [genai_types.Part.from_text(text=m.text or "Analyze attached image.")]
+                parts_list = [
+                    genai_types.Part.from_text(text=m.text or "Analyze attached image.")
+                ]
                 raw_img = (m.metadata or {}).get("image_bytes")
                 if isinstance(raw_img, (bytes, bytearray)):
-                    parts_list.append(
-                        genai_types.Part.from_bytes(
-                            data=bytes(raw_img),
-                            mime_type=str((m.metadata or {}).get("image_mime") or "image/png"),
-                        )
+                    from openjarvis.engine.litellm_router import _detect_image_mime
+
+                    raw_b = bytes(raw_img)
+                    mime = _detect_image_mime(
+                        raw_b, str((m.metadata or {}).get("image_mime") or "image/png")
                     )
-                for b64 in getattr(m, "images", None) or ():
-                    try:
-                        parts_list.append(
-                            genai_types.Part.from_bytes(
-                                data=_decode_image_b64(b64), mime_type="image/png"
+                    parts_list.append(
+                        genai_types.Part.from_bytes(data=raw_b, mime_type=mime)
+                    )
+                else:
+                    for b64 in getattr(m, "images", None) or ():
+                        try:
+                            from openjarvis.engine.litellm_router import (
+                                _detect_image_mime,
                             )
-                        )
-                    except Exception:
-                        pass
+
+                            raw_b = _decode_image_b64(b64)
+                            parts_list.append(
+                                genai_types.Part.from_bytes(
+                                    data=raw_b, mime_type=_detect_image_mime(raw_b)
+                                )
+                            )
+                        except Exception:
+                            pass
                 _append_user_parts(parts_list)
 
         config = genai_types.GenerateContentConfig(
@@ -638,7 +695,9 @@ class DualGearEngine(InferenceEngine):
         if raw_tools:
             from openjarvis.engine.cloud import _convert_tools_to_google
 
-            config.tools = [{"function_declarations": _convert_tools_to_google(raw_tools)}]
+            config.tools = [
+                {"function_declarations": _convert_tools_to_google(raw_tools)}
+            ]
 
         last_exc: Exception | None = None
         unavail_attempts = 0
@@ -654,15 +713,24 @@ class DualGearEngine(InferenceEngine):
                 text_parts: list[str] = []
                 tool_calls: list[Dict[str, Any]] = []
                 cands = getattr(resp, "candidates", None) or []
+                finish_reason = ""
                 if cands:
-                    for idx, part in enumerate(getattr(cands[0].content, "parts", None) or []):
+                    finish_reason = str(getattr(cands[0], "finish_reason", "") or "")
+                    for idx, part in enumerate(
+                        getattr(cands[0].content, "parts", None) or []
+                    ):
                         fc = getattr(part, "function_call", None)
                         if fc:
                             fc_args = dict(fc.args) if hasattr(fc.args, "items") else {}
-                            tc_id = f"gem_{idx}_{fc.name}_{len(self._native_gemini_calls)}"
+                            tc_id = (
+                                f"gem_{idx}_{fc.name}_{len(self._native_gemini_calls)}"
+                            )
                             if len(self._native_gemini_calls) >= 256:
-                                self._native_gemini_calls.clear()
-                                self._thought_sigs.clear()
+                                for old_id in list(self._thought_sigs.keys())[:-64]:
+                                    self._thought_sigs.pop(old_id, None)
+                                self._native_gemini_calls = set(
+                                    list(self._native_gemini_calls)[-64:]
+                                )
                             self._native_gemini_calls.add(tc_id)
                             sig = getattr(part, "thought_signature", None)
                             if sig is not None:
@@ -676,6 +744,15 @@ class DualGearEngine(InferenceEngine):
                             )
                         elif getattr(part, "text", None):
                             text_parts.append(part.text)
+                if (
+                    not text_parts
+                    and not tool_calls
+                    and finish_reason
+                    and "STOP" not in finish_reason.upper()
+                ):
+                    raise EngineConnectionError(
+                        f"Gemini blocked or empty response (finish_reason={finish_reason})"
+                    )
                 um = getattr(resp, "usage_metadata", None)
                 ptok = getattr(um, "prompt_token_count", 0) if um else 0
                 ctok = getattr(um, "candidates_token_count", 0) if um else 0
@@ -696,7 +773,11 @@ class DualGearEngine(InferenceEngine):
             except Exception as exc:
                 last_exc = exc
                 msg_low = str(exc).lower()
-                if "404" in msg_low or "not_found" in msg_low or "no longer available" in msg_low:
+                if (
+                    "404" in msg_low
+                    or "not_found" in msg_low
+                    or "no longer available" in msg_low
+                ):
                     self._dead_gemini_models.add(gem_model)
                 logger.warning("DualGear Gemini '%s' failed: %s", gem_model, exc)
                 if "400" in msg_low or "invalid_argument" in msg_low:
@@ -793,7 +874,9 @@ class DualGearEngine(InferenceEngine):
                     ol_model = self._resolve_ollama_model()
                     ol_kw = dict(kwargs)
                     ol_kw["num_ctx"] = _estimate_ollama_num_ctx(
-                        messages, tools=ol_kw.get("tools"), override=ol_kw.get("num_ctx")
+                        messages,
+                        tools=ol_kw.get("tools"),
+                        override=ol_kw.get("num_ctx"),
                     )
                     return self._ollama.generate(
                         messages,
@@ -805,11 +888,15 @@ class DualGearEngine(InferenceEngine):
             except Exception as exc:
                 last_exc = exc
                 provider_errors.append(f"{provider}: {exc}")
-                logger.warning("DualGear provider '%s' failed (%s); failing over", provider, exc)
+                logger.warning(
+                    "DualGear provider '%s' failed (%s); failing over", provider, exc
+                )
 
         if len(provider_errors) > 1:
             raise EngineConnectionError(" | ".join(provider_errors[:3]))
-        raise last_exc or EngineConnectionError("No healthy AI provider available in DualGearEngine")
+        raise last_exc or EngineConnectionError(
+            "No healthy AI provider available in DualGearEngine"
+        )
 
     async def stream(
         self,
@@ -821,7 +908,11 @@ class DualGearEngine(InferenceEngine):
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         async for chunk in self.stream_full(
-            messages, model=model, temperature=temperature, max_tokens=max_tokens, **kwargs
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
         ):
             if chunk.content:
                 yield chunk.content
@@ -852,8 +943,7 @@ class DualGearEngine(InferenceEngine):
                     ):
                         emitted = True
                         yield ch
-                    if emitted:
-                        return
+                    return
                 elif provider == "groq" and self._groq is not None and not multimodal:
                     groq_model = self._resolve_groq_model(model)
                     async for ch in self._groq.stream_full(
@@ -924,6 +1014,9 @@ class DualGearEngine(InferenceEngine):
                     fitted_msgs = _fit_messages_for_local(
                         messages, tools=local_kw.get("tools"), max_tokens=max_tokens
                     )
+                    from openjarvis.engine.litellm_router import _ThinkStreamFilter
+
+                    think_filter = _ThinkStreamFilter()
                     async for ch in self._local.stream_full(
                         fitted_msgs,
                         model=local_model,
@@ -931,14 +1024,38 @@ class DualGearEngine(InferenceEngine):
                         max_tokens=max_tokens,
                         **local_kw,
                     ):
+                        if ch.content:
+                            cleaned = think_filter.feed(ch.content)
+                            if cleaned:
+                                emitted = True
+                                yield StreamChunk(
+                                    content=cleaned,
+                                    tool_calls=ch.tool_calls,
+                                    finish_reason=ch.finish_reason,
+                                    usage=ch.usage,
+                                )
+                            elif ch.tool_calls or ch.finish_reason:
+                                yield StreamChunk(
+                                    content="",
+                                    tool_calls=ch.tool_calls,
+                                    finish_reason=ch.finish_reason,
+                                    usage=ch.usage,
+                                )
+                        else:
+                            emitted = True
+                            yield ch
+                    tail_txt = think_filter.flush()
+                    if tail_txt:
                         emitted = True
-                        yield ch
+                        yield StreamChunk(content=tail_txt)
                     return
                 elif provider == "ollama":
                     ol_model = await asyncio.to_thread(self._resolve_ollama_model)
                     ol_kw = dict(kwargs)
                     ol_kw["num_ctx"] = _estimate_ollama_num_ctx(
-                        messages, tools=ol_kw.get("tools"), override=ol_kw.get("num_ctx")
+                        messages,
+                        tools=ol_kw.get("tools"),
+                        override=ol_kw.get("num_ctx"),
                     )
                     async for ch in self._ollama.stream_full(
                         messages,

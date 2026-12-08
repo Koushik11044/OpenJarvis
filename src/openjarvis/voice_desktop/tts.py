@@ -5,20 +5,21 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
-from pathlib import Path
 import re
 import subprocess
 import tempfile
 import threading
+import time
 import wave
+from pathlib import Path
 
 import edge_tts
 import miniaudio
 import numpy as np
 import sounddevice as sd
 
-from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.bus import EventBus
+from openjarvis.win32_hands.config import JarvisConfig
 
 logger = logging.getLogger("jarvis.tts")
 
@@ -58,7 +59,9 @@ def summarize_for_speech(text: str, *, max_chars: int = 340) -> str:
     return f"{summary} Full details are on screen, Sir."
 
 
-def _coalesce_sentences(sentences: list[str], *, max_chunk_chars: int = 440) -> list[str]:
+def _coalesce_sentences(
+    sentences: list[str], *, max_chunk_chars: int = 440
+) -> list[str]:
     """Merge short sentences into natural speech chunks to eliminate inter-sentence gaps."""
     out: list[str] = []
     buf = ""
@@ -84,7 +87,9 @@ def _parse_rate_multiplier(rate_str: str) -> float:
     return max(0.6, min(1.8, 1.0 + pct / 100.0))
 
 
-def _synthesize_winrt_wav_sync(text: str, *, voice_hint: str = "", rate: str = "+15%") -> bytes:
+def _synthesize_winrt_wav_sync(
+    text: str, *, voice_hint: str = "", rate: str = "+15%"
+) -> bytes:
     """Synthesize natural OneCore speech in ~50ms in-process (0 subprocesses, $0 offline)."""
     from winsdk.windows.media.speechsynthesis import SpeechSynthesizer
     from winsdk.windows.storage.streams import DataReader
@@ -94,11 +99,33 @@ def _synthesize_winrt_wav_sync(text: str, *, voice_hint: str = "", rate: str = "
         voices = list(SpeechSynthesizer.all_voices)
         hint_low = (voice_hint or "").strip().lower()
         chosen = None
-        if hint_low and "neural" not in hint_low:
-            chosen = next((v for v in voices if hint_low in v.display_name.lower()), None)
+        if hint_low:
+            edge_map = (
+                ("ryan", ("george", "ryan", "mark")),
+                ("sonia", ("hazel", "sonia", "zira")),
+                ("guy", ("david", "mark")),
+                ("prabhat", ("ravi", "heera")),
+            )
+            mapped_prefs = next(
+                (prefs for key, prefs in edge_map if key in hint_low), ()
+            )
+            if mapped_prefs:
+                for pref in mapped_prefs:
+                    chosen = next(
+                        (v for v in voices if pref in v.display_name.lower()),
+                        None,
+                    )
+                    if chosen is not None:
+                        break
+            elif "neural" not in hint_low:
+                chosen = next(
+                    (v for v in voices if hint_low in v.display_name.lower()), None
+                )
         if chosen is None:
             for pref in ("Mark", "Ravi", "David", "George", "Ryan"):
-                chosen = next((v for v in voices if pref.lower() in v.display_name.lower()), None)
+                chosen = next(
+                    (v for v in voices if pref.lower() in v.display_name.lower()), None
+                )
                 if chosen is not None:
                     break
         if chosen is not None:
@@ -137,13 +164,17 @@ class NeuralTTS:
         # Respect caller/test monkeypatching of _synthesize_mp3 explicitly
         if "_synthesize_mp3" in self.__dict__:
             return False
-        prov = (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        prov = (
+            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        )
         return prov in ("winrt", "local", "fast", "auto")
 
     def _prefers_sherpa(self) -> bool:
         if "_synthesize_mp3" in self.__dict__:
             return False
-        prov = (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        prov = (
+            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        )
         return prov == "sherpa"
 
     def _synthesize_sherpa_wav(self, text: str) -> bytes:
@@ -165,9 +196,7 @@ class NeuralTTS:
             return
 
         sentences = [
-            s.strip()
-            for s in re.split(r"(?<=[.!?])\s+", spoken)
-            if s.strip()
+            s.strip() for s in re.split(r"(?<=[.!?])\s+", spoken) if s.strip()
         ] or [spoken]
         batched = _coalesce_sentences(sentences, max_chunk_chars=440)
 
@@ -196,7 +225,9 @@ class NeuralTTS:
             offline = bool(self.config.runtime.offline_mode)
             use_winrt = self._prefers_winrt() or offline
             use_sherpa = self._prefers_sherpa()
-            audio_q: asyncio.Queue[tuple[str, bytes | str] | None] = asyncio.Queue(maxsize=4)
+            audio_q: asyncio.Queue[tuple[str, bytes | str] | None] = asyncio.Queue(
+                maxsize=4
+            )
 
             async def _producer() -> None:
                 try:
@@ -219,7 +250,9 @@ class NeuralTTS:
                                     await audio_q.put(("wav", wav_bytes))
                                     continue
                             except Exception as exc:
-                                logger.debug("Sherpa TTS skipped (%s); trying WinRT/Edge", exc)
+                                logger.debug(
+                                    "Sherpa TTS skipped (%s); trying WinRT/Edge", exc
+                                )
 
                         if use_winrt or use_sherpa:
                             try:
@@ -230,7 +263,9 @@ class NeuralTTS:
                                     await audio_q.put(("wav", wav_bytes))
                                     continue
                             except Exception as exc:
-                                logger.debug("WinRT TTS skipped (%s); trying Edge/SAPI", exc)
+                                logger.debug(
+                                    "WinRT TTS skipped (%s); trying Edge/SAPI", exc
+                                )
 
                         mp3_bytes = b""
                         if not offline:
@@ -267,11 +302,17 @@ class NeuralTTS:
                             break
                         kind, payload = item
                         if kind == "mp3" and isinstance(payload, bytes):
-                            await asyncio.to_thread(self._play_mp3_blocking, payload, loop)
+                            await asyncio.to_thread(
+                                self._play_mp3_blocking, payload, loop
+                            )
                         elif kind == "wav" and isinstance(payload, bytes):
-                            await asyncio.to_thread(self._play_wav_blocking, payload, loop)
+                            await asyncio.to_thread(
+                                self._play_wav_blocking, payload, loop
+                            )
                         elif isinstance(payload, str):
-                            await asyncio.to_thread(self._speak_windows_offline_blocking, payload, loop)
+                            await asyncio.to_thread(
+                                self._speak_windows_offline_blocking, payload, loop
+                            )
                 else:
                     await asyncio.to_thread(self._consume_and_play_sync, audio_q, loop)
             finally:
@@ -281,7 +322,9 @@ class NeuralTTS:
                 await self.bus.emit("audio_level", source="tts", level=0.0)
 
     def _consume_and_play_sync(
-        self, audio_q: asyncio.Queue[tuple[str, bytes | str] | None], loop: asyncio.AbstractEventLoop
+        self,
+        audio_q: asyncio.Queue[tuple[str, bytes | str] | None],
+        loop: asyncio.AbstractEventLoop,
     ) -> None:
         """Keep one OutputStream open per sample rate across all chunks (0ms hardware gaps)."""
         active_stream: sd.OutputStream | None = None
@@ -300,7 +343,9 @@ class NeuralTTS:
                 kind, payload = item
                 if kind in ("wav", "mp3") and isinstance(payload, bytes):
                     samples, sr = (
-                        self._decode_wav_bytes(payload) if kind == "wav" else self._decode_mp3_bytes(payload)
+                        self._decode_wav_bytes(payload)
+                        if kind == "wav"
+                        else self._decode_mp3_bytes(payload)
                     )
                     if samples.size == 0 or sr <= 0:
                         continue
@@ -311,10 +356,25 @@ class NeuralTTS:
                                 active_stream.close()
                             except Exception:
                                 pass
-                        active_stream = sd.OutputStream(samplerate=sr, channels=1, dtype="int16")
+                        active_stream = sd.OutputStream(
+                            samplerate=sr, channels=1, dtype="int16"
+                        )
                         active_stream.start()
                         active_sr = sr
-                    self._write_pcm_frames(samples, sr, active_stream, loop)
+                    try:
+                        self._write_pcm_frames(samples, sr, active_stream, loop)
+                    except sd.PortAudioError:
+                        try:
+                            active_stream.close()
+                        except Exception:
+                            pass
+                        active_stream = sd.OutputStream(
+                            samplerate=sr, channels=1, dtype="int16"
+                        )
+                        active_stream.start()
+                        active_sr = sr
+                        if not self._stop_flag.is_set():
+                            self._write_pcm_frames(samples, sr, active_stream, loop)
                 elif isinstance(payload, str):
                     self._speak_windows_offline_blocking(payload, loop)
         except Exception as exc:
@@ -376,13 +436,17 @@ class NeuralTTS:
             if not loop.is_closed():
                 try:
                     asyncio.run_coroutine_threadsafe(
-                        self.bus.emit("audio_level", source="tts", level=round(min(1.0, rms), 3)),
+                        self.bus.emit(
+                            "audio_level", source="tts", level=round(min(1.0, rms), 3)
+                        ),
                         loop,
                     )
                 except RuntimeError:
                     pass
 
-    def _play_wav_blocking(self, wav_bytes: bytes, loop: asyncio.AbstractEventLoop) -> None:
+    def _play_wav_blocking(
+        self, wav_bytes: bytes, loop: asyncio.AbstractEventLoop
+    ) -> None:
         samples, sr = self._decode_wav_bytes(wav_bytes)
         if samples.size == 0 or sr <= 0:
             return
@@ -392,7 +456,9 @@ class NeuralTTS:
         except Exception as exc:
             logger.warning("Audio output device unavailable: %s", exc)
 
-    def _speak_windows_offline_blocking(self, text: str, loop: asyncio.AbstractEventLoop) -> None:
+    def _speak_windows_offline_blocking(
+        self, text: str, loop: asyncio.AbstractEventLoop
+    ) -> None:
         """100% offline Windows synthesis (WinRT OneCore 50ms -> SAPI5 fallback)."""
         try:
             wav_bytes = _synthesize_winrt_wav_sync(
@@ -418,14 +484,23 @@ class NeuralTTS:
                 f"$s.Speak('{escaped_text}'); "
                 "$s.Dispose()"
             )
-            subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-Command", ps_cmd],
-                capture_output=True,
-                timeout=12,
-                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
             )
-            if not self._stop_flag.is_set():
+            deadline = time.monotonic() + 12.0
+            while proc.poll() is None:
+                if self._stop_flag.is_set() or time.monotonic() >= deadline:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        proc.kill()
+                    break
+                time.sleep(0.05)
+            if proc.returncode == 0 and not self._stop_flag.is_set():
                 self._play_wav_blocking(tmp_path.read_bytes(), loop)
         except Exception as exc:
             logger.warning("Offline Windows TTS fallback failed: %s", exc)
@@ -447,7 +522,9 @@ class NeuralTTS:
                 chunks.extend(item["data"])
         return bytes(chunks)
 
-    def _play_mp3_blocking(self, mp3_bytes: bytes, loop: asyncio.AbstractEventLoop) -> None:
+    def _play_mp3_blocking(
+        self, mp3_bytes: bytes, loop: asyncio.AbstractEventLoop
+    ) -> None:
         samples, sr = self._decode_mp3_bytes(mp3_bytes)
         if samples.size == 0:
             return

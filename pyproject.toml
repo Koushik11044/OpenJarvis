@@ -337,6 +337,15 @@ select = ["E", "F", "I", "W"]
 # research_loop.py carries long prompt strings too (documented in CLAUDE.md);
 # the ignore was missing here.
 "src/openjarvis/agents/research_loop.py" = ["E501"]
+"src/openjarvis/agents/guarded_desktop.py" = ["E501"]
+"src/openjarvis/core/tool_pruner.py" = ["E501"]
+"src/openjarvis/engine/dual_gear.py" = ["E501"]
+"src/openjarvis/engine/litellm_router.py" = ["E501"]
+"src/openjarvis/server/hud_app.py" = ["E501"]
+"src/openjarvis/server/hud_bridge_routes.py" = ["E501"]
+"src/openjarvis/tools/win32_pack.py" = ["E501"]
+"src/openjarvis/voice_desktop/*.py" = ["E501"]
+"src/openjarvis/win32_hands/*.py" = ["E501"]
 
 [dependency-groups]
 dev = [

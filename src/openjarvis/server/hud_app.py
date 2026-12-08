@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import logging
+import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -110,7 +111,9 @@ _DESKTOP_CORS_ORIGINS = [
 ]
 
 
-def _resolve_oj_config_and_trace_db(custom_store: MemoryStore | None) -> tuple[OJConfig, str]:
+def _resolve_oj_config_and_trace_db(
+    custom_store: MemoryStore | None,
+) -> tuple[OJConfig, str]:
     """Keep OpenJarvis TOML config + trace DB isolated cleanly when running with custom test stores."""
     try:
         oj_cfg = load_oj_config()
@@ -142,7 +145,9 @@ def create_jarvis_app(
     bus = EventBus(core_bus=core_bus)
 
     owns_store = custom_store is None
-    store: MemoryStore = custom_store if custom_store is not None else UnifiedDesktopStore()
+    store: MemoryStore = (
+        custom_store if custom_store is not None else UnifiedDesktopStore()
+    )
     registry = ToolRegistry()
     brave = BraveController(desktop_config)
     window_tracker = ExternalWindowTracker()
@@ -177,9 +182,19 @@ def create_jarvis_app(
         stop_speech_fn=tts.stop if enable_hardware_loops else None,
     )
 
-    watch_manager = BackgroundWatchManager(orchestrator=orchestrator, chrome_hub=chrome_hub)
+    watch_manager = BackgroundWatchManager(
+        orchestrator=orchestrator, chrome_hub=chrome_hub
+    )
     clipboard_watcher = ClipboardVaultWatcher(store, bus=bus)
     undo_manager = UndoManager()
+    _mic_waiter: list[Any] = []
+
+    def _wait_mic(t: float = 0.4) -> bool:
+        return bool(_mic_waiter[0](t)) if _mic_waiter else True
+
+    def _voice_barge_in() -> Any:
+        return orchestrator.interrupt(cancel_approvals=False)
+
     dictation = DictationController(
         config=desktop_config,
         bus=bus,
@@ -188,8 +203,10 @@ def create_jarvis_app(
         llm=orchestrator.llm,
         tracker=window_tracker,
         undo_manager=undo_manager,
+        on_barge_in=_voice_barge_in,
+        mic_release_fn=_wait_mic,
     )
-    gemini_live = GeminiLiveCopilot(desktop_config, bus)
+    gemini_live = GeminiLiveCopilot(desktop_config, bus, mic_release_fn=_wait_mic)
     smart_trigger = SmartHoldTrigger(
         config=desktop_config,
         bus=bus,
@@ -198,7 +215,8 @@ def create_jarvis_app(
         on_agent_command=lambda txt: orchestrator.handle_user_input(
             txt, channel="voice", speak_reply=True
         ),
-        on_barge_in=orchestrator.interrupt,
+        on_barge_in=_voice_barge_in,
+        mic_release_fn=_wait_mic,
     )
     meeting_scribe = SystemAudioScribe(stt=stt, store=store, bus=bus)
     smtc_watcher = SmtcMediaWatcher(bus)
@@ -285,13 +303,14 @@ def create_jarvis_app(
         on_utterance=lambda txt: orchestrator.handle_user_input(
             txt, channel="voice", speak_reply=True
         ),
-        on_barge_in=orchestrator.interrupt,
+        on_barge_in=lambda: orchestrator.interrupt(cancel_approvals=False),
         is_external_mic_busy=lambda: (
             bool(smart_trigger._capturing)
             or bool(dictation._recording)
             or bool(desktop_config.runtime.live_copilot_active)
         ),
     )
+    _mic_waiter.append(voice.wait_mic_released)
     if enable_hardware_loops:
         orchestrator.on_voice_turn_done = voice.arm_followup_window
 
@@ -392,11 +411,15 @@ def create_jarvis_app(
                     payload["agent"] = getattr(tr, "agent", "")
             elif isinstance(event.data, dict):
                 payload["data"] = {
-                    k: v for k, v in event.data.items() if isinstance(v, (str, int, float, bool))
+                    k: v
+                    for k, v in event.data.items()
+                    if isinstance(v, (str, int, float, bool))
                 }
             try:
                 loop.call_soon_threadsafe(
-                    lambda p=payload: asyncio.create_task(bus.emit("openjarvis_event", **p))
+                    lambda p=payload: asyncio.create_task(
+                        bus.emit("openjarvis_event", **p)
+                    )
                 )
             except RuntimeError:
                 pass
@@ -408,7 +431,13 @@ def create_jarvis_app(
                 bridge_subs.append((ev_type, _forward_core_event))
 
         if enable_hardware_loops and mcp_manager.configured_servers():
-            await mcp_manager.reload_servers()
+            bg_tasks = getattr(app.state, "_bg_tasks", None)
+            if bg_tasks is None:
+                bg_tasks = set()
+                app.state._bg_tasks = bg_tasks
+            mcp_task = asyncio.create_task(mcp_manager.reload_servers())
+            bg_tasks.add(mcp_task)
+            mcp_task.add_done_callback(bg_tasks.discard)
         if enable_hardware_loops:
             ensure_per_monitor_dpi_aware()
             window_tracker.start()
@@ -437,7 +466,8 @@ def create_jarvis_app(
         smart_trigger.stop()
         await gemini_live.stop()
         meeting_scribe.stop_session()
-        smtc_watcher.stop()
+        await smtc_watcher.aclose()
+        await stt.aclose()
         recall_watcher.stop()
         clipboard_watcher.stop()
         watch_manager.stop()
@@ -448,7 +478,10 @@ def create_jarvis_app(
         mcp_manager.close_all()
         try:
             import subprocess as _sub
-            from openjarvis.win32_hands.agent_browser_tool import find_agent_browser_binary
+
+            from openjarvis.win32_hands.agent_browser_tool import (
+                find_agent_browser_binary,
+            )
 
             ab_bin = find_agent_browser_binary()
             if ab_bin:
@@ -467,8 +500,14 @@ def create_jarvis_app(
             _pw_session.close()
         except Exception:
             pass
-        for t in list(getattr(app.state, "_bg_tasks", ())):
+        pending_bg = list(getattr(app.state, "_bg_tasks", ()))
+        for t in pending_bg:
             t.cancel()
+        if pending_bg:
+            try:
+                await asyncio.gather(*pending_bg, return_exceptions=True)
+            except Exception:
+                pass
         try:
             await orchestrator.llm.aclose()
         except Exception:
@@ -516,7 +555,13 @@ def __getattr__(name: str) -> Any:
 def main() -> None:
     import uvicorn
 
+    from openjarvis.server.auth_middleware import check_bind_safety
+
     cfg = load_config()
+    check_bind_safety(
+        cfg.backend_host,
+        api_key=os.environ.get("OPENJARVIS_API_KEY", "").strip(),
+    )
     created_app = create_jarvis_app()
     uv_cfg = uvicorn.Config(
         created_app,
