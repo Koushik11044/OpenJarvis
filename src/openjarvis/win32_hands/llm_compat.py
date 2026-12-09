@@ -52,6 +52,7 @@ class LLMRouter:
         self._engine = engine
         self._env_fingerprint: tuple[str, ...] | None = None
         self.last_model_used: str = ""
+        self.last_latency_ms: float = 0.0
 
     @staticmethod
     def _set_or_clear_env(key: str, value: str) -> None:
@@ -329,8 +330,13 @@ class LLMRouter:
                 ),
                 timeout=95.0,
             )
-        if isinstance(raw, dict) and raw.get("model"):
-            self.last_model_used = str(raw["model"])
+        if isinstance(raw, dict):
+            if raw.get("model"):
+                self.last_model_used = str(raw["model"])
+            if raw.get("latency_ms") is not None:
+                self.last_latency_ms = float(raw["latency_ms"])
+        elif hasattr(eng, "last_latency_ms") and eng.last_latency_ms:
+            self.last_latency_ms = float(eng.last_latency_ms)
         parsed_calls: list[ToolCallRequest] = []
         for idx, tc in enumerate(raw.get("tool_calls") or []):
             args_raw = tc.get("arguments", "{}")
@@ -416,6 +422,10 @@ class LLMRouter:
         ):
             if token:
                 yield token
+        if getattr(eng, "last_model_used", ""):
+            self.last_model_used = str(eng.last_model_used)
+        if getattr(eng, "last_latency_ms", 0.0):
+            self.last_latency_ms = float(eng.last_latency_ms)
 
     async def aclose(self) -> None:
         if self._engine is not None:

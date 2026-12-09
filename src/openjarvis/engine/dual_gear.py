@@ -286,6 +286,8 @@ class DualGearEngine(InferenceEngine):
         self._native_gemini_calls: set[str] = set()
         self._dead_gemini_models: set[str] = set()
         self._litellm_bridge: Any = None
+        self.last_model_used: str = ""
+        self.last_latency_ms: float = 0.0
         self.reload_from_env()
 
     def reload_from_env(self) -> None:
@@ -444,11 +446,57 @@ class DualGearEngine(InferenceEngine):
             return req
         return or_default
 
+    def _ollama_reachable_fast(self) -> bool:
+        """Non-blocking cached check so offline Ollama never stalls failover by 5 seconds."""
+        now = time.monotonic()
+        if self._ollama_status_cache is not None:
+            ts, cached = self._ollama_status_cache
+            if (now - ts) < 30.0:
+                return bool(cached.get("online"))
+        try:
+            import socket
+            from urllib.parse import urlparse
+
+            parsed = urlparse(self._ollama_host)
+            host = parsed.hostname or "127.0.0.1"
+            port = int(parsed.port or (443 if parsed.scheme == "https" else 11434))
+            with socket.create_connection((host, port), timeout=0.35):
+                return True
+        except OSError:
+            self._ollama_status_cache = (
+                now,
+                {
+                    "online": False,
+                    "models": [],
+                    "active_model": os.environ.get("OLLAMA_MODEL", "qwen2.5:3b"),
+                },
+            )
+            return False
+
     def _provider_order(self, *, multimodal: bool = False) -> list[str]:
         pref = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
         has_local = self._local is not None
         if pref in ("litellm", "free_llm"):
-            return ["litellm", "ollama"]
+            chain: list[str] = ["litellm"]
+            direct_order = (
+                ("gemini", "openrouter", "openai")
+                if multimodal
+                else ("gemini", "groq", "openrouter", "openai")
+            )
+            key_map = {
+                "gemini": bool(self._gemini_key),
+                "groq": bool(self._groq_key),
+                "openrouter": bool(self._openrouter_key),
+                "openai": bool(self._openai_key),
+            }
+            for fb in direct_order:
+                if key_map.get(fb):
+                    chain.append(fb)
+            if has_local:
+                chain.append("local")
+            if self._ollama_reachable_fast():
+                chain.append("ollama")
+            return chain
         if pref == "local":
             return ["local", "ollama"] if has_local else ["local"]
         if pref == "hybrid":
@@ -800,10 +848,12 @@ class DualGearEngine(InferenceEngine):
         multimodal = _needs_multimodal_or_long_ctx(messages, tools=kwargs.get("tools"))
         last_exc: Exception | None = None
         provider_errors: list[str] = []
+        t_gen = time.monotonic()
         for provider in self._provider_order(multimodal=multimodal):
             try:
+                res: Dict[str, Any] | None = None
                 if provider == "litellm":
-                    return self._get_litellm_bridge().generate(
+                    res = self._get_litellm_bridge().generate(
                         messages,
                         temperature=temperature,
                         max_tokens=max_tokens,
@@ -811,45 +861,45 @@ class DualGearEngine(InferenceEngine):
                         tool_choice=kwargs.get("tool_choice"),
                         multimodal=multimodal,
                     )
-                if provider == "groq" and self._groq is not None:
+                elif provider == "groq" and self._groq is not None:
                     groq_model = self._resolve_groq_model(model)
-                    return self._groq.generate(
+                    res = self._groq.generate(
                         messages,
                         model=groq_model,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **kwargs,
                     )
-                if provider == "gemini" and self._gemini_key:
-                    return self._gemini_generate(
+                elif provider == "gemini" and self._gemini_key:
+                    res = self._gemini_generate(
                         messages,
                         model=model,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **kwargs,
                     )
-                if provider == "openai" and self._openai_key:
+                elif provider == "openai" and self._openai_key:
                     oai_model = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
-                    return self._cloud.generate(
+                    res = self._cloud.generate(
                         messages,
                         model=oai_model,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **kwargs,
                     )
-                if provider == "openrouter":
+                elif provider == "openrouter":
                     if self._openrouter is None:
                         raise EngineConnectionError(
                             "OPENROUTER_API_KEY is not configured. Add it in Settings to use OpenRouter."
                         )
-                    return self._openrouter.generate(
+                    res = self._openrouter.generate(
                         messages,
                         model=self._resolve_openrouter_model(model),
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **{k: v for k, v in kwargs.items() if k != "num_ctx"},
                     )
-                if provider == "local":
+                elif provider == "local":
                     if self._local is None:
                         raise EngineConnectionError(
                             "LOCAL_LLM_BASE_URL is empty. Configure a local OpenAI-compatible server URL in Settings."
@@ -869,8 +919,7 @@ class DualGearEngine(InferenceEngine):
                     )
                     if isinstance(res, dict) and res.get("content"):
                         res["content"] = _strip_think_tags(str(res["content"]))
-                    return res
-                if provider == "ollama":
+                elif provider == "ollama":
                     ol_model = self._resolve_ollama_model()
                     ol_kw = dict(kwargs)
                     ol_kw["num_ctx"] = _estimate_ollama_num_ctx(
@@ -878,13 +927,20 @@ class DualGearEngine(InferenceEngine):
                         tools=ol_kw.get("tools"),
                         override=ol_kw.get("num_ctx"),
                     )
-                    return self._ollama.generate(
+                    res = self._ollama.generate(
                         messages,
                         model=ol_model,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **ol_kw,
                     )
+                if res is not None:
+                    self.last_latency_ms = round((time.monotonic() - t_gen) * 1000.0, 1)
+                    if isinstance(res, dict):
+                        if res.get("model"):
+                            self.last_model_used = str(res["model"])
+                        res.setdefault("latency_ms", self.last_latency_ms)
+                    return res
             except Exception as exc:
                 last_exc = exc
                 provider_errors.append(f"{provider}: {exc}")
@@ -929,11 +985,13 @@ class DualGearEngine(InferenceEngine):
         multimodal = _needs_multimodal_or_long_ctx(messages, tools=kwargs.get("tools"))
         last_exc: Exception | None = None
         provider_errors: list[str] = []
+        t_stream = time.monotonic()
         for provider in self._provider_order(multimodal=multimodal):
             emitted = False
             try:
                 if provider == "litellm":
-                    async for ch in self._get_litellm_bridge().stream_full(
+                    bridge = self._get_litellm_bridge()
+                    async for ch in bridge.stream_full(
                         messages,
                         temperature=temperature,
                         max_tokens=max_tokens,
@@ -943,6 +1001,12 @@ class DualGearEngine(InferenceEngine):
                     ):
                         emitted = True
                         yield ch
+                    self.last_model_used = (
+                        bridge.last_model_used or self.last_model_used
+                    )
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_stream) * 1000.0, 1
+                    )
                     return
                 elif provider == "groq" and self._groq is not None and not multimodal:
                     groq_model = self._resolve_groq_model(model)
@@ -956,6 +1020,10 @@ class DualGearEngine(InferenceEngine):
                         emitted = True
                         yield ch
                     if emitted:
+                        self.last_model_used = groq_model
+                        self.last_latency_ms = round(
+                            (time.monotonic() - t_stream) * 1000.0, 1
+                        )
                         return
                 elif provider == "gemini" and self._gemini_key:
                     res = await asyncio.to_thread(
@@ -975,32 +1043,47 @@ class DualGearEngine(InferenceEngine):
                         finish_reason=res.get("finish_reason", "stop"),
                         usage=res.get("usage"),
                     )
+                    if res.get("model"):
+                        self.last_model_used = str(res["model"])
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_stream) * 1000.0, 1
+                    )
                     return
                 elif provider == "openai" and self._openai_key:
+                    oai_m = os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip()
                     async for ch in self._cloud.stream_full(
                         messages,
-                        model=os.environ.get("OPENAI_MODEL", "gpt-4o-mini").strip(),
+                        model=oai_m,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **kwargs,
                     ):
                         emitted = True
                         yield ch
+                    self.last_model_used = oai_m
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_stream) * 1000.0, 1
+                    )
                     return
                 elif provider == "openrouter":
                     if self._openrouter is None:
                         raise EngineConnectionError(
                             "OPENROUTER_API_KEY is not configured. Add it in Settings to use OpenRouter."
                         )
+                    or_m = self._resolve_openrouter_model(model)
                     async for ch in self._openrouter.stream_full(
                         messages,
-                        model=self._resolve_openrouter_model(model),
+                        model=or_m,
                         temperature=temperature,
                         max_tokens=max_tokens,
                         **{k: v for k, v in kwargs.items() if k != "num_ctx"},
                     ):
                         emitted = True
                         yield ch
+                    self.last_model_used = or_m
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_stream) * 1000.0, 1
+                    )
                     return
                 elif provider == "local":
                     if self._local is None:
@@ -1048,6 +1131,10 @@ class DualGearEngine(InferenceEngine):
                     if tail_txt:
                         emitted = True
                         yield StreamChunk(content=tail_txt)
+                    self.last_model_used = local_model
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_stream) * 1000.0, 1
+                    )
                     return
                 elif provider == "ollama":
                     ol_model = await asyncio.to_thread(self._resolve_ollama_model)
@@ -1066,6 +1153,10 @@ class DualGearEngine(InferenceEngine):
                     ):
                         emitted = True
                         yield ch
+                    self.last_model_used = ol_model
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_stream) * 1000.0, 1
+                    )
                     return
             except Exception as exc:
                 if emitted:

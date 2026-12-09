@@ -72,6 +72,7 @@ from openjarvis.win32_hands.permissions import ToolRegistry
 from openjarvis.win32_hands.powertoys_os import register_powertoys_os_tools
 from openjarvis.win32_hands.proactive import ProactiveDaemon
 from openjarvis.win32_hands.productivity import register_productivity_tools
+from openjarvis.win32_hands.remote_bridge import TelegramRemoteBridge
 from openjarvis.win32_hands.routines import register_routine_tools
 from openjarvis.win32_hands.screen_ink import register_screen_ink_tools
 from openjarvis.win32_hands.second_brain import register_second_brain_tools
@@ -227,6 +228,7 @@ def create_jarvis_app(
             registry, gate=orchestrator.gate
         ),
     )
+    telegram_bridge = TelegramRemoteBridge(desktop_config, orchestrator, bus, stt=stt)
 
     # Register all 90 J.A.R.V.I.S. v8 Windows Physical Body & Productivity tools
     register_windows_tools(registry)
@@ -385,6 +387,7 @@ def create_jarvis_app(
     app.state.tts = tts
     app.state.stt = stt
     app.state.brave = brave
+    app.state.telegram_bridge = telegram_bridge
 
     app.include_router(create_hud_bridge_router())
 
@@ -448,6 +451,14 @@ def create_jarvis_app(
             recall_watcher.start()
             voice.start(loop)
             smart_trigger.start(loop)
+            if telegram_bridge.is_configured():
+                bg_tasks = getattr(app.state, "_bg_tasks", None)
+                if bg_tasks is None:
+                    bg_tasks = set()
+                    app.state._bg_tasks = bg_tasks
+                tg_task = asyncio.create_task(telegram_bridge.start())
+                bg_tasks.add(tg_task)
+                tg_task.add_done_callback(bg_tasks.discard)
         logger.info(
             "Unified OpenJarvis + JARVIS v8 online on http://%s:%d (%d tools loaded)",
             desktop_config.backend_host,
@@ -464,6 +475,7 @@ def create_jarvis_app(
         bridge_subs.clear()
 
         smart_trigger.stop()
+        await telegram_bridge.stop()
         await gemini_live.stop()
         meeting_scribe.stop_session()
         await smtc_watcher.aclose()

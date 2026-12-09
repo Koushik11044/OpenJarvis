@@ -169,6 +169,23 @@ class NeuralTTS:
         )
         return prov in ("winrt", "local", "fast", "auto")
 
+    def _prefers_kokoro(self) -> bool:
+        if "_synthesize_mp3" in self.__dict__:
+            return False
+        prov = (
+            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        )
+        if prov in ("kokoro", "kokoro_british"):
+            return True
+        if prov == "sherpa":
+            try:
+                from openjarvis.voice_desktop.sherpa_runtime import is_sherpa_available
+
+                return bool(is_sherpa_available().get("kokoro_tts"))
+            except Exception:
+                return False
+        return False
+
     def _prefers_sherpa(self) -> bool:
         if "_synthesize_mp3" in self.__dict__:
             return False
@@ -176,6 +193,15 @@ class NeuralTTS:
             (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
         )
         return prov == "sherpa"
+
+    def _synthesize_kokoro_wav(self, text: str) -> bytes:
+        from openjarvis.voice_desktop.sherpa_runtime import synthesize_wav_kokoro
+
+        return synthesize_wav_kokoro(
+            text,
+            speed=_parse_rate_multiplier(self.config.tts_rate),
+            voice_hint=self.config.tts_voice,
+        )
 
     def _synthesize_sherpa_wav(self, text: str) -> bytes:
         from openjarvis.voice_desktop.sherpa_runtime import synthesize_wav_sherpa
@@ -224,6 +250,7 @@ class NeuralTTS:
             loop = asyncio.get_running_loop()
             offline = bool(self.config.runtime.offline_mode)
             use_winrt = self._prefers_winrt() or offline
+            use_kokoro = self._prefers_kokoro()
             use_sherpa = self._prefers_sherpa()
             audio_q: asyncio.Queue[tuple[str, bytes | str] | None] = asyncio.Queue(
                 maxsize=4
@@ -239,7 +266,22 @@ class NeuralTTS:
                         if not cleaned or self._stop_flag.is_set():
                             continue
 
-                        if use_sherpa:
+                        if use_kokoro:
+                            try:
+                                wav_bytes = await asyncio.to_thread(
+                                    self._synthesize_kokoro_wav, cleaned
+                                )
+                                if self._stop_flag.is_set():
+                                    break
+                                if wav_bytes:
+                                    await audio_q.put(("wav", wav_bytes))
+                                    continue
+                            except Exception as exc:
+                                logger.debug(
+                                    "Kokoro TTS skipped (%s); trying Sherpa/WinRT", exc
+                                )
+
+                        if use_sherpa or use_kokoro:
                             try:
                                 wav_bytes = await asyncio.to_thread(
                                     self._synthesize_sherpa_wav, cleaned
@@ -254,7 +296,7 @@ class NeuralTTS:
                                     "Sherpa TTS skipped (%s); trying WinRT/Edge", exc
                                 )
 
-                        if use_winrt or use_sherpa:
+                        if use_winrt or use_sherpa or use_kokoro:
                             try:
                                 wav_bytes = await self._synthesize_winrt_pcm(cleaned)
                                 if self._stop_flag.is_set():

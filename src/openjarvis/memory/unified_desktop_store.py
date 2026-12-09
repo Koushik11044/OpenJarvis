@@ -218,7 +218,10 @@ class UnifiedDesktopStore(MemoryStore):
                         v_np = np.frombuffer(r["embedding"], dtype=np.float32)
                         if v_np.size != q_np.size:
                             continue
-                        sim = float(np.dot(q_np, v_np) / (q_norm * (float(np.linalg.norm(v_np)) or 1.0)))
+                        sim = float(
+                            np.dot(q_np, v_np)
+                            / (q_norm * (float(np.linalg.norm(v_np)) or 1.0))
+                        )
                         if sim < 0.25:
                             continue
                         d = dict(r)
@@ -235,6 +238,42 @@ class UnifiedDesktopStore(MemoryStore):
             return vec_hits[:cap]
         return reciprocal_rank_fusion([fts_hits, vec_hits], k=60, limit=cap)
 
+    def save_memory(
+        self,
+        content: str,
+        category: str = "general",
+        source: str = "conversation",
+        sync_profile: bool = True,
+    ) -> int:
+        mem_id = super().save_memory(
+            content, category=category, source=source, sync_profile=sync_profile
+        )
+        cleaned = (content or "").strip()
+        if mem_id > 0 and cleaned:
+            try:
+                with self._lock:
+                    self.knowledge.store(
+                        cleaned,
+                        source="jarvis_memory",
+                        doc_id=f"memory:{mem_id}",
+                        title=f"Memory ({category})",
+                        doc_type="memory",
+                        metadata={"category": category, "memory_id": mem_id},
+                    )
+            except Exception as exc:
+                logger.debug("KnowledgeStore memory mirror skipped: %s", exc)
+            if category in (
+                "preference",
+                "project",
+                "identity",
+                "schedule",
+                "location",
+            ):
+                self.record_kg_fact(
+                    "user", f"has_{category}", cleaned[:120], category=category
+                )
+        return mem_id
+
     def save_note(self, title: str, body: str, tags: str = "") -> int:
         note_id = super().save_note(title, body, tags)
         try:
@@ -249,7 +288,60 @@ class UnifiedDesktopStore(MemoryStore):
                 )
         except Exception as exc:
             logger.debug("KnowledgeStore note mirror skipped: %s", exc)
+        if title.strip():
+            self.record_kg_fact("user", "noted", title.strip()[:120], category="note")
         return note_id
+
+    def ingest_text_to_second_brain(
+        self, source_path: str, title: str, content: str, *, chunk_size: int = 700
+    ) -> int:
+        """Chunk text/upload cleanly and index into FTS5, vector index, and KnowledgeStore."""
+        clean = (content or "").strip()
+        if len(clean) < 15:
+            return 0
+        chunks: list[tuple[str, str]] = []
+        step = max(200, chunk_size - 100)
+        for idx in range(0, len(clean), step):
+            piece = clean[idx : idx + chunk_size].strip()
+            if len(piece) >= 15:
+                chunks.append((f"chunk-{len(chunks) + 1}", piece))
+            if idx + chunk_size >= len(clean):
+                break
+        if not chunks:
+            return 0
+        return self.replace_kb_chunks_for_source(source_path, title, chunks)
+
+    def record_kg_fact(
+        self, subject: str, relation: str, obj: str, *, category: str = "fact"
+    ) -> None:
+        """Upsert a subject-relation-object triple into OpenJarvis KnowledgeGraphMemory."""
+        subj = (subject or "").strip()
+        rel = (relation or "").strip()
+        target = (obj or "").strip()
+        if not (subj and rel and target):
+            return
+        try:
+            from openjarvis.tools.storage.knowledge_graph import Entity, Relation
+
+            with self._lock:
+                src_id = subj.lower().replace(" ", "_")[:64]
+                dst_id = f"{category}:{target.lower()[:56]}"
+                if not self.kg.get_entity(src_id):
+                    self.kg.add_entity(
+                        Entity(
+                            entity_id=src_id,
+                            entity_type="person" if src_id == "user" else "concept",
+                            name=subj,
+                        )
+                    )
+                self.kg.add_entity(
+                    Entity(entity_id=dst_id, entity_type=category, name=target[:120])
+                )
+                self.kg.add_relation(
+                    Relation(source_id=src_id, target_id=dst_id, relation_type=rel)
+                )
+        except Exception as exc:
+            logger.debug("KG fact record skipped: %s", exc)
 
     def replace_kb_chunks_for_source(
         self,
@@ -358,9 +450,32 @@ class UnifiedDesktopStore(MemoryStore):
                 knowledge_rows = int(row[0]) if row else 0
         except Exception:
             pass
+        kb_chunks_count = 0
+        kb_vectors_count = 0
+        kg_entities_count = 0
+        kg_relations_count = 0
+        try:
+            with self._lock:
+                r1 = self._conn.execute("SELECT COUNT(*) FROM kb_chunks").fetchone()
+                r2 = self._conn.execute(
+                    "SELECT COUNT(*) FROM kb_chunk_vectors"
+                ).fetchone()
+                kb_chunks_count = int(r1[0]) if r1 else 0
+                kb_vectors_count = int(r2[0]) if r2 else 0
+        except Exception:
+            pass
+        try:
+            kg_entities_count = int(self.kg.entity_count())
+            kg_relations_count = int(self.kg.relation_count())
+        except Exception:
+            pass
         return {
             "openjarvis_rust": RUST_AVAILABLE,
             "knowledge_chunks": knowledge_rows,
+            "kb_chunks": kb_chunks_count,
+            "kb_vectors": kb_vectors_count,
+            "kg_entities": kg_entities_count,
+            "kg_relations": kg_relations_count,
             "pending_approvals": pending_approvals,
             "jarvis_db": str(self.db_path),
             "profile_path": str(self.profile_path),

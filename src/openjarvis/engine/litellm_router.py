@@ -168,6 +168,8 @@ class LiteLLMRouterBridge:
         self._text_chain: list[str] = []
         self._vision_chain: list[str] = []
         self._signature: tuple[str, ...] = ()
+        self.last_model_used: str = ""
+        self.last_latency_ms: float = 0.0
 
     def _env_signature(self) -> tuple[str, ...]:
         keys = (
@@ -433,14 +435,33 @@ class LiteLLMRouterBridge:
         self._ensure_router()
         return list(self._text_chain)
 
-    def _target_group(self, *, multimodal: bool) -> str:
+    def _candidate_groups(self, *, multimodal: bool) -> list[str]:
         self._ensure_router()
         chain = self._vision_chain if multimodal else self._text_chain
         if not chain:
             raise RuntimeError(
                 "LiteLLM Router has no configured cloud or local providers."
             )
-        return chain[0]
+        return list(dict.fromkeys(chain))
+
+    def _target_group(self, *, multimodal: bool) -> str:
+        return self._candidate_groups(multimodal=multimodal)[0]
+
+    @staticmethod
+    def _is_tool_parse_error(exc: Exception) -> bool:
+        if isinstance(exc, ValueError):
+            return True
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in (
+                "tool_use_failed",
+                "invalid literal for int",
+                "failed_generation",
+                "tool_calls",
+                "function calling",
+            )
+        )
 
     def generate(
         self,
@@ -453,43 +474,74 @@ class LiteLLMRouterBridge:
         multimodal: bool = False,
     ) -> dict[str, Any]:
         router = self._ensure_router()
-        group = self._target_group(multimodal=multimodal)
-        kw: dict[str, Any] = {
-            "model": group,
-            "messages": _messages_to_openai(messages),
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if tools:
-            kw["tools"] = tools
-            kw["tool_choice"] = tool_choice or "auto"
+        groups = self._candidate_groups(multimodal=multimodal)
+        formatted_messages = _messages_to_openai(messages)
 
-        t0 = time.monotonic()
-        resp = router.completion(**kw)
-        elapsed = time.monotonic() - t0
-        msg = resp.choices[0].message
-        content = _strip_think(str(getattr(msg, "content", None) or ""))
-        tool_calls: list[dict[str, Any]] = []
-        for tc in getattr(msg, "tool_calls", None) or []:
-            fn = getattr(tc, "function", None)
-            if fn is None:
-                continue
-            tool_calls.append(
-                {
-                    "id": str(getattr(tc, "id", "") or f"tc_{len(tool_calls)}"),
-                    "name": str(getattr(fn, "name", "") or ""),
-                    "arguments": str(getattr(fn, "arguments", "{}") or "{}"),
-                }
-            )
-        out: dict[str, Any] = {
-            "content": content,
-            "provider": "litellm",
-            "model": str(getattr(resp, "model", group) or group),
-            "ttft": elapsed,
-        }
-        if tool_calls:
-            out["tool_calls"] = tool_calls
-        return out
+        attempts: list[tuple[str, bool]] = [(g, bool(tools)) for g in groups]
+        last_exc: Exception | None = None
+        saw_tool_err = False
+        t_start = time.monotonic()
+
+        def _invoke(group: str, use_tools: bool) -> dict[str, Any]:
+            kw: dict[str, Any] = {
+                "model": group,
+                "messages": formatted_messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if use_tools and tools:
+                kw["tools"] = tools
+                kw["tool_choice"] = tool_choice or "auto"
+            t0 = time.monotonic()
+            resp = router.completion(**kw)
+            elapsed = time.monotonic() - t0
+            msg = resp.choices[0].message
+            content = _strip_think(str(getattr(msg, "content", None) or ""))
+            tool_calls: list[dict[str, Any]] = []
+            for tc in getattr(msg, "tool_calls", None) or []:
+                fn = getattr(tc, "function", None)
+                if fn is None:
+                    continue
+                tool_calls.append(
+                    {
+                        "id": str(getattr(tc, "id", "") or f"tc_{len(tool_calls)}"),
+                        "name": str(getattr(fn, "name", "") or ""),
+                        "arguments": str(getattr(fn, "arguments", "{}") or "{}"),
+                    }
+                )
+            resolved_model = str(getattr(resp, "model", group) or group)
+            self.last_model_used = resolved_model
+            self.last_latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+            out: dict[str, Any] = {
+                "content": content,
+                "provider": "litellm",
+                "model": resolved_model,
+                "ttft": elapsed,
+                "latency_ms": self.last_latency_ms,
+            }
+            if tool_calls:
+                out["tool_calls"] = tool_calls
+            return out
+
+        for group, use_tools in attempts:
+            try:
+                return _invoke(group, use_tools)
+            except Exception as exc:
+                last_exc = exc
+                if self._is_tool_parse_error(exc):
+                    saw_tool_err = True
+                logger.warning(
+                    "LiteLLM group '%s' failed (%s); failing over", group, exc
+                )
+
+        if tools and saw_tool_err and groups:
+            try:
+                return _invoke(groups[0], False)
+            except Exception as exc:
+                last_exc = exc
+
+        assert last_exc is not None
+        raise last_exc
 
     async def stream_full(
         self,
@@ -502,66 +554,104 @@ class LiteLLMRouterBridge:
         multimodal: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         router = self._ensure_router()
-        group = self._target_group(multimodal=multimodal)
-        kw: dict[str, Any] = {
-            "model": group,
-            "messages": _messages_to_openai(messages),
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "stream": True,
-        }
+        groups = self._candidate_groups(multimodal=multimodal)
+        formatted_messages = _messages_to_openai(messages)
+        attempts: list[tuple[str, bool]] = [(g, bool(tools)) for g in groups]
         if tools:
-            kw["tools"] = tools
-            kw["tool_choice"] = tool_choice or "auto"
-        resp = await router.acompletion(**kw)
-        think_filter = _ThinkStreamFilter()
-        tc_acc: dict[int, dict[str, str]] = {}
-        any_emitted = False
-        async for chunk in resp:
-            choices = getattr(chunk, "choices", None) or []
-            if not choices:
-                continue
-            delta = getattr(choices[0], "delta", None)
-            if delta is None:
-                continue
-            for tc_delta in getattr(delta, "tool_calls", None) or []:
-                idx = int(getattr(tc_delta, "index", 0) or 0)
-                entry = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                tc_id = getattr(tc_delta, "id", None)
-                if tc_id:
-                    entry["id"] = str(tc_id)
-                fn = getattr(tc_delta, "function", None)
-                if fn is not None:
-                    fn_name = getattr(fn, "name", None)
-                    fn_args = getattr(fn, "arguments", None)
-                    if fn_name:
-                        entry["name"] += str(fn_name)
-                    if fn_args:
-                        entry["arguments"] += str(fn_args)
+            attempts.append((groups[0], False))
 
-            piece = str(getattr(delta, "content", None) or "")
-            if piece:
-                clean = think_filter.feed(piece)
-                if clean:
-                    any_emitted = True
-                    yield StreamChunk(content=clean)
+        last_exc: Exception | None = None
+        saw_tool_err = False
+        t_start = time.monotonic()
 
-        rem = think_filter.flush()
-        if rem:
-            any_emitted = True
-            yield StreamChunk(content=rem)
-
-        collected_tcs = [
-            {
-                "id": entry["id"] or f"tc_{idx}",
-                "name": entry["name"],
-                "arguments": entry["arguments"] or "{}",
+        for idx_attempt, (group, use_tools) in enumerate(attempts):
+            if idx_attempt == len(groups) and not saw_tool_err:
+                break
+            kw: dict[str, Any] = {
+                "model": group,
+                "messages": formatted_messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "stream": True,
             }
-            for idx, entry in sorted(tc_acc.items())
-            if entry["name"]
-        ]
-        if collected_tcs:
-            any_emitted = True
-            yield StreamChunk(tool_calls=collected_tcs, finish_reason="tool_calls")
-        elif any_emitted:
-            yield StreamChunk(finish_reason="stop")
+            if use_tools and tools:
+                kw["tools"] = tools
+                kw["tool_choice"] = tool_choice or "auto"
+
+            any_emitted = False
+            try:
+                resp = await router.acompletion(**kw)
+                think_filter = _ThinkStreamFilter()
+                tc_acc: dict[int, dict[str, str]] = {}
+                resolved_model = group
+                async for chunk in resp:
+                    ch_model = getattr(chunk, "model", None)
+                    if ch_model:
+                        resolved_model = str(ch_model)
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    if delta is None:
+                        continue
+                    for tc_delta in getattr(delta, "tool_calls", None) or []:
+                        idx = int(getattr(tc_delta, "index", 0) or 0)
+                        entry = tc_acc.setdefault(
+                            idx, {"id": "", "name": "", "arguments": ""}
+                        )
+                        tc_id = getattr(tc_delta, "id", None)
+                        if tc_id:
+                            entry["id"] = str(tc_id)
+                        fn = getattr(tc_delta, "function", None)
+                        if fn is not None:
+                            fn_name = getattr(fn, "name", None)
+                            fn_args = getattr(fn, "arguments", None)
+                            if fn_name:
+                                entry["name"] += str(fn_name)
+                            if fn_args:
+                                entry["arguments"] += str(fn_args)
+
+                    piece = str(getattr(delta, "content", None) or "")
+                    if piece:
+                        clean = think_filter.feed(piece)
+                        if clean:
+                            any_emitted = True
+                            yield StreamChunk(content=clean)
+
+                rem = think_filter.flush()
+                if rem:
+                    any_emitted = True
+                    yield StreamChunk(content=rem)
+
+                self.last_model_used = resolved_model
+                self.last_latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+
+                collected_tcs = [
+                    {
+                        "id": entry["id"] or f"tc_{idx}",
+                        "name": entry["name"],
+                        "arguments": entry["arguments"] or "{}",
+                    }
+                    for idx, entry in sorted(tc_acc.items())
+                    if entry["name"]
+                ]
+                if collected_tcs:
+                    any_emitted = True
+                    yield StreamChunk(
+                        tool_calls=collected_tcs, finish_reason="tool_calls"
+                    )
+                elif any_emitted:
+                    yield StreamChunk(finish_reason="stop")
+                return
+            except Exception as exc:
+                if any_emitted:
+                    raise
+                last_exc = exc
+                if self._is_tool_parse_error(exc):
+                    saw_tool_err = True
+                logger.warning(
+                    "LiteLLM stream group '%s' failed (%s); failing over", group, exc
+                )
+
+        if last_exc is not None:
+            raise last_exc

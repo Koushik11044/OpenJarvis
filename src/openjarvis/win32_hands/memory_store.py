@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
-from pathlib import Path
 import re
 import sqlite3
 import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from openjarvis.win32_hands.config import DATA_DIR
@@ -93,6 +93,7 @@ def _extract_fts_tokens(query: str, max_tokens: int) -> list[str]:
         return non_stop[:max_tokens]
     return raw[:max_tokens]
 
+
 DEFAULT_PROFILE_TEMPLATE = """# JARVIS User Profile
 > Edit this file anytime to update what JARVIS permanently knows about you.
 
@@ -110,7 +111,9 @@ DEFAULT_PROFILE_TEMPLATE = """# JARVIS User Profile
 class MemoryStore:
     """Thread-safe SQLite store with FTS5 full-text memory search and editable Markdown profile."""
 
-    def __init__(self, db_path: Path | None = None, profile_path: Path | None = None) -> None:
+    def __init__(
+        self, db_path: Path | None = None, profile_path: Path | None = None
+    ) -> None:
         self.db_path = db_path or (DATA_DIR / "jarvis.db")
         self.profile_path = profile_path or (DATA_DIR / "USER_PROFILE.md")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -348,6 +351,17 @@ class MemoryStore:
                 );
                 """
             )
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "session_id" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE messages ADD COLUMN session_id TEXT NOT NULL DEFAULT 'default'"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)"
+            )
 
     def _ensure_profile(self) -> None:
         if not self.profile_path.exists():
@@ -358,26 +372,101 @@ class MemoryStore:
         return datetime.now(timezone.utc).isoformat()
 
     # --- Conversation History ---
-    def add_message(self, role: str, content: str, channel: str = "hud") -> int:
+    def add_message(
+        self,
+        role: str,
+        content: str,
+        channel: str = "hud",
+        session_id: str = "default",
+    ) -> int:
         now = self._now()
+        sid = (session_id or "default").strip() or "default"
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "INSERT INTO messages (role, content, channel, created_at) VALUES (?, ?, ?, ?)",
-                (role, content, channel, now),
+                "INSERT INTO messages (role, content, channel, session_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (role, content, channel, sid, now),
             )
             return int(cur.lastrowid)
 
-    def get_recent_messages(self, limit: int = 16) -> list[dict[str, Any]]:
+    def get_recent_messages(
+        self, limit: int = 16, session_id: str = "default"
+    ) -> list[dict[str, Any]]:
+        sid = (session_id or "default").strip() or "default"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, role, content, channel, created_at FROM messages ORDER BY id DESC LIMIT ?",
-                (limit,),
+                "SELECT id, role, content, channel, session_id, created_at FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+                (sid, limit),
             ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
-    def clear_messages(self) -> None:
+    def clear_messages(self, session_id: str | None = None) -> int:
         with self._lock, self._conn:
-            self._conn.execute("DELETE FROM messages")
+            if session_id is not None and session_id.strip():
+                cur = self._conn.execute(
+                    "DELETE FROM messages WHERE session_id = ?",
+                    (session_id.strip(),),
+                )
+            else:
+                cur = self._conn.execute("DELETE FROM messages")
+            return int(cur.rowcount)
+
+    def list_sessions(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT session_id,
+                       COUNT(*) AS message_count,
+                       MAX(created_at) AS last_message_at,
+                       MAX(id) AS last_id
+                FROM messages
+                GROUP BY session_id
+                ORDER BY last_id DESC
+                LIMIT ?
+                """,
+                (max(1, min(50, int(limit))),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for r in rows:
+                sid = str(r["session_id"] or "default")
+                seen.add(sid)
+                first_user = self._conn.execute(
+                    "SELECT substr(content, 1, 48) AS preview FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id ASC LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                out.append(
+                    {
+                        "session_id": sid,
+                        "message_count": int(r["message_count"] or 0),
+                        "last_message_at": str(r["last_message_at"] or ""),
+                        "preview": (
+                            str(first_user["preview"])
+                            if first_user and first_user["preview"]
+                            else sid
+                        ),
+                    }
+                )
+        if "default" not in seen:
+            out.insert(
+                0,
+                {
+                    "session_id": "default",
+                    "message_count": 0,
+                    "last_message_at": "",
+                    "preview": "Main Thread",
+                },
+            )
+        return out
+
+    def delete_session(self, session_id: str) -> int:
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "DELETE FROM messages WHERE session_id = ?", (sid,)
+            )
+            return int(cur.rowcount)
 
     # --- Long-Term Memories & Profile ---
     def read_profile(self) -> str:
@@ -493,7 +582,9 @@ class MemoryStore:
         return [dict(r) for r in rows]
 
     # --- To-Dos ---
-    def add_todo(self, task: str, priority: str = "normal", due_at: str | None = None) -> int:
+    def add_todo(
+        self, task: str, priority: str = "normal", due_at: str | None = None
+    ) -> int:
         now = self._now()
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -558,7 +649,9 @@ class MemoryStore:
                 self._timer_version = getattr(self, "_timer_version", 0) + 1
             return cur.rowcount > 0
 
-    def snooze_timer(self, timer_id: int | None = None, extra_seconds: int = 600) -> dict[str, Any] | None:
+    def snooze_timer(
+        self, timer_id: int | None = None, extra_seconds: int = 600
+    ) -> dict[str, Any] | None:
         """Snooze a specific timer (or the most recently active/recently-fired timer) by `extra_seconds`."""
         now_dt = datetime.now(timezone.utc)
         new_fire = (now_dt + timedelta(seconds=max(10, int(extra_seconds)))).isoformat()
@@ -705,7 +798,9 @@ class MemoryStore:
             ).fetchone()
             return int(row["id"]) if row else -1
 
-    def search_clipboard_entries(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]:
+    def search_clipboard_entries(
+        self, query: str = "", limit: int = 8
+    ) -> list[dict[str, Any]]:
         with self._lock:
             if query.strip():
                 like = f"%{query.strip()}%"
@@ -734,7 +829,13 @@ class MemoryStore:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO scheduled_jobs (label, time_hhmm, days, command_text, last_run_date, created_at) VALUES (?, ?, ?, ?, '', ?)",
-                (label.strip(), time_hhmm.strip(), days.strip().lower(), command_text.strip(), self._now()),
+                (
+                    label.strip(),
+                    time_hhmm.strip(),
+                    days.strip().lower(),
+                    command_text.strip(),
+                    self._now(),
+                ),
             )
             return int(cur.lastrowid)
 
@@ -754,7 +855,9 @@ class MemoryStore:
 
     def delete_scheduled_job(self, job_id: int) -> bool:
         with self._lock, self._conn:
-            cur = self._conn.execute("DELETE FROM scheduled_jobs WHERE id = ?", (job_id,))
+            cur = self._conn.execute(
+                "DELETE FROM scheduled_jobs WHERE id = ?", (job_id,)
+            )
             return cur.rowcount > 0
 
     # --- Personal Voice Dictionary (v6 Wispr-Flow Accuracy) ---
@@ -1079,7 +1182,9 @@ class MemoryStore:
                 ).fetchone()
         return dict(row) if row else None
 
-    def update_voice_session_text(self, session_id: int, raw_text: str, final_text: str) -> None:
+    def update_voice_session_text(
+        self, session_id: int, raw_text: str, final_text: str
+    ) -> None:
         words = len((final_text or raw_text).split())
         with self._lock, self._conn:
             self._conn.execute(
@@ -1104,7 +1209,9 @@ class MemoryStore:
         sessions = int(row["sessions"] or 0)
         words = int(row["words"] or 0)
         secs = float(row["secs"] or 0.0)
-        avg_wpm = round((words / (secs / 60.0)), 1) if secs >= 1.0 and words > 0 else 0.0
+        avg_wpm = (
+            round((words / (secs / 60.0)), 1) if secs >= 1.0 and words > 0 else 0.0
+        )
         typing_minutes = words / 42.0
         spoken_minutes = secs / 60.0
         saved_minutes = round(max(0.0, typing_minutes - spoken_minutes), 1)
@@ -1146,7 +1253,12 @@ class MemoryStore:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO inbox_monitors (label, from_filter, subject_filter, seen_ids_json, active, created_at) VALUES (?, ?, ?, '[]', 1, ?)",
-                (label.strip(), from_filter.strip().lower(), subject_filter.strip().lower(), self._now()),
+                (
+                    label.strip(),
+                    from_filter.strip().lower(),
+                    subject_filter.strip().lower(),
+                    self._now(),
+                ),
             )
             return int(cur.lastrowid)
 

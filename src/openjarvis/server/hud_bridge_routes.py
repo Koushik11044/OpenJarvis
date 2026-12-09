@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
 import logging
 import os
 import re
+import shutil
 import subprocess
+import uuid
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -23,7 +26,7 @@ from pydantic import BaseModel
 from openjarvis._rust_bridge import RUST_AVAILABLE
 from openjarvis.agents import AgentRegistry
 from openjarvis.win32_hands.browser import launch_in_browser
-from openjarvis.win32_hands.config import ROOT_DIR, UPLOADS_DIR
+from openjarvis.win32_hands.config import MCP_CONFIG_PATH, ROOT_DIR, UPLOADS_DIR
 from openjarvis.win32_hands.desktop_agent import safe_copy_selection_sync
 from openjarvis.win32_hands.documents import extract_document_text
 from openjarvis.win32_hands.open_interpreter import count_custom_skills
@@ -111,6 +114,7 @@ def _spawn_bg(state: Any, coro: Any) -> asyncio.Task[Any]:
 class ChatRequest(BaseModel):
     text: str = ""
     channel: str = "hud"
+    session_id: str = "default"
     speak_reply: bool = True
     image_base64: str | None = None
     image_mime: str = "image/png"
@@ -205,7 +209,33 @@ class ApprovalDecidePayload(BaseModel):
     remember: bool = False
 
 
-def _unpack_attachments(req: ChatRequest) -> tuple[bytes | None, str, str]:
+class TtsPreviewPayload(BaseModel):
+    text: str = "All systems nominal, Sir. J.A.R.V.I.S. audio calibration complete."
+    tts_provider: str | None = None
+    tts_voice: str | None = None
+    tts_rate: str | None = None
+
+
+class MemoryIndexFolderPayload(BaseModel):
+    folder_path: str
+
+
+class AutomationRunPayload(BaseModel):
+    name: str
+
+
+class McpTogglePayload(BaseModel):
+    name: str
+    enabled: bool
+
+
+class LocalModelSelectPayload(BaseModel):
+    path: str
+
+
+def _unpack_attachments(
+    req: ChatRequest, store: Any | None = None
+) -> tuple[bytes | None, str, str]:
     img_bytes: bytes | None = None
     img_mime = req.image_mime or "image/png"
     att_context = ""
@@ -245,7 +275,17 @@ def _unpack_attachments(req: ChatRequest) -> tuple[bytes | None, str, str]:
         dest.write_bytes(raw_file)
         try:
             doc_info = extract_document_text(dest)
-            att_context = f"Saved file: {dest}\n{doc_info.get('content', '')}"
+            content = str(doc_info.get("content", "") or "")
+            att_context = f"Saved file: {dest}\n{content}"
+            if (
+                content
+                and store is not None
+                and hasattr(store, "ingest_text_to_second_brain")
+            ):
+                try:
+                    store.ingest_text_to_second_brain(str(dest), safe_name, content)
+                except Exception:
+                    pass
         except Exception as exc:
             att_context = f"Saved file: {dest} (binary or unreadable text: {exc})"
 
@@ -373,18 +413,21 @@ def create_hud_bridge_router() -> APIRouter:
         }
 
     @router.get("/api/messages")
-    async def list_recent_messages(request: Request, limit: int = 30) -> dict[str, Any]:
+    async def list_recent_messages(
+        request: Request, limit: int = 30, session_id: str = "default"
+    ) -> dict[str, Any]:
         msgs = request.app.state.store.get_recent_messages(
-            limit=max(1, min(100, int(limit)))
+            limit=max(1, min(100, int(limit))),
+            session_id=(session_id or "default").strip() or "default",
         )
-        return {"messages": msgs}
+        return {"messages": msgs, "session_id": session_id or "default"}
 
     @router.post("/api/chat")
     async def chat_async(req: ChatRequest, request: Request) -> dict[str, Any]:
         st = request.app.state
         try:
             img_bytes, img_mime, att_ctx = await asyncio.to_thread(
-                _unpack_attachments, req
+                _unpack_attachments, req, st.store
             )
         except Exception as exc:
             return {"queued": False, "error": str(exc)}
@@ -396,32 +439,34 @@ def create_hud_bridge_router() -> APIRouter:
             st.orchestrator.handle_user_input(
                 prompt,
                 channel=req.channel,
+                session_id=req.session_id,
                 speak_reply=req.speak_reply,
                 image_bytes=img_bytes,
                 image_mime=img_mime,
                 attachment_context=att_ctx,
             ),
         )
-        return {"queued": True}
+        return {"queued": True, "session_id": req.session_id}
 
     @router.post("/api/chat/sync")
     async def chat_sync(req: ChatRequest, request: Request) -> dict[str, Any]:
         st = request.app.state
         try:
             img_bytes, img_mime, att_ctx = await asyncio.to_thread(
-                _unpack_attachments, req
+                _unpack_attachments, req, st.store
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         reply = await st.orchestrator.handle_user_input(
             req.text,
             channel=req.channel,
+            session_id=req.session_id,
             speak_reply=req.speak_reply,
             image_bytes=img_bytes,
             image_mime=img_mime,
             attachment_context=att_ctx,
         )
-        return {"reply": reply}
+        return {"reply": reply, "session_id": req.session_id}
 
     @router.post("/api/approve")
     async def approve_action(
@@ -611,6 +656,7 @@ def create_hud_bridge_router() -> APIRouter:
             "winrt",
             "edge",
             "sherpa",
+            "kokoro",
         ):
             cfg.tts_provider = patch.tts_provider.lower()
         llm_changed = False
@@ -835,6 +881,13 @@ def create_hud_bridge_router() -> APIRouter:
     async def get_settings(request: Request) -> dict[str, Any]:
         st = request.app.state
         cfg = st.desktop_config
+        kokoro_ok = False
+        try:
+            from openjarvis.voice_desktop.sherpa_runtime import is_sherpa_available
+
+            kokoro_ok = bool(is_sherpa_available().get("kokoro_tts", False))
+        except Exception:
+            kokoro_ok = False
         return {
             "llm_provider": cfg.llm_provider,
             "default_browser": cfg.default_browser,
@@ -848,10 +901,13 @@ def create_hud_bridge_router() -> APIRouter:
             "ollama_model": cfg.ollama_model,
             "local_llm_base_url": cfg.local_llm_base_url,
             "local_llm_model": cfg.local_llm_model,
+            "local_llm_gguf_path": os.environ.get("LOCAL_LLM_GGUF_PATH", "").strip(),
             "openrouter_model": cfg.openrouter_model,
             "tts_provider": cfg.tts_provider,
             "tts_voice": cfg.tts_voice,
             "tts_rate": cfg.tts_rate,
+            "kokoro_available": kokoro_ok,
+            "mic_device_index": cfg.mic_device_index,
             "wake_word_threshold": cfg.wake_word_threshold,
             "hud_opacity": cfg.runtime.hud_opacity,
             "auto_duck_audio": cfg.runtime.auto_duck_audio,
@@ -870,6 +926,8 @@ def create_hud_bridge_router() -> APIRouter:
             "has_cerebras_key": bool(cfg.cerebras_api_key),
             "has_nvidia_key": bool(cfg.nvidia_api_key),
             "has_local_llm_key": bool(cfg.local_llm_api_key),
+            "has_telegram_token": bool(cfg.telegram_bot_token),
+            "telegram_allowed_user_id": cfg.telegram_allowed_user_id,
             "has_bridge_token": bool(os.environ.get("CHROME_BRIDGE_TOKEN", "").strip()),
             "api_token_required": bool(
                 os.environ.get("OPENJARVIS_API_KEY", "").strip()
@@ -974,9 +1032,499 @@ def create_hud_bridge_router() -> APIRouter:
         return {"summary": summary}
 
     @router.post("/api/history/clear")
-    async def clear_history(request: Request) -> dict[str, bool]:
-        request.app.state.store.clear_messages()
-        return {"cleared": True}
+    async def clear_history(
+        request: Request, session_id: str | None = None
+    ) -> dict[str, Any]:
+        deleted = request.app.state.store.clear_messages(session_id=session_id)
+        return {"cleared": True, "deleted": deleted, "session_id": session_id or "all"}
+
+    # -- v9 Command Center, Sessions, Audio Studio, MCP Hub & Doctor -------
+
+    @router.get("/api/sessions")
+    async def list_sessions_api(request: Request, limit: int = 25) -> dict[str, Any]:
+        sessions = request.app.state.store.list_sessions(
+            limit=max(1, min(50, int(limit)))
+        )
+        return {"ok": True, "sessions": sessions}
+
+    @router.post("/api/sessions/new")
+    async def create_session_api() -> dict[str, Any]:
+        sid = f"thread-{uuid.uuid4().hex[:8]}"
+        return {"ok": True, "session_id": sid}
+
+    @router.delete("/api/sessions/{session_id}")
+    async def delete_session_api(session_id: str, request: Request) -> dict[str, Any]:
+        deleted = request.app.state.store.delete_session(session_id)
+        return {"ok": True, "session_id": session_id, "deleted": deleted}
+
+    @router.get("/api/memory/overview")
+    async def memory_overview_api(request: Request) -> dict[str, Any]:
+        st = request.app.state
+        store = st.store
+        eco = (
+            store.get_ecosystem_summary()
+            if hasattr(store, "get_ecosystem_summary")
+            else {}
+        )
+        memories = store.list_memories(limit=60)
+        notes = store.list_notes(limit=25)
+        kb_chunks = int(eco.get("kb_chunks", 0))
+        kb_vectors = int(eco.get("kb_vectors", 0))
+        if not kb_chunks and hasattr(store, "_conn"):
+            try:
+                with store._lock:
+                    row = store._conn.execute(
+                        "SELECT COUNT(*) FROM kb_chunks"
+                    ).fetchone()
+                    kb_chunks = int(row[0]) if row else 0
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "memories": memories,
+            "notes": notes,
+            "kb_chunks": kb_chunks,
+            "kb_vectors": kb_vectors,
+            "knowledge_chunks": int(eco.get("knowledge_chunks", 0)),
+            "kg_entities": int(eco.get("kg_entities", 0)),
+            "kg_relations": int(eco.get("kg_relations", 0)),
+        }
+
+    @router.delete("/api/memory/{memory_id}")
+    async def delete_memory_api(memory_id: int, request: Request) -> dict[str, Any]:
+        ok = request.app.state.store.delete_memory(int(memory_id))
+        return {"ok": ok, "memory_id": int(memory_id)}
+
+    @router.post("/api/memory/index-folder")
+    async def index_folder_api(
+        payload: MemoryIndexFolderPayload, request: Request
+    ) -> dict[str, Any]:
+        st = request.app.state
+        raw = (payload.folder_path or "").strip()
+        if not raw or raw.startswith(("\\\\", "//")):
+            return {"ok": False, "error": "Provide a valid local folder path."}
+        idx_tool = st.registry.get("index_second_brain")
+        if idx_tool is None:
+            return {"ok": False, "error": "index_second_brain tool unavailable."}
+        res = await st.orchestrator.gate.execute(idx_tool, {"directory_path": raw})
+        out = res.output if isinstance(res.output, dict) else {"result": res.to_text()}
+        return {"ok": bool(out.get("ok", True)), **out}
+
+    @router.get("/api/automations")
+    async def list_automations_api(request: Request) -> dict[str, Any]:
+        st = request.app.state
+        routines = (
+            st.store.list_routines() if hasattr(st.store, "list_routines") else []
+        )
+        jobs = (
+            st.store.list_scheduled_jobs()
+            if hasattr(st.store, "list_scheduled_jobs")
+            else []
+        )
+        watchers = (
+            st.watch_manager.list_watches()
+            if hasattr(st, "watch_manager")
+            and hasattr(st.watch_manager, "list_watches")
+            else []
+        )
+        return {
+            "ok": True,
+            "routines": routines,
+            "scheduled_jobs": jobs,
+            "watchers": watchers,
+        }
+
+    @router.post("/api/automations/run")
+    async def run_automation_api(
+        payload: AutomationRunPayload, request: Request
+    ) -> dict[str, Any]:
+        st = request.app.state
+        name = (payload.name or "").strip()
+        if not name:
+            return {"ok": False, "error": "Routine name is required."}
+        tool = st.registry.get("run_routine")
+        if tool is not None:
+            res = await st.orchestrator.gate.execute(tool, {"name": name})
+            out = (
+                res.output
+                if isinstance(res.output, dict)
+                else {"result": res.to_text()}
+            )
+            return {"ok": True, **out}
+        _spawn_bg(
+            st,
+            st.orchestrator.handle_user_input(
+                f"Run routine {name}", channel="hud", speak_reply=False
+            ),
+        )
+        return {"ok": True, "queued": True, "name": name}
+
+    @router.get("/api/traces/recent")
+    async def list_recent_traces_api(
+        request: Request, limit: int = 25
+    ) -> dict[str, Any]:
+        ts = getattr(request.app.state, "trace_store", None)
+        if ts is None:
+            return {"ok": True, "traces": []}
+        rows = []
+        for tr in ts.list_traces(limit=max(1, min(60, int(limit)))):
+            rows.append(
+                {
+                    "trace_id": tr.trace_id,
+                    "query": tr.query,
+                    "agent": tr.agent,
+                    "model": tr.model,
+                    "engine": tr.engine,
+                    "outcome": tr.outcome,
+                    "latency_s": round(float(tr.total_latency_seconds or 0.0), 3),
+                    "started_at": tr.started_at,
+                    "steps": [
+                        {
+                            "step_type": getattr(
+                                s.step_type, "value", str(s.step_type)
+                            ),
+                            "duration_s": round(float(s.duration_seconds or 0.0), 3),
+                            "tool": (s.metadata or {}).get("tool", ""),
+                            "ok": (s.metadata or {}).get("ok", True),
+                            "input": s.input,
+                        }
+                        for s in (tr.steps or [])
+                    ],
+                }
+            )
+        return {"ok": True, "traces": rows}
+
+    @router.get("/api/audio/devices")
+    async def list_audio_devices_api(request: Request) -> dict[str, Any]:
+        cfg = request.app.state.desktop_config
+        devices: list[dict[str, Any]] = []
+        default_idx: int | None = None
+        try:
+            import sounddevice as sd
+
+            try:
+                default_pair = sd.default.device
+                if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 1:
+                    default_idx = int(default_pair[0])
+            except Exception:
+                default_idx = None
+            for idx, dev in enumerate(sd.query_devices()):
+                max_in = int(dev.get("max_input_channels") or 0)
+                if max_in <= 0:
+                    continue
+                devices.append(
+                    {
+                        "index": idx,
+                        "name": str(dev.get("name") or f"Input #{idx}"),
+                        "channels": max_in,
+                        "default_samplerate": int(
+                            dev.get("default_samplerate") or 16000
+                        ),
+                        "is_default": idx == default_idx,
+                    }
+                )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "devices": [],
+                "mic_device_index": cfg.mic_device_index,
+                "error": str(exc),
+            }
+        return {
+            "ok": True,
+            "devices": devices,
+            "mic_device_index": cfg.mic_device_index,
+        }
+
+    @router.post("/api/tts/preview")
+    async def tts_preview_api(
+        payload: TtsPreviewPayload, request: Request
+    ) -> dict[str, Any]:
+        st = request.app.state
+        cfg = st.desktop_config
+        if payload.tts_provider and payload.tts_provider.lower() in (
+            "winrt",
+            "edge",
+            "sherpa",
+            "kokoro",
+        ):
+            cfg.tts_provider = payload.tts_provider.lower()
+        if payload.tts_voice is not None and payload.tts_voice.strip():
+            cfg.tts_voice = payload.tts_voice.strip()
+        if payload.tts_rate is not None and payload.tts_rate.strip():
+            cfg.tts_rate = payload.tts_rate.strip()
+        tts = getattr(st, "tts", None)
+        if tts is None:
+            return {"ok": False, "error": "TTS subsystem unavailable."}
+        _spawn_bg(
+            st,
+            tts.speak(
+                payload.text.strip()
+                or "All systems nominal, Sir. J.A.R.V.I.S. audio calibration complete.",
+                concise=False,
+            ),
+        )
+        return {
+            "ok": True,
+            "provider": cfg.tts_provider,
+            "voice": cfg.tts_voice,
+            "rate": cfg.tts_rate,
+        }
+
+    @router.get("/api/mcp/servers")
+    async def mcp_servers_list_api(request: Request) -> dict[str, Any]:
+        st = request.app.state
+        mgr = getattr(st, "mcp_manager", None)
+        cfg_path = getattr(mgr, "config_path", MCP_CONFIG_PATH)
+        servers = mgr.configured_servers() if mgr is not None else {}
+        loaded_clients = getattr(mgr, "_clients", {}) if mgr is not None else {}
+        all_tools = st.registry.all_tools()
+        rows: list[dict[str, Any]] = []
+        for srv_name, spec in servers.items():
+            if not isinstance(spec, dict):
+                continue
+            prefix = f"mcp_{re.sub(r'[^a-z0-9_]', '_', srv_name.lower())}_"
+            t_count = sum(1 for t in all_tools if t.name.startswith(prefix))
+            rows.append(
+                {
+                    "name": srv_name,
+                    "command": str(spec.get("command") or ""),
+                    "args": list(spec.get("args") or []),
+                    "disabled": bool(spec.get("disabled")),
+                    "enabled": not bool(spec.get("disabled")),
+                    "connected": srv_name in loaded_clients,
+                    "tool_count": t_count,
+                }
+            )
+        return {"ok": True, "config_path": str(cfg_path), "servers": rows}
+
+    @router.post("/api/mcp/toggle")
+    async def mcp_servers_toggle_api(
+        payload: McpTogglePayload, request: Request
+    ) -> dict[str, Any]:
+        st = request.app.state
+        mgr = getattr(st, "mcp_manager", None)
+        if mgr is None:
+            return {"ok": False, "error": "McpBridgeManager unavailable."}
+        cfg_path = Path(mgr.config_path)
+        servers = mgr.configured_servers()
+        if payload.name not in servers:
+            raise HTTPException(
+                status_code=404, detail=f"Unknown MCP server '{payload.name}'"
+            )
+        servers[payload.name]["disabled"] = not bool(payload.enabled)
+        cfg_path.write_text(
+            json.dumps({"mcpServers": servers}, indent=2), encoding="utf-8"
+        )
+        res = await mgr.reload_servers()
+        return {"ok": True, "name": payload.name, "enabled": payload.enabled, **res}
+
+    @router.get("/api/local/models")
+    async def list_local_models_api() -> dict[str, Any]:
+        search_dirs: list[Path] = [Path(r"E:\jarvis-stack\models\llm")]
+        active_gguf = os.environ.get("LOCAL_LLM_GGUF_PATH", "").strip()
+        if active_gguf:
+            p = Path(active_gguf).parent
+            if p not in search_dirs:
+                search_dirs.append(p)
+        models: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        for folder in search_dirs:
+            if not folder.is_dir():
+                continue
+            for fp in sorted(folder.glob("*.gguf")):
+                resolved = str(fp.resolve())
+                if resolved in seen_paths:
+                    continue
+                seen_paths.add(resolved)
+                size_mb = round(fp.stat().st_size / (1024 * 1024), 1)
+                tier = "fast_vram" if size_mb <= 1400 else "deep_reasoning"
+                models.append(
+                    {
+                        "name": fp.name,
+                        "stem": fp.stem,
+                        "path": resolved,
+                        "size_mb": size_mb,
+                        "tier": tier,
+                        "active": bool(
+                            active_gguf
+                            and Path(active_gguf).name.lower() == fp.name.lower()
+                        ),
+                    }
+                )
+        return {"ok": True, "models": models, "active_path": active_gguf}
+
+    @router.post("/api/local/select")
+    async def select_local_model_api(
+        payload: LocalModelSelectPayload, request: Request
+    ) -> dict[str, Any]:
+        st = request.app.state
+        cfg = st.desktop_config
+        target = Path((payload.path or "").strip())
+        if not target.is_file() or target.suffix.lower() != ".gguf":
+            raise HTTPException(
+                status_code=400, detail="Valid .gguf model path required"
+            )
+        resolved = str(target.resolve())
+        stem = target.stem
+        os.environ["LOCAL_LLM_GGUF_PATH"] = resolved
+        os.environ["LOCAL_LLM_MODEL"] = stem
+        cfg.local_llm_model = stem
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                cfg.save_env_updates(
+                    {"LOCAL_LLM_GGUF_PATH": resolved, "LOCAL_LLM_MODEL": stem}
+                )
+            except Exception:
+                pass
+        for eng in (
+            getattr(st, "oj_engine", None),
+            getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
+        ):
+            if eng is not None and hasattr(eng, "reload_from_env"):
+                eng.reload_from_env()
+        return {"ok": True, "model": stem, "path": resolved}
+
+    @router.get("/api/doctor")
+    async def system_doctor_api(request: Request) -> dict[str, Any]:
+        st = request.app.state
+        cfg = st.desktop_config
+        checks: list[dict[str, str]] = []
+
+        # 1. LLM Providers
+        has_cloud = bool(
+            cfg.gemini_api_key
+            or cfg.groq_api_key
+            or cfg.cerebras_api_key
+            or cfg.nvidia_api_key
+            or cfg.openrouter_api_key
+            or cfg.openai_api_key
+        )
+        checks.append(
+            {
+                "id": "llm",
+                "label": "Brain Router",
+                "status": "ok" if (has_cloud or cfg.local_llm_base_url) else "warn",
+                "detail": st.orchestrator.llm.active_provider_name(),
+            }
+        )
+
+        # 2. Voice Models (Silero VAD, Moonshine STT, Kokoro TTS)
+        voice_caps: dict[str, bool] = {}
+        try:
+            from openjarvis.voice_desktop.sherpa_runtime import is_sherpa_available
+
+            voice_caps = is_sherpa_available()
+        except Exception:
+            voice_caps = {}
+        checks.append(
+            {
+                "id": "voice",
+                "label": "Offline Voice Stack",
+                "status": "ok"
+                if voice_caps.get("moonshine_stt") and voice_caps.get("silero_vad")
+                else "warn",
+                "detail": (
+                    f"STT={'OK' if voice_caps.get('moonshine_stt') else 'miss'} | "
+                    f"VAD={'OK' if voice_caps.get('silero_vad') else 'miss'} | "
+                    f"Kokoro={'OK' if voice_caps.get('kokoro_tts') else 'miss'}"
+                ),
+            }
+        )
+
+        # 3. Local GGUF Models
+        gguf_dir = Path(r"E:\jarvis-stack\models\llm")
+        ggufs = list(gguf_dir.glob("*.gguf")) if gguf_dir.is_dir() else []
+        checks.append(
+            {
+                "id": "local_llm",
+                "label": "Local GGUF Weights (E:\\)",
+                "status": "ok" if ggufs else "warn",
+                "detail": f"{len(ggufs)} GGUF models ready"
+                if ggufs
+                else "No GGUFs found",
+            }
+        )
+
+        # 4. Chrome Bridge
+        checks.append(
+            {
+                "id": "chrome",
+                "label": "Chrome Live Bridge",
+                "status": "ok" if st.chrome_hub.is_connected else "warn",
+                "detail": "Connected"
+                if st.chrome_hub.is_connected
+                else "Waiting for Chrome tab/extension",
+            }
+        )
+
+        # 5. Display Safety Guard
+        checks.append(
+            {
+                "id": "display_guard",
+                "label": "DisplayLink Anti-Blackout Guard",
+                "status": "ok" if not cfg.runtime.edge_halo_enabled else "warn",
+                "detail": "EDGE_HALO_ENABLED=false (0% idle GPU)"
+                if not cfg.runtime.edge_halo_enabled
+                else "EDGE_HALO_ENABLED=true",
+            }
+        )
+
+        # 6. Disk Free Space
+        disk_parts: list[str] = []
+        disk_ok = True
+        for drv in ("C:\\", "E:\\"):
+            if Path(drv).exists():
+                try:
+                    free_gb = round(shutil.disk_usage(drv).free / (1024**3), 1)
+                    if drv.startswith("C") and free_gb < 5.0:
+                        disk_ok = False
+                    disk_parts.append(f"{drv[:2]} {free_gb} GB free")
+                except Exception:
+                    pass
+        checks.append(
+            {
+                "id": "disk",
+                "label": "Storage Headroom",
+                "status": "ok" if disk_ok else "warn",
+                "detail": " · ".join(disk_parts) or "Unknown",
+            }
+        )
+
+        # 7. MCP & Telegram Remote Bridge
+        mgr = getattr(st, "mcp_manager", None)
+        mcp_connected = len(getattr(mgr, "_clients", {})) if mgr is not None else 0
+        checks.append(
+            {
+                "id": "mcp",
+                "label": "MCP Plugin Hub",
+                "status": "ok" if mcp_connected > 0 else "warn",
+                "detail": f"{mcp_connected} server(s) connected",
+            }
+        )
+        tg = getattr(st, "telegram_bridge", None)
+        checks.append(
+            {
+                "id": "telegram",
+                "label": "Phone Remote Bridge",
+                "status": "ok",
+                "detail": "Active"
+                if tg is not None and tg.is_active
+                else (
+                    "Configured (standby)"
+                    if tg is not None and tg.is_configured()
+                    else "Inactive (opt-in)"
+                ),
+            }
+        )
+
+        failed = sum(1 for c in checks if c["status"] == "fail")
+        warned = sum(1 for c in checks if c["status"] == "warn")
+        return {
+            "ok": failed == 0,
+            "summary": f"{len(checks) - warned - failed} OK · {warned} notes · {failed} errors",
+            "checks": checks,
+        }
 
     # -- New OpenJarvis Max-Integration Endpoints --------------------------
 
@@ -1176,10 +1724,7 @@ def create_hud_bridge_router() -> APIRouter:
         if not _is_allowed_ws_origin(ws, extension_only=False):
             await ws.close(code=1008)
             return
-        expected_key = (
-            getattr(ws.app.state, "api_key", "")
-            or os.environ.get("OPENJARVIS_API_KEY", "")
-        ).strip()
+        expected_key = str(getattr(ws.app.state, "api_key", "") or "").strip()
         selected_proto: str | None = None
         if expected_key:
             from openjarvis.server.auth_middleware import authenticate_websocket

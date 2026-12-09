@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import io
 import os
-from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
 import wave
+from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -21,6 +21,9 @@ _ASR_RETRY_AT = 0.0
 _TTS_CACHE: Any | None = None
 _TTS_CHECKED_DIR: Path | None = None
 _TTS_RETRY_AT = 0.0
+_KOKORO_CACHE: Any | None = None
+_KOKORO_CHECKED_DIR: Path | None = None
+_KOKORO_RETRY_AT = 0.0
 _VAD_CACHE: Any | None = None
 _VAD_CHECKED_DIR: Path | None = None
 _VAD_RETRY_AT = 0.0
@@ -28,25 +31,85 @@ _VAD_RESIDUAL = np.zeros(0, dtype=np.float32)
 
 
 def get_voice_models_dir() -> Path:
-    return Path(os.environ.get("JARVIS_VOICE_MODELS_DIR", r"E:\jarvis-stack\models\voice"))
+    return Path(
+        os.environ.get("JARVIS_VOICE_MODELS_DIR", r"E:\jarvis-stack\models\voice")
+    )
+
+
+def get_kokoro_models_dir() -> Path:
+    explicit = os.environ.get("KOKORO_MODEL_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    return get_voice_models_dir() / "kokoro-en-v0_19"
+
+
+KOKORO_VOICES: dict[str, int] = {
+    "af_heart": 0,
+    "af_bella": 1,
+    "am_adam": 5,
+    "am_michael": 6,
+    "bf_emma": 7,
+    "bf_isabella": 8,
+    "bm_george": 9,
+    "bm_lewis": 10,
+}
+
+
+def resolve_kokoro_sid(voice_hint: str = "") -> int:
+    """Resolve voice name/hint into Kokoro-82M speaker ID (defaults to British male bm_george=9)."""
+    hint = (voice_hint or "").strip().lower()
+    if not hint:
+        return KOKORO_VOICES["bm_george"]
+    if hint.isdigit():
+        return max(0, int(hint))
+    if hint in KOKORO_VOICES:
+        return KOKORO_VOICES[hint]
+    for k, sid in KOKORO_VOICES.items():
+        if k in hint or k.split("_", 1)[-1] in hint:
+            return sid
+    if any(w in hint for w in ("sonia", "friday", "hazel", "emma", "female", "zira")):
+        return KOKORO_VOICES["bf_emma"]
+    if "isabella" in hint:
+        return KOKORO_VOICES["bf_isabella"]
+    if "lewis" in hint:
+        return KOKORO_VOICES["bm_lewis"]
+    if any(w in hint for w in ("guy", "michael", "david")):
+        return KOKORO_VOICES["am_michael"]
+    if "adam" in hint:
+        return KOKORO_VOICES["am_adam"]
+    if "bella" in hint:
+        return KOKORO_VOICES["af_bella"]
+    return KOKORO_VOICES["bm_george"]
 
 
 def is_sherpa_available() -> dict[str, bool]:
     base = get_voice_models_dir()
     try:
         import sherpa_onnx  # noqa: F401
+
         has_pkg = True
     except Exception:
         has_pkg = False
     moon_dir = base / "sherpa-onnx-moonshine-tiny-en-int8"
     vctk_dir = base / "vits-vctk"
+    kokoro_dir = get_kokoro_models_dir()
     return {
         "package": has_pkg,
         "silero_vad": has_pkg and (base / "silero_vad.onnx").exists(),
-        "moonshine_stt": has_pkg and (moon_dir / "encode.int8.onnx").exists() and (moon_dir / "tokens.txt").exists(),
-        "vctk_tts": has_pkg and (vctk_dir / "lexicon.txt").exists() and (
-            (vctk_dir / "vits-vctk.int8.onnx").exists() or (vctk_dir / "vits-vctk.onnx").exists()
+        "moonshine_stt": has_pkg
+        and (moon_dir / "encode.int8.onnx").exists()
+        and (moon_dir / "tokens.txt").exists(),
+        "vctk_tts": has_pkg
+        and (vctk_dir / "lexicon.txt").exists()
+        and (
+            (vctk_dir / "vits-vctk.int8.onnx").exists()
+            or (vctk_dir / "vits-vctk.onnx").exists()
         ),
+        "kokoro_tts": has_pkg
+        and (kokoro_dir / "model.onnx").exists()
+        and (kokoro_dir / "voices.bin").exists()
+        and (kokoro_dir / "tokens.txt").exists()
+        and (kokoro_dir / "espeak-ng-data").is_dir(),
     }
 
 
@@ -193,18 +256,50 @@ def is_speech_silero(pcm_float32: np.ndarray) -> bool | None:
             for idx in range(0, usable, 512):
                 if vad.is_speech(buf[idx : idx + 512]):
                     any_speech = True
-            _VAD_RESIDUAL = buf[usable:].copy() if usable < buf.size else np.zeros(0, dtype=np.float32)
+            _VAD_RESIDUAL = (
+                buf[usable:].copy()
+                if usable < buf.size
+                else np.zeros(0, dtype=np.float32)
+            )
             return any_speech
     except Exception:
         return None
 
 
 _ONES = (
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
-    "seventeen", "eighteen", "nineteen",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "eleven",
+    "twelve",
+    "thirteen",
+    "fourteen",
+    "fifteen",
+    "sixteen",
+    "seventeen",
+    "eighteen",
+    "nineteen",
 )
-_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_TENS = (
+    "",
+    "",
+    "twenty",
+    "thirty",
+    "forty",
+    "fifty",
+    "sixty",
+    "seventy",
+    "eighty",
+    "ninety",
+)
 
 
 def _int_to_words(n: int) -> str:
@@ -227,7 +322,13 @@ def _int_to_words(n: int) -> str:
 def _verbalize_numbers_for_vits(text: str) -> str:
     """Expand numbers/percentages for lexicon-based `vits-vctk` so digits aren't dropped as OOV."""
     out = re.sub(r"(\d)\s*%", r"\1 percent", text)
-    out = re.sub(r"\b(\d+)\.(\d+)\b", lambda m: f"{_int_to_words(int(m.group(1)))} point {' '.join(_ONES[int(d)] for d in m.group(2))}", out)
+    out = re.sub(
+        r"\b(\d+)\.(\d+)\b",
+        lambda m: (
+            f"{_int_to_words(int(m.group(1)))} point {' '.join(_ONES[int(d)] for d in m.group(2))}"
+        ),
+        out,
+    )
     out = re.sub(r"\b\d{1,6}\b", lambda m: _int_to_words(int(m.group(0))), out)
     return out
 
@@ -257,6 +358,92 @@ def transcribe_wav_sherpa(wav_bytes: bytes) -> str:
         return ""
 
 
+def _get_kokoro_tts() -> Any | None:
+    global _KOKORO_CACHE, _KOKORO_CHECKED_DIR, _KOKORO_RETRY_AT
+    kokoro_dir = get_kokoro_models_dir()
+    now = time.monotonic()
+    with _LOCK:
+        if _KOKORO_CACHE is not None and _KOKORO_CHECKED_DIR == kokoro_dir:
+            return _KOKORO_CACHE
+        if _KOKORO_CHECKED_DIR == kokoro_dir and now < _KOKORO_RETRY_AT:
+            return None
+        _KOKORO_CACHE = None
+        _KOKORO_CHECKED_DIR = kokoro_dir
+        try:
+            import sherpa_onnx
+
+            model_p = kokoro_dir / "model.onnx"
+            voices_p = kokoro_dir / "voices.bin"
+            tokens_p = kokoro_dir / "tokens.txt"
+            data_p = kokoro_dir / "espeak-ng-data"
+            lex_p = kokoro_dir / "lexicon.txt"
+            if not lex_p.exists():
+                for alt_lex in (
+                    "lexicon-gb-en.txt",
+                    "lexicon-us-en.txt",
+                    "lexicon-en-us.txt",
+                ):
+                    cand = kokoro_dir / alt_lex
+                    if cand.exists():
+                        lex_p = cand
+                        break
+            if not (
+                model_p.exists()
+                and voices_p.exists()
+                and tokens_p.exists()
+                and data_p.is_dir()
+            ):
+                _KOKORO_RETRY_AT = now + 30.0
+                return None
+            cfg = sherpa_onnx.OfflineTtsConfig(
+                model=sherpa_onnx.OfflineTtsModelConfig(
+                    kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                        model=str(model_p),
+                        voices=str(voices_p),
+                        tokens=str(tokens_p),
+                        lexicon=str(lex_p) if lex_p.exists() else "",
+                        data_dir=str(data_p),
+                    ),
+                    num_threads=2,
+                    provider="cpu",
+                )
+            )
+            _KOKORO_CACHE = sherpa_onnx.OfflineTts(cfg)
+            return _KOKORO_CACHE
+        except Exception:
+            _KOKORO_RETRY_AT = now + 30.0
+            return None
+
+
+def synthesize_wav_kokoro(
+    text: str, *, speed: float = 1.0, voice_hint: str = ""
+) -> bytes:
+    """Offline Studio British neural speech synthesis via lazy `kokoro-en-v0_19` into PCM16 WAV bytes."""
+    clean = (text or "").strip()
+    if not clean:
+        return b""
+    tts = _get_kokoro_tts()
+    if tts is None:
+        return b""
+    try:
+        sid = resolve_kokoro_sid(voice_hint)
+        aud = tts.generate(clean, sid=int(sid), speed=float(max(0.6, min(1.8, speed))))
+        samples = np.asarray(getattr(aud, "samples", ()), dtype=np.float32)
+        sr = int(getattr(aud, "sample_rate", 0) or 0)
+        if samples.size == 0 or sr <= 0:
+            return b""
+        pcm16 = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm16.tobytes())
+        return buf.getvalue()
+    except Exception:
+        return b""
+
+
 def synthesize_wav_sherpa(text: str, *, speed: float = 1.0, sid: int = 0) -> bytes:
     """Offline CPU speech synthesis via lazy `sherpa-onnx` VITS-VCTK into mono PCM16 WAV bytes."""
     clean = _verbalize_numbers_for_vits((text or "").strip())
@@ -284,10 +471,14 @@ def synthesize_wav_sherpa(text: str, *, speed: float = 1.0, sid: int = 0) -> byt
 
 
 __all__ = [
+    "KOKORO_VOICES",
+    "get_kokoro_models_dir",
     "get_voice_models_dir",
     "is_sherpa_available",
     "is_speech_silero",
     "reset_silero_vad",
+    "resolve_kokoro_sid",
+    "synthesize_wav_kokoro",
     "synthesize_wav_sherpa",
     "transcribe_wav_sherpa",
 ]

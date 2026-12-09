@@ -251,6 +251,12 @@ class JarvisConfig(BaseModel):
     ntfy_topic_url: str = Field(
         default_factory=lambda: os.getenv("NTFY_TOPIC_URL", "").strip()
     )
+    telegram_bot_token: str = Field(
+        default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    )
+    telegram_allowed_user_id: str = Field(
+        default_factory=lambda: os.getenv("TELEGRAM_ALLOWED_USER_ID", "").strip()
+    )
 
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
 
@@ -297,6 +303,10 @@ class JarvisConfig(BaseModel):
         self.local_llm_model = os.getenv("LOCAL_LLM_MODEL", "").strip()
         self.local_llm_api_key = os.getenv("LOCAL_LLM_API_KEY", "").strip()
         self.ntfy_topic_url = os.getenv("NTFY_TOPIC_URL", "").strip()
+        self.telegram_bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.telegram_allowed_user_id = os.getenv(
+            "TELEGRAM_ALLOWED_USER_ID", ""
+        ).strip()
         self.tts_provider = os.getenv("TTS_PROVIDER", "winrt").strip().lower()
         self.tts_voice = os.getenv("TTS_VOICE", "en-GB-RyanNeural").strip()
         self.tts_rate = os.getenv("TTS_RATE", "+15%").strip()
@@ -375,6 +385,7 @@ class JarvisConfig(BaseModel):
             "LOCAL_LLM_BASE_URL",
             "LOCAL_LLM_MODEL",
             "LOCAL_LLM_API_KEY",
+            "LOCAL_LLM_GGUF_PATH",
             "LOCAL_LLM_CTX_SIZE",
             "LLM_PROVIDER",
             "GEMINI_MODEL",
@@ -401,6 +412,8 @@ class JarvisConfig(BaseModel):
             "WAKE_CHIME_ENABLED",
             "MORNING_BRIEFING_HOUR",
             "NTFY_TOPIC_URL",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_ALLOWED_USER_ID",
             "AGENT_MODE",
             "TTS_ENABLED",
             "WAKE_WORD_ENABLED",

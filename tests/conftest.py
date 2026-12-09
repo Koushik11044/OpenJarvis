@@ -117,6 +117,8 @@ def _isolated_openjarvis_home(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("OPENJARVIS_HOME", str(_TEST_HOME))
     monkeypatch.delenv("OPENJARVIS_CONFIG", raising=False)
+    monkeypatch.delenv("OPENJARVIS_API_KEY", raising=False)
+    monkeypatch.delenv("CHROME_BRIDGE_TOKEN", raising=False)
     load_config.cache_clear()
     yield
     load_config.cache_clear()
