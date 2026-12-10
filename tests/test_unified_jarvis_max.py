@@ -156,9 +156,7 @@ def test_unified_tools_pruner_parity_and_safety_ast(tmp_path: Path) -> None:
                 tree = ast.parse(text)
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Attribute) and node.attr in forbidden_hooks:
-                        raise AssertionError(
-                            f"Forbidden hook {node.attr} in {py_file}"
-                        )
+                        raise AssertionError(f"Forbidden hook {node.attr} in {py_file}")
                     if isinstance(node, ast.Name) and node.id in forbidden_hooks:
                         raise AssertionError(f"Forbidden hook {node.id} in {py_file}")
                 low = text.lower()
@@ -224,10 +222,13 @@ def test_unified_store_hud_api_and_agent_modes(tmp_path: Path) -> None:
                 json={"agent_mode": "deep_research"},
             ).json()
             assert sw_dr["ok"] is True and sw_dr["agent_mode"] == "deep_research"
-            assert client.post(
-                "/api/openjarvis/agent-mode",
-                json={"agent_mode": "jarvis_desktop"},
-            ).json()["agent_mode"] == "jarvis_desktop"
+            assert (
+                client.post(
+                    "/api/openjarvis/agent-mode",
+                    json={"agent_mode": "jarvis_desktop"},
+                ).json()["agent_mode"]
+                == "jarvis_desktop"
+            )
 
             # Zero-token local reflex chat creates a recorded Trace cleanly
             chat_res = client.post(
@@ -264,7 +265,11 @@ def test_google_schema_sanitization_and_cross_provider_failover(
                         "type": "object",
                         "additionalProperties": False,
                         "properties": {
-                            "base": {"type": "string", "default": "USD", "title": "Base"}
+                            "base": {
+                                "type": "string",
+                                "default": "USD",
+                                "title": "Base",
+                            }
                         },
                     },
                 },
@@ -314,7 +319,11 @@ def test_google_schema_sanitization_and_cross_provider_failover(
             Message(
                 role=Role.ASSISTANT,
                 content="",
-                tool_calls=[ToolCall(id="groq_tc_1", name="web_search", arguments='{"query":"india"}')],
+                tool_calls=[
+                    ToolCall(
+                        id="groq_tc_1", name="web_search", arguments='{"query":"india"}'
+                    )
+                ],
             ),
             Message(
                 role=Role.TOOL,
@@ -378,9 +387,14 @@ def test_local_ollama_unlimited_mode_and_runtime_toggle(
         monkeypatch.setattr(eng._ollama, "health", lambda: True)
         seen_calls: list[dict[str, Any]] = []
 
-        def _fake_ollama_gen(messages: Any, *, model: str = "", **kw: Any) -> dict[str, Any]:
+        def _fake_ollama_gen(
+            messages: Any, *, model: str = "", **kw: Any
+        ) -> dict[str, Any]:
             seen_calls.append({"model": model, "num_ctx": kw.get("num_ctx")})
-            return {"content": "Offline local unlimited response", "finish_reason": "stop"}
+            return {
+                "content": "Offline local unlimited response",
+                "finish_reason": "stop",
+            }
 
         monkeypatch.setattr(eng._ollama, "generate", _fake_ollama_gen)
 
@@ -396,7 +410,11 @@ def test_local_ollama_unlimited_mode_and_runtime_toggle(
 
             reply = client.post(
                 "/api/chat/sync",
-                json={"text": "explain event loops briefly", "channel": "hud", "speak_reply": False},
+                json={
+                    "text": "explain event loops briefly",
+                    "channel": "hud",
+                    "speak_reply": False,
+                },
             ).json()
             assert "Offline local unlimited response" in reply["reply"]
             assert seen_calls[-1]["model"] == "qwen2.5:3b"
@@ -442,13 +460,21 @@ def test_audit_speed_accuracy_and_security_regressions(
 ) -> None:
     """Regression proofs for context sizing, focused tool pruning, unified RAG/KG, single STT, and security guards."""
     import asyncio
+
     import numpy as np
+
     from openjarvis.engine.dual_gear import _estimate_ollama_num_ctx
 
     # 1) Ollama num_ctx scales up when large serialized tool schemas accompany short messages
     short_msgs = [Message(role=Role.USER, content="move to notepad and type hello")]
     assert _estimate_ollama_num_ctx(short_msgs, tools=None) == 4096
-    big_tools = [{"type": "function", "function": {"name": f"tool_{i}", "description": "x" * 1500}} for i in range(8)]
+    big_tools = [
+        {
+            "type": "function",
+            "function": {"name": f"tool_{i}", "description": "x" * 1500},
+        }
+        for i in range(8)
+    ]
     assert _estimate_ollama_num_ctx(short_msgs, tools=big_tools) >= 8192
 
     cfg = JarvisConfig(default_browser="chrome")
@@ -463,8 +489,17 @@ def test_audit_speed_accuracy_and_security_regressions(
         assert store.search_memories("quantum thermodynamics eigenvalues") == []
 
         # 3) Second-brain KB mirror uses integer chunk_index and deletes stale chunks on re-index
-        store.replace_kb_chunks_for_source("doc.pdf", "Doc", [("Page 1", "Alpha beta gamma content chunk"), ("Page 2", "Second stale chunk content")])
-        store.replace_kb_chunks_for_source("doc.pdf", "Doc", [("Page 1", "Updated replacement chunk text")])
+        store.replace_kb_chunks_for_source(
+            "doc.pdf",
+            "Doc",
+            [
+                ("Page 1", "Alpha beta gamma content chunk"),
+                ("Page 2", "Second stale chunk content"),
+            ],
+        )
+        store.replace_kb_chunks_for_source(
+            "doc.pdf", "Doc", [("Page 1", "Updated replacement chunk text")]
+        )
         rows = store.knowledge._conn.execute(
             "SELECT chunk_index, content FROM knowledge_chunks WHERE source='second_brain' AND doc_id='doc.pdf'"
         ).fetchall()
@@ -482,8 +517,12 @@ def test_audit_speed_accuracy_and_security_regressions(
 
         # Focused pruning after bucket splitting
         assert len(select_relevant_tools("undo my last action", reg)) <= 6
-        song_tools = [t.name for t in select_relevant_tools("what song is now playing", reg)]
-        assert "get_now_playing_media" in song_tools and "kg_add_entity" not in song_tools
+        song_tools = [
+            t.name for t in select_relevant_tools("what song is now playing", reg)
+        ]
+        assert (
+            "get_now_playing_media" in song_tools and "kg_add_entity" not in song_tools
+        )
         assert len(song_tools) <= 14
 
         # OpenJarvis KG & SQL & retrieval tools operate on unified store cleanly
@@ -492,10 +531,21 @@ def test_audit_speed_accuracy_and_security_regressions(
         k_sql = reg.get("knowledge_sql")
         ret_t = reg.get("retrieval")
         assert kg_add and kg_q and k_sql and ret_t
-        assert kg_add.handler(entity_id="proj1", entity_type="project", name="JARVIS")["ok"] is True
+        assert (
+            kg_add.handler(entity_id="proj1", entity_type="project", name="JARVIS")[
+                "ok"
+            ]
+            is True
+        )
         assert "JARVIS" in kg_q.handler(entity_type="project")["result"]
-        assert "Updated replacement chunk text" in ret_t.handler(query="Updated replacement")["result"]
-        assert k_sql.handler(query="SELECT COUNT(*) AS n FROM knowledge_chunks")["ok"] is True
+        assert (
+            "Updated replacement chunk text"
+            in ret_t.handler(query="Updated replacement")["result"]
+        )
+        assert (
+            k_sql.handler(query="SELECT COUNT(*) AS n FROM knowledge_chunks")["ok"]
+            is True
+        )
 
         # Single-STT check: SmartHoldTrigger passes pre-transcribed text to DictationController
         stt_calls = 0
@@ -527,7 +577,9 @@ def test_audit_speed_accuracy_and_security_regressions(
         from openjarvis.win32_hands.open_interpreter import _run_python_code_sync
 
         monkeypatch.setenv("GEMINI_API_KEY", "AIzaSySecretEnvLeakTest")
-        py_res = _run_python_code_sync("import os; print(os.environ.get('GEMINI_API_KEY', 'REDACTED'))")
+        py_res = _run_python_code_sync(
+            "import os; print(os.environ.get('GEMINI_API_KEY', 'REDACTED'))"
+        )
         assert py_res["ok"] is True and py_res["stdout"] == "REDACTED"
 
         with TestClient(app) as client:
@@ -537,19 +589,32 @@ def test_audit_speed_accuracy_and_security_regressions(
             # /api/files/action blocks direct execution of executables
             fake_exe = tmp_path / "demo.bat"
             fake_exe.write_text("@echo hi", encoding="utf-8")
-            blk = client.post("/api/files/action", json={"path": str(fake_exe), "action": "open"}).json()
+            blk = client.post(
+                "/api/files/action", json={"path": str(fake_exe), "action": "open"}
+            ).json()
             assert blk["ok"] is False and "Blocked" in blk["error"]
 
             # WebSocket rejects cross-site origin
             with pytest.raises(Exception):
-                with client.websocket_connect("/ws", headers={"Origin": "https://evil.example"}):
+                with client.websocket_connect(
+                    "/ws", headers={"Origin": "https://evil.example"}
+                ):
                     pass
 
             # /v1/chat/stream sends Message object (no raw dict AttributeError on DualGearEngine)
             eng = app.state.orchestrator.llm._sync_env_and_engine()
-            monkeypatch.setattr(eng, "generate", lambda msgs, **_kw: {"content": f"ok:{msgs[0].text}", "finish_reason": "stop"})
+            monkeypatch.setattr(
+                eng,
+                "generate",
+                lambda msgs, **_kw: {
+                    "content": f"ok:{msgs[0].text}",
+                    "finish_reason": "stop",
+                },
+            )
+
             async def _fake_stream(msgs, **_kw):
                 yield f"ok:{msgs[0].text}"
+
             monkeypatch.setattr(eng, "stream", _fake_stream)
             with client.websocket_connect("/v1/chat/stream") as ws:
                 ws.send_text('{"message": "ping-stream"}')
@@ -570,8 +635,8 @@ def test_wave1_low_gpu_and_idle_loop_regressions(tmp_path: Path) -> None:
     import asyncio
     from datetime import datetime, timedelta, timezone
 
-    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
     import openjarvis.server.hud_app as hud_app_mod
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
     from openjarvis.voice_desktop import smart_trigger as st_mod
     from openjarvis.win32_hands.bus import EventBus
     from openjarvis.win32_hands.config import JarvisConfig
@@ -670,11 +735,13 @@ def test_wave2a_security_hardening_regressions(
 ) -> None:
     """Verify Wave 2A: API/WS auth, strict origin checks, skill CONFIRM, HANDS_OFF title, clipboard & traversal."""
     import json
+
     from fastapi.testclient import TestClient
 
     from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
     from openjarvis.server.auth_middleware import _websocket_key_protocol
     from openjarvis.server.hud_app import _DESKTOP_CORS_ORIGINS, create_jarvis_app
+    from openjarvis.win32_hands.bus import EventBus
     from openjarvis.win32_hands.clipboard_vault import is_safe_to_vault
     from openjarvis.win32_hands.config import JarvisConfig
     from openjarvis.win32_hands.desktop_agent import (
@@ -692,7 +759,6 @@ def test_wave2a_security_hardening_regressions(
         PermissionTier,
         ToolRegistry,
     )
-    from openjarvis.win32_hands.bus import EventBus
     from openjarvis.win32_hands.v7_workflows import mirror_markdown_to_obsidian
 
     # 1. No null origin in CORS
@@ -702,16 +768,29 @@ def test_wave2a_security_hardening_regressions(
     reg = ToolRegistry()
     bus = EventBus()
     gate = PermissionGate(bus=bus)
-    register_open_interpreter_tools(reg, gate_getter=lambda: gate, skills_dir=tmp_path / "skills")
+    register_open_interpreter_tools(
+        reg, gate_getter=lambda: gate, skills_dir=tmp_path / "skills"
+    )
     assert reg.get("forge_custom_skill").tier == PermissionTier.CONFIRM
     target_txt = tmp_path / "existing.txt"
     target_txt.write_text("hi", encoding="utf-8")
-    assert detect_script_mutation_reason(f'open({str(target_txt)!r}, mode="w")') is not None
+    assert (
+        detect_script_mutation_reason(f'open({str(target_txt)!r}, mode="w")')
+        is not None
+    )
     assert detect_script_mutation_reason("Path('x').write_text('y')") is not None
-    assert detect_script_mutation_reason("import subprocess; subprocess.run(['whoami'])") is not None
+    assert (
+        detect_script_mutation_reason("import subprocess; subprocess.run(['whoami'])")
+        is not None
+    )
 
     # 3. _NEVER_AUTO_REMEMBER includes risky coding & browser tools
-    for tool_name in ("shell_exec", "apply_patch", "forge_custom_skill", "chrome_confirm_click"):
+    for tool_name in (
+        "shell_exec",
+        "apply_patch",
+        "forge_custom_skill",
+        "chrome_confirm_click",
+    ):
         assert tool_name in _NEVER_AUTO_REMEMBER
 
     # 4. HANDS_OFF detects protected titles even when exe lookup fails (elevated admin)
@@ -731,12 +810,17 @@ def test_wave2a_security_hardening_regressions(
     # 6. Clipboard vault skips .env lines, JWTs, AWS keys, PEM keys
     assert is_safe_to_vault("GEMINI_API_KEY=AIzaSy1234567890abcdefg") is False
     assert is_safe_to_vault("AKIAIOSFODNN7EXAMPLEKEY") is False
-    assert is_safe_to_vault("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig_part_here") is False
+    assert (
+        is_safe_to_vault("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.sig_part_here")
+        is False
+    )
     assert is_safe_to_vault("hello world regular note") is True
 
     # 7. Obsidian mirror sanitizes traversal (`..`) safely inside vault
     vault = tmp_path / "vault"
-    out_p = mirror_markdown_to_obsidian(str(vault), "../../evil", "../../escape.md", "hi")
+    out_p = mirror_markdown_to_obsidian(
+        str(vault), "../../evil", "../../escape.md", "hi"
+    )
     assert out_p is not None and Path(out_p).resolve().is_relative_to(vault.resolve())
 
     # 8. HTTP + WS auth + strict Origin + Chrome bridge token + /api/files/action UNC/py block
@@ -760,7 +844,9 @@ def test_wave2a_security_hardening_regressions(
             fake_py = tmp_path / "demo.py"
             fake_py.write_text("print(1)", encoding="utf-8")
             py_blk = client.post(
-                "/api/files/action", headers=hdrs, json={"path": str(fake_py), "action": "open"}
+                "/api/files/action",
+                headers=hdrs,
+                json={"path": str(fake_py), "action": "open"},
             ).json()
             assert py_blk["ok"] is False and "Blocked" in py_blk["error"]
 
@@ -777,18 +863,26 @@ def test_wave2a_security_hardening_regressions(
                     with client.websocket_connect(
                         "/ws",
                         headers={"Origin": bad_origin},
-                        subprotocols=["openjarvis.auth.v1", _websocket_key_protocol("test-boot-secret-123")],
+                        subprotocols=[
+                            "openjarvis.auth.v1",
+                            _websocket_key_protocol("test-boot-secret-123"),
+                        ],
                     ):
                         pass
 
             with pytest.raises(Exception):
-                with client.websocket_connect("/ws", headers={"Origin": "http://127.0.0.1:8765"}):
+                with client.websocket_connect(
+                    "/ws", headers={"Origin": "http://127.0.0.1:8765"}
+                ):
                     pass
 
             with client.websocket_connect(
                 "/ws",
                 headers={"Origin": "http://127.0.0.1:8765"},
-                subprotocols=["openjarvis.auth.v1", _websocket_key_protocol("test-boot-secret-123")],
+                subprotocols=[
+                    "openjarvis.auth.v1",
+                    _websocket_key_protocol("test-boot-secret-123"),
+                ],
             ) as ws:
                 assert ws is not None
 
@@ -809,8 +903,13 @@ def test_wave2a_security_hardening_regressions(
             with client.websocket_connect(
                 "/ws/chrome", headers={"Origin": "chrome-extension://abcdefghijklmnop"}
             ) as cws_ok:
-                cws_ok.send_text(json.dumps({"type": "hello", "token": "chrome-secret-xyz"}))
-                assert client.get("/api/telemetry", headers=hdrs).json()["chrome_linked"] is True
+                cws_ok.send_text(
+                    json.dumps({"type": "hello", "token": "chrome-secret-xyz"})
+                )
+                assert (
+                    client.get("/api/telemetry", headers=hdrs).json()["chrome_linked"]
+                    is True
+                )
     finally:
         store.close()
 
@@ -823,21 +922,26 @@ async def test_wave2b_reliability_and_local_engine_regressions(
     import asyncio
     import inspect
     import time
+
     from PIL import Image
     from starlette.testclient import TestClient
 
     from openjarvis.core.config import JarvisConfig as OJConfig
     from openjarvis.engine._base import EngineConnectionError
     from openjarvis.engine.dual_gear import DualGearEngine
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
     from openjarvis.server.hud_app import create_jarvis_app
     from openjarvis.voice_desktop.stt import STTProvider
     from openjarvis.voice_desktop.tts import NeuralTTS
     from openjarvis.win32_hands import app_hands as ah_mod
     from openjarvis.win32_hands.bus import EventBus
     from openjarvis.win32_hands.config import JarvisConfig
-    from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolRegistry
+    from openjarvis.win32_hands.permissions import (
+        PermissionGate,
+        PermissionTier,
+        ToolRegistry,
+    )
     from openjarvis.win32_hands.reflex import LocalReflexEngine
-    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
     from openjarvis.win32_hands.workspace_recall import register_workspace_recall_tools
 
     # 1. app.state.config stays OJConfig (/v1/memory/stats works), desktop_config holds JarvisConfig,
@@ -851,7 +955,9 @@ async def test_wave2b_reliability_and_local_engine_regressions(
         busy_val = store._conn.execute("PRAGMA busy_timeout;").fetchone()[0]
         assert int(busy_val) == 5000
 
-        cfg = JarvisConfig(llm_provider="groq", groq_api_key="gsk-fake", openrouter_api_key="or-fake")
+        cfg = JarvisConfig(
+            llm_provider="groq", groq_api_key="gsk-fake", openrouter_api_key="or-fake"
+        )
         app = create_jarvis_app(
             custom_config=cfg,
             custom_store=store,
@@ -869,7 +975,9 @@ async def test_wave2b_reliability_and_local_engine_regressions(
             ollama_probes["count"] += 1
             return {"online": False, "models": [], "active_model": "qwen2.5:3b"}
 
-        monkeypatch.setattr(app.state.orchestrator.llm, "ollama_status", _fake_ollama_status)
+        monkeypatch.setattr(
+            app.state.orchestrator.llm, "ollama_status", _fake_ollama_status
+        )
         hdrs = {"Authorization": "Bearer wave2b-secret"}
         with TestClient(app) as client:
             assert client.get("/v1/memory/stats", headers=hdrs).status_code == 200
@@ -881,13 +989,19 @@ async def test_wave2b_reliability_and_local_engine_regressions(
             assert ollama_probes["count"] == 1
 
             # /api/runtime preserves local when toggling offline_mode
-            rt_local = client.post("/api/runtime", headers=hdrs, json={"llm_provider": "local"}).json()
+            rt_local = client.post(
+                "/api/runtime", headers=hdrs, json={"llm_provider": "local"}
+            ).json()
             assert rt_local["offline_mode"] is True
-            rt_off = client.post("/api/runtime", headers=hdrs, json={"offline_mode": True}).json()
+            rt_off = client.post(
+                "/api/runtime", headers=hdrs, json={"offline_mode": True}
+            ).json()
             assert rt_off["llm_provider"] == "local"
 
             st_get = client.get("/api/settings", headers=hdrs).json()
-            assert "local_llm_base_url" in st_get and st_get["has_openrouter_key"] is True
+            assert (
+                "local_llm_base_url" in st_get and st_get["has_openrouter_key"] is True
+            )
 
             sd = client.post("/api/shutdown", headers=hdrs).json()
             assert sd == {"ok": True, "stopping": False}
@@ -1010,13 +1124,19 @@ async def test_wave2b_reliability_and_local_engine_regressions(
         is_connected = True
 
         async def call(self, action: str, _args: dict):
-            return {"ok": True, "items": [{"title": "Docs", "url": "https://example.com"}]}
+            return {
+                "ok": True,
+                "items": [{"title": "Docs", "url": "https://example.com"}],
+            }
 
     ws_store = UnifiedDesktopStore(db_path=tmp_path / "ws.db")
     try:
         ws_reg = ToolRegistry()
         register_workspace_recall_tools(
-            ws_reg, ws_store, _FakeHub(), JarvisConfig()  # type: ignore[arg-type]
+            ws_reg,
+            ws_store,
+            _FakeHub(),
+            JarvisConfig(),  # type: ignore[arg-type]
         )
         saved = await ws_reg.get("save_workspace_snapshot").handler(name="desk1")
         assert saved["tabs_saved"] == 1
@@ -1057,7 +1177,9 @@ async def test_wave2b_reliability_and_local_engine_regressions(
 
     rstore = UnifiedDesktopStore(db_path=tmp_path / "rx.db")
     try:
-        reflex = LocalReflexEngine(registry=rreg, gate=PermissionGate(bus=EventBus()), store=rstore)
+        reflex = LocalReflexEngine(
+            registry=rreg, gate=PermissionGate(bus=EventBus()), store=rstore
+        )
         assert await reflex.try_execute("open notepad") == "Opened notepad, Sir."
         assert opened_apps == ["notepad"]
         assert await reflex.try_execute("open notepad and write hello world") is None
@@ -1185,7 +1307,10 @@ async def test_wave3_brain_mcp_pruner_and_sandbox(
             )
         )
     register_tool_search_meta(preg)
-    ranked = [t.name for t in select_relevant_tools("run db_query on pdf file", preg, max_tools=3)]
+    ranked = [
+        t.name
+        for t in select_relevant_tools("run db_query on pdf file", preg, max_tools=3)
+    ]
     assert "db_query" in ranked
     sres = preg.get("search_tools").handler(query="pdf", limit=5)
     assert sres["ok"] is True and any(t["name"] == "pdf_extract" for t in sres["tools"])
@@ -1220,7 +1345,9 @@ def test_wave4_hands_cli_extractors_and_mcp_config(tmp_path: Path) -> None:
 
     # 1. search_codebase uses ripgrep fast path when installed
     sample_py = tmp_path / "sample_code.py"
-    sample_py.write_text("def wave4_unique_symbol():\n    return 42\n", encoding="utf-8")
+    sample_py.write_text(
+        "def wave4_unique_symbol():\n    return 42\n", encoding="utf-8"
+    )
     dreg = ToolRegistry()
     register_dev_tools(dreg)
     sc_out = dreg.get("search_codebase").handler(
@@ -1370,7 +1497,11 @@ async def test_wave5_voice_hybrid_rag_and_ntfy(
 
     def _fake_post(url: str, *, content: bytes, headers: dict, timeout: float):
         sent_payloads.append(
-            {"url": url, "body": content.decode("utf-8"), "title": headers.get("Title", "")}
+            {
+                "url": url,
+                "body": content.decode("utf-8"),
+                "title": headers.get("Title", ""),
+            }
         )
         return _FakeResp()
 
@@ -1418,7 +1549,9 @@ def test_wave6_ambient_sleep_config_and_api(
             ).json()
             assert rt["ambient_sleep_seconds"] == 120.0
 
-            monkeypatch.setattr(JarvisConfig, "save_env_updates", lambda self, upd: None)
+            monkeypatch.setattr(
+                JarvisConfig, "save_env_updates", lambda self, upd: None
+            )
             saved = client.post(
                 "/api/settings",
                 headers=hdrs,
@@ -1434,8 +1567,10 @@ def test_live_reliability_repos_and_voice_fixes(
 ) -> None:
     """Verify wired repos (Silero VAD, agent-browser, fd) & live session bugfixes."""
     import asyncio
+
     import numpy as np
 
+    import openjarvis.win32_hands.browser as browser_mod
     from openjarvis.agents.guarded_desktop import GuardedDesktopOrchestrator
     from openjarvis.core.tool_pruner import (
         all_pruner_bucket_tool_names,
@@ -1449,11 +1584,13 @@ def test_live_reliability_repos_and_voice_fixes(
     )
     from openjarvis.voice_desktop.stt import STTProvider, clean_stt_transcript
     from openjarvis.win32_hands.agent_browser_tool import find_agent_browser_binary
-    import openjarvis.win32_hands.browser as browser_mod
     from openjarvis.win32_hands.config import JarvisConfig
     from openjarvis.win32_hands.llm_compat import LLMResponse, ToolCallRequest
     from openjarvis.win32_hands.permissions import ToolRegistry
-    from openjarvis.win32_hands.windows_os import _find_fd_binary, register_windows_tools
+    from openjarvis.win32_hands.windows_os import (
+        _find_fd_binary,
+        register_windows_tools,
+    )
 
     # 1. Silero VAD handles 1280-sample frames via 512-sample chunking without aborting
     avail = is_sherpa_available()
@@ -1468,11 +1605,15 @@ def test_live_reliability_repos_and_voice_fixes(
     assert clean_stt_transcript("Thanks for watching!") == ""
     assert clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 1000) == ""
     assert (
-        clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 32000, max_no_speech_prob=0.8)
+        clean_stt_transcript(
+            "Thank you.", wav_bytes=b"\x00" * 32000, max_no_speech_prob=0.8
+        )
         == ""
     )
     assert (
-        clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 32000, max_no_speech_prob=0.1)
+        clean_stt_transcript(
+            "Thank you.", wav_bytes=b"\x00" * 32000, max_no_speech_prob=0.1
+        )
         == "Thank you."
     )
     assert clean_stt_transcript("Open notepad.") == "Open notepad."
@@ -1550,8 +1691,10 @@ def test_live_reliability_repos_and_voice_fixes(
         monkeypatch.setattr(
             browser_mod,
             "launch_in_browser",
-            lambda url, browser, cfg: launched_urls.append(url)
-            or {"ok": True, "url": url, "browser": "chrome"},
+            lambda url, browser, cfg: (
+                launched_urls.append(url)
+                or {"ok": True, "url": url, "browser": "chrome"}
+            ),
         )
         yt_search = asyncio.run(
             reg.get("smart_open_web_or_youtube").handler(
@@ -1672,9 +1815,9 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
         },
         handler=lambda tags, meta=None: {"tags": tags, "meta": meta},
     )
-    assert td.to_openai_schema()["function"]["parameters"]["properties"]["tags"]["items"] == {
-        "type": "string"
-    }
+    assert td.to_openai_schema()["function"]["parameters"]["properties"]["tags"][
+        "items"
+    ] == {"type": "string"}
 
     # 2. PermissionGate coerces JSON-stringified array/object, strips unknown kwargs & supports cancel_all()
     gate = PermissionGate(bus=EventBus())
@@ -1713,7 +1856,9 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
     store = UnifiedDesktopStore(db_path=tmp_path / "phase1.db")
     try:
         app = create_jarvis_app(
-            custom_config=JarvisConfig(llm_provider="groq", gemini_api_key="", groq_api_key=""),
+            custom_config=JarvisConfig(
+                llm_provider="groq", gemini_api_key="", groq_api_key=""
+            ),
             custom_store=store,
             enable_hardware_loops=False,
         )
@@ -1745,16 +1890,26 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
         @rreg.register(
             name="open_application",
             description="Open app",
-            parameters={"type": "object", "properties": {"app_name": {"type": "string"}}},
+            parameters={
+                "type": "object",
+                "properties": {"app_name": {"type": "string"}},
+            },
             tier=PermissionTier.AUTO_SAFE,
         )
         def _fake_open_app(app_name: str) -> dict:
             opened_apps.append(app_name)
             return {"ok": True, "launched": app_name}
 
-        reflex = LocalReflexEngine(registry=rreg, gate=PermissionGate(bus=EventBus()), store=store)
+        reflex = LocalReflexEngine(
+            registry=rreg, gate=PermissionGate(bus=EventBus()), store=store
+        )
         assert asyncio.run(reflex.try_execute("open youtube")) is None
-        assert asyncio.run(reflex.try_execute("set a 5 minute timer for pasta, then open youtube")) is None
+        assert (
+            asyncio.run(
+                reflex.try_execute("set a 5 minute timer for pasta, then open youtube")
+            )
+            is None
+        )
         tableau_reply = asyncio.run(reflex.try_execute("open Tableau"))
         assert tableau_reply == "Opened Tableau, Sir."
         assert opened_apps == ["Tableau"]
@@ -1770,7 +1925,9 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
 
     monkeypatch.setattr(g_eng._client, "post", lambda *a, **k: _Fake400())
     with pytest.raises(Exception):
-        g_eng.generate([Message(role=Role.USER, content="hi")], model="qwen/qwen3.8-27b")
+        g_eng.generate(
+            [Message(role=Role.USER, content="hi")], model="qwen/qwen3.8-27b"
+        )
     assert g_eng._dead_models == set()
 
     # 6. DualGear Gemini coalesces parallel tool responses into single user Content
@@ -1794,7 +1951,17 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
                             (),
                             {
                                 "content": type(
-                                    "M", (), {"parts": [type("P", (), {"text": "done", "function_call": None})()]}
+                                    "M",
+                                    (),
+                                    {
+                                        "parts": [
+                                            type(
+                                                "P",
+                                                (),
+                                                {"text": "done", "function_call": None},
+                                            )()
+                                        ]
+                                    },
                                 )()
                             },
                         )()
@@ -1841,6 +2008,7 @@ def test_phase1_brain_pruner_reflex_and_llm_fixes(
 def test_phase2_voice_vad_agc_dictation_and_live_fixes() -> None:
     """Verify Phase 2: Silero VAD reset/chunking, 92nd-pct AGC, VITS numbers, STT, dictation & TTS offline."""
     import asyncio
+
     import numpy as np
 
     from openjarvis.voice_desktop.audio_utils import normalize_pcm16_for_stt
@@ -1875,18 +2043,25 @@ def test_phase2_voice_vad_agc_dictation_and_live_fixes() -> None:
     assert int(np.max(np.abs(norm))) <= 900 * 6 + 100
 
     # 3. VITS-VCTK number verbalization
-    assert _verbalize_numbers_for_vits("Volume set to 40%.") == "Volume set to forty percent."
+    assert (
+        _verbalize_numbers_for_vits("Volume set to 40%.")
+        == "Volume set to forty percent."
+    )
     if avail.get("vctk_tts"):
         wav = synthesize_wav_sherpa("Volume set to 40%.")
         assert wav.startswith(b"RIFF")
 
     # 4. STT clean_stt_transcript preserves short real replies with low no_speech_prob
     assert (
-        clean_stt_transcript("Okay.", wav_bytes=b"\x00" * 12000, max_no_speech_prob=0.05)
+        clean_stt_transcript(
+            "Okay.", wav_bytes=b"\x00" * 12000, max_no_speech_prob=0.05
+        )
         == "Okay."
     )
     assert (
-        clean_stt_transcript("Thank you.", wav_bytes=b"\x00" * 12000, max_no_speech_prob=0.80)
+        clean_stt_transcript(
+            "Thank you.", wav_bytes=b"\x00" * 12000, max_no_speech_prob=0.80
+        )
         == ""
     )
 
@@ -1935,7 +2110,7 @@ def test_phase3_browser_win32_uia_and_launcher_fixes(
     from openjarvis.win32_hands import agent_browser_tool as abt
     from openjarvis.win32_hands import uia_bridge
     from openjarvis.win32_hands.chrome_bridge import ChromeBridgeHub
-    from openjarvis.win32_hands.config import JarvisConfig, ROOT_DIR
+    from openjarvis.win32_hands.config import ROOT_DIR, JarvisConfig
     from openjarvis.win32_hands.mcp_bridge import _WIN_SAFE_PASSTHROUGH
     from openjarvis.win32_hands.permissions import ToolRegistry
     from openjarvis.win32_hands.web_info import register_web_tools
@@ -1964,17 +2139,23 @@ def test_phase3_browser_win32_uia_and_launcher_fixes(
     monkeypatch.setattr(
         abt,
         "_run_ab_sync",
-        lambda cmd, **kw: captured_cmds.append(list(cmd)) or {"ok": True, "output": "ok"},
+        lambda cmd, **kw: (
+            captured_cmds.append(list(cmd)) or {"ok": True, "output": "ok"}
+        ),
     )
     reg = ToolRegistry()
     abt.register_agent_browser_tools(reg, JarvisConfig(default_browser="edge"))
-    asyncio.run(reg.get("agent_browser").handler(action="fill", target="#q", value="--json"))
+    asyncio.run(
+        reg.get("agent_browser").handler(action="fill", target="#q", value="--json")
+    )
     assert captured_cmds[0][-3:] == ["#q", "--", "--json"]
 
     # 4. youtube_intel returns clean error instead of searching 'active' when disconnected/empty
     hub = ChromeBridgeHub()
     register_youtube_intel_tools(reg, hub)
-    yt_res = asyncio.run(reg.get("summarize_youtube_video").handler(url_or_query="active"))
+    yt_res = asyncio.run(
+        reg.get("summarize_youtube_video").handler(url_or_query="active")
+    )
     assert yt_res["ok"] is False
     assert "No active YouTube watch tab" in yt_res["error"]
 
@@ -2019,7 +2200,9 @@ def test_phase3_browser_win32_uia_and_launcher_fixes(
 
     # 6. uia_bridge passes allow_sensitive=True on confirm click & does not block set_value
     seen_uia_calls: list[dict] = []
-    monkeypatch.setattr(uia_bridge, "_resolve_target_hwnd", lambda q, t: (12345, "Demo"))
+    monkeypatch.setattr(
+        uia_bridge, "_resolve_target_hwnd", lambda q, t: (12345, "Demo")
+    )
     monkeypatch.setattr(
         uia_bridge,
         "_invoke_or_set_uia_sync",
@@ -2032,7 +2215,10 @@ def test_phase3_browser_win32_uia_and_launcher_fixes(
     uia_bridge.register_uia_bridge_tools(reg, _DummyTracker())  # type: ignore[arg-type]
     asyncio.run(
         reg.get("windows_ui_automation").handler(
-            action="set_value", window_query="Demo", control_name="Order ID", value="123"
+            action="set_value",
+            window_query="Demo",
+            control_name="Order ID",
+            value="123",
         )
     )
     asyncio.run(
@@ -2060,7 +2246,9 @@ def test_phase3_browser_win32_uia_and_launcher_fixes(
 
     # 8. web_info rejects non-http schemes before network I/O
     register_web_tools(reg)
-    bad_scheme = asyncio.run(reg.get("read_webpage").handler(url="file:///c:/windows/win.ini"))
+    bad_scheme = asyncio.run(
+        reg.get("read_webpage").handler(url="file:///c:/windows/win.ini")
+    )
     assert bad_scheme["ok"] is False
 
     # 9. MCP safe env passthrough includes Windows root/drive vars
@@ -2119,8 +2307,13 @@ def test_phase4_rag_threshold_isolation_and_fts_stopwords(
         assert not any("beta_orth" in c for c in contents)
 
         # 3. FTS5 stopword stripping prevents 'is'/'in' noise matches
-        assert _extract_fts_tokens("what is in the sram layout", 8) == ["sram", "layout"]
-        vec_store.save_memory("There is water in the bottle", category="noise", sync_profile=False)
+        assert _extract_fts_tokens("what is in the sram layout", 8) == [
+            "sram",
+            "layout",
+        ]
+        vec_store.save_memory(
+            "There is water in the bottle", category="noise", sync_profile=False
+        )
         mem_hits = vec_store.search_memories("what is in the sram layout")
         assert mem_hits == []
     finally:
@@ -2166,16 +2359,26 @@ def test_universal_os_codex_mode_hybrid_and_browser_use(
     )
     h_router = LLMRouter(cfg_hybrid)
     h_eng = h_router._sync_env_and_engine()
-    assert h_eng._provider_order(multimodal=False) == ["local", "groq", "gemini", "ollama"]
+    assert h_eng._provider_order(multimodal=False) == [
+        "local",
+        "groq",
+        "gemini",
+        "ollama",
+    ]
     assert h_eng._provider_order(multimodal=True) == ["gemini", "local", "ollama"]
-    assert _strip_think_tags("<think>internal plan</think>\nDone cleanly.") == "Done cleanly."
+    assert (
+        _strip_think_tags("<think>internal plan</think>\nDone cleanly.")
+        == "Done cleanly."
+    )
     assert _strip_think_blocks("<think>cut off mid thought") == ""
 
     # 2. Windows-MCP safety tier classification
     assert _classify_mcp_tier("State-Tool", "windows_mcp") == PermissionTier.AUTO_READ
     assert _classify_mcp_tier("Click-Tool", "windows_mcp") == PermissionTier.AUTO_SAFE
     assert _classify_mcp_tier("Shell-Tool", "windows_mcp") == PermissionTier.CONFIRM
-    assert _classify_mcp_tier("Powershell-Tool", "windows_mcp") == PermissionTier.CONFIRM
+    assert (
+        _classify_mcp_tier("Powershell-Tool", "windows_mcp") == PermissionTier.CONFIRM
+    )
 
     # 3. universal_os tool surface + browser_use_task 1:1 parity + risky task guard + mode API
     store = UnifiedDesktopStore(
@@ -2211,7 +2414,9 @@ def test_universal_os_codex_mode_hybrid_and_browser_use(
             assert sw["ok"] is True and sw["agent_mode"] == "universal_os"
             assert "universal_os" in sw["available_agents"]
 
-            uni_names = {t.name for t in app.state.orchestrator._select_universal_tools()}
+            uni_names = {
+                t.name for t in app.state.orchestrator._select_universal_tools()
+            }
             for expected in (
                 "agent_browser",
                 "browser_use_task",
@@ -2234,6 +2439,7 @@ def test_chrome_profile_directory_override(
 ) -> None:
     """Verify `--profile-directory` override in `launch_in_browser`, `open_application`, and prompt."""
     import subprocess
+
     from openjarvis.win32_hands import browser as browser_mod
     from openjarvis.win32_hands import windows_os as win_os_mod
     from openjarvis.win32_hands.permissions import ToolRegistry
@@ -2251,7 +2457,10 @@ def test_chrome_profile_directory_override(
     monkeypatch.setattr(
         browser_mod,
         "resolve_browser_exe",
-        lambda _pref, _cfg: (r"C:\Program Files\Google\Chrome\Application\chrome.exe", "chrome"),
+        lambda _pref, _cfg: (
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "chrome",
+        ),
     )
 
     cfg = JarvisConfig(
@@ -2287,7 +2496,9 @@ def test_chrome_profile_directory_override(
             custom_store=store,
             enable_hardware_loops=False,
         )
-        prompt = app.state.orchestrator._build_system_prompt("open chrome", channel="text")
+        prompt = app.state.orchestrator._build_system_prompt(
+            "open chrome", channel="text"
+        )
         assert "--profile-directory='Profile 1'" in prompt
         assert "Personal Account" in prompt
     finally:
@@ -2298,7 +2509,10 @@ def test_local_context_budget_and_tool_compaction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify `_compact_local_tools` and `_fit_messages_for_local` prevent local ctx overflow."""
-    from openjarvis.engine.dual_gear import _compact_local_tools, _fit_messages_for_local
+    from openjarvis.engine.dual_gear import (
+        _compact_local_tools,
+        _fit_messages_for_local,
+    )
 
     long_desc = "D" * 300
     long_prop_desc = "P" * 200
@@ -2324,8 +2538,14 @@ def test_local_context_budget_and_tool_compaction(
     ]
     compacted = _compact_local_tools(tools)
     assert len(compacted[0]["function"]["description"]) <= 160
-    assert len(compacted[0]["function"]["parameters"]["properties"]["mode"]["description"]) <= 80
-    assert compacted[0]["function"]["parameters"]["properties"]["mode"]["enum"] == ["fast", "full"]
+    assert (
+        len(compacted[0]["function"]["parameters"]["properties"]["mode"]["description"])
+        <= 80
+    )
+    assert compacted[0]["function"]["parameters"]["properties"]["mode"]["enum"] == [
+        "fast",
+        "full",
+    ]
     assert compacted[0]["function"]["parameters"]["required"] == ["mode"]
     assert len(tools[0]["function"]["description"]) == 300
 
@@ -2361,6 +2581,7 @@ def test_local_context_budget_and_tool_compaction(
 def test_error_turns_excluded_from_llm_history(tmp_path: Path) -> None:
     """Verify failed error turns are omitted from LLM prompt history on subsequent turns."""
     import asyncio
+
     from openjarvis.win32_hands.llm_compat import LLMResponse
 
     cfg = JarvisConfig(llm_provider="groq", groq_api_key="gsk_test_fake_1234567890")
@@ -2416,7 +2637,11 @@ def test_litellm_router_reflex_bounds_and_json_recovery(
     from openjarvis.win32_hands.bus import EventBus
     from openjarvis.win32_hands.llm_compat import LLMRouter
     from openjarvis.win32_hands.mcp_bridge import _validate_virtual_screen_coords
-    from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolRegistry
+    from openjarvis.win32_hands.permissions import (
+        PermissionGate,
+        PermissionTier,
+        ToolRegistry,
+    )
     from openjarvis.win32_hands.reflex import LocalReflexEngine
 
     # 1. LiteLLMRouterBridge group ordering & cooldown_time=30
@@ -2425,6 +2650,9 @@ def test_litellm_router_reflex_bounds_and_json_recovery(
     monkeypatch.setenv("CEREBRAS_API_KEY", "cbr_test_fake")
     monkeypatch.setenv("GEMINI_API_KEY", "gem_test_fake")
     monkeypatch.setenv("OPENROUTER_API_KEY", "or_test_fake")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("FREE_LLM_BASE_URL", raising=False)
     monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
     bridge = LiteLLMRouterBridge()
     groups = bridge.configured_groups()
@@ -2448,23 +2676,46 @@ def test_litellm_router_reflex_bounds_and_json_recovery(
         reg = ToolRegistry()
         called: list[tuple[str, dict[str, Any]]] = []
 
-        @reg.register(name="open_url", description="Open URL", parameters={"type": "object", "properties": {"url": {"type": "string"}, "browser": {"type": "string"}}}, tier=PermissionTier.AUTO_SAFE)
+        @reg.register(
+            name="open_url",
+            description="Open URL",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string"},
+                    "browser": {"type": "string"},
+                },
+            },
+            tier=PermissionTier.AUTO_SAFE,
+        )
         async def _fake_open_url(url: str, browser: str = "default") -> dict[str, Any]:
             called.append(("open_url", {"url": url, "browser": browser}))
             return {"ok": True, "browser": browser or "chrome", "url": url}
 
-        @reg.register(name="open_application", description="Open app", parameters={"type": "object", "properties": {"app_name": {"type": "string"}}}, tier=PermissionTier.AUTO_SAFE)
+        @reg.register(
+            name="open_application",
+            description="Open app",
+            parameters={
+                "type": "object",
+                "properties": {"app_name": {"type": "string"}},
+            },
+            tier=PermissionTier.AUTO_SAFE,
+        )
         def _fake_open_app(app_name: str) -> dict[str, Any]:
             called.append(("open_application", {"app_name": app_name}))
             return {"ok": True, "launched": app_name}
 
-        reflex = LocalReflexEngine(registry=reg, gate=PermissionGate(bus=EventBus()), store=store)
+        reflex = LocalReflexEngine(
+            registry=reg, gate=PermissionGate(bus=EventBus()), store=store
+        )
         t0 = py_time.perf_counter()
         r1 = asyncio.run(reflex.try_execute("openyoutbe"))
         r2 = asyncio.run(reflex.try_execute("open google chrome"))
         r3 = asyncio.run(reflex.try_execute("open youtube in google chrome"))
         r4 = asyncio.run(reflex.try_execute("search antigravity on google"))
-        r_multi = asyncio.run(reflex.try_execute("open youtube and search antigravity in google"))
+        r_multi = asyncio.run(
+            reflex.try_execute("open youtube and search antigravity in google")
+        )
         elapsed_ms = (py_time.perf_counter() - t0) * 1000.0
 
         assert elapsed_ms < 250.0
@@ -2473,9 +2724,15 @@ def test_litellm_router_reflex_bounds_and_json_recovery(
         assert r3 and "youtube.com" in r3
         assert r4 and "antigravity" in r4
         assert r_multi is None
-        assert called[0] == ("open_url", {"url": "https://www.youtube.com", "browser": "default"})
+        assert called[0] == (
+            "open_url",
+            {"url": "https://www.youtube.com", "browser": "default"},
+        )
         assert called[1] == ("open_application", {"app_name": "google chrome"})
-        assert called[2] == ("open_url", {"url": "https://www.youtube.com", "browser": "chrome"})
+        assert called[2] == (
+            "open_url",
+            {"url": "https://www.youtube.com", "browser": "chrome"},
+        )
         assert called[3][0] == "open_url" and "q=antigravity" in called[3][1]["url"]
 
         # 3. Monitor-bounds click guard
@@ -2523,26 +2780,33 @@ def test_litellm_router_reflex_bounds_and_json_recovery(
         assert resp_bad.text == ""
 
         # 5. universal_os exposes open_url, chrome_tabs_and_page, open_application even when mcp_windows_mcp_app is registered
-        cfg_uni = JarvisConfig(agent_mode="universal_os", llm_provider="litellm", groq_api_key="gsk_test_fake")
+        cfg_uni = JarvisConfig(
+            agent_mode="universal_os",
+            llm_provider="litellm",
+            groq_api_key="gsk_test_fake",
+        )
         app = create_jarvis_app(
             custom_config=cfg_uni,
             custom_store=store,
             enable_hardware_loops=False,
         )
 
-        @app.state.registry.register(name="mcp_windows_mcp_app", description="App tool", parameters={"type": "object", "properties": {}}, tier=PermissionTier.AUTO_SAFE)
+        @app.state.registry.register(
+            name="mcp_windows_mcp_app",
+            description="App tool",
+            parameters={"type": "object", "properties": {}},
+            tier=PermissionTier.AUTO_SAFE,
+        )
         def _fake_mcp_app() -> dict[str, Any]:
             return {"ok": True}
 
         uni_names = {t.name for t in app.state.orchestrator._select_universal_tools()}
-        for needed in ("open_url", "chrome_tabs_and_page", "open_application", "mcp_windows_mcp_app"):
+        for needed in (
+            "open_url",
+            "chrome_tabs_and_page",
+            "open_application",
+            "mcp_windows_mcp_app",
+        ):
             assert needed in uni_names
     finally:
         store.close()
-
-
-
-
-
-
-

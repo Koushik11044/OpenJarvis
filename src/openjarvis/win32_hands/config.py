@@ -186,7 +186,7 @@ class JarvisConfig(BaseModel):
     )
     nvidia_model: str = Field(
         default_factory=lambda: os.getenv(
-            "NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"
+            "NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
         ).strip()
     )
 
@@ -296,7 +296,7 @@ class JarvisConfig(BaseModel):
         ).strip()
         self.cerebras_model = os.getenv("CEREBRAS_MODEL", "llama-3.3-70b").strip()
         self.nvidia_model = os.getenv(
-            "NVIDIA_MODEL", "meta/llama-3.3-70b-instruct"
+            "NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
         ).strip()
         self.ollama_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip()
         self.local_llm_base_url = os.getenv("LOCAL_LLM_BASE_URL", "").strip()

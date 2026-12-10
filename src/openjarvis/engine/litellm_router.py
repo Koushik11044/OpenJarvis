@@ -234,8 +234,10 @@ class LiteLLMRouterBridge:
         )
         nvidia_key = os.environ.get("NVIDIA_API_KEY", "").strip()
         nvidia_model = (
-            os.environ.get("NVIDIA_MODEL", "meta/llama-3.3-70b-instruct").strip()
-            or "meta/llama-3.3-70b-instruct"
+            os.environ.get(
+                "NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+            ).strip()
+            or "nvidia/nemotron-3.5-super-vl-120b-a12b"
         )
         openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
         openai_model = (
@@ -270,30 +272,36 @@ class LiteLLMRouterBridge:
             text_chain.append("free-llm-router")
 
         if groq_key:
+            groq_primary_params: dict[str, Any] = {
+                "model": f"groq/{groq_model}",
+                "api_key": groq_key,
+                "timeout": 25.0,
+            }
+            if "gpt-oss" in groq_model.lower():
+                groq_primary_params["reasoning_effort"] = "low"
             model_list.append(
                 {
                     "model_name": "groq-primary",
-                    "litellm_params": {
-                        "model": f"groq/{groq_model}",
-                        "api_key": groq_key,
-                        "timeout": 25.0,
-                    },
+                    "litellm_params": groq_primary_params,
                 }
             )
             text_chain.append("groq-primary")
             backup_groq = (
-                "qwen/qwen3.8-27b"
+                "openai/gpt-oss-20b"
                 if groq_model == "openai/gpt-oss-120b"
                 else "openai/gpt-oss-120b"
             )
+            groq_backup_params: dict[str, Any] = {
+                "model": f"groq/{backup_groq}",
+                "api_key": groq_key,
+                "timeout": 25.0,
+            }
+            if "gpt-oss" in backup_groq.lower():
+                groq_backup_params["reasoning_effort"] = "low"
             model_list.append(
                 {
                     "model_name": "groq-backup",
-                    "litellm_params": {
-                        "model": f"groq/{backup_groq}",
-                        "api_key": groq_key,
-                        "timeout": 25.0,
-                    },
+                    "litellm_params": groq_backup_params,
                 }
             )
             text_chain.append("groq-backup")
@@ -310,6 +318,26 @@ class LiteLLMRouterBridge:
                 }
             )
             text_chain.append("cerebras-tier")
+
+        if nvidia_key:
+            nv_params: dict[str, Any] = {
+                "model": f"nvidia_nim/{nvidia_model}",
+                "api_key": nvidia_key,
+                "timeout": 25.0,
+            }
+            if "nemotron" in nvidia_model.lower():
+                nv_params["extra_body"] = {
+                    "chat_template_kwargs": {"enable_thinking": False}
+                }
+            model_list.append(
+                {
+                    "model_name": "nvidia-nim-tier",
+                    "litellm_params": nv_params,
+                }
+            )
+            text_chain.append("nvidia-nim-tier")
+            if any(v in nvidia_model.lower() for v in ("vl", "vision")):
+                vision_chain.append("nvidia-nim-tier")
 
         if gemini_key:
             model_list.append(
@@ -349,19 +377,6 @@ class LiteLLMRouterBridge:
                 )
             ):
                 vision_chain.append("openrouter-tier")
-
-        if nvidia_key:
-            model_list.append(
-                {
-                    "model_name": "nvidia-nim-tier",
-                    "litellm_params": {
-                        "model": f"nvidia_nim/{nvidia_model}",
-                        "api_key": nvidia_key,
-                        "timeout": 35.0,
-                    },
-                }
-            )
-            text_chain.append("nvidia-nim-tier")
 
         if pref != "free_llm" and (free_url or free_live):
             base = (

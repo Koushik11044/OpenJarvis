@@ -347,6 +347,7 @@ select = ["E", "F", "I", "W"]
 "src/openjarvis/tools/win32_pack.py" = ["E501"]
 "src/openjarvis/voice_desktop/*.py" = ["E501"]
 "src/openjarvis/win32_hands/*.py" = ["E501"]
+"tests/test_unified_jarvis_max.py" = ["E501"]
 
 [dependency-groups]
 dev = [
