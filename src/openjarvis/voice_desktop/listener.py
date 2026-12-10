@@ -478,7 +478,7 @@ class VoiceListener:
 
         speech_detected = False
         voiced_frames = 0
-        min_voiced_frames = 2 if is_followup else 1
+        min_voiced_frames = 3 if is_followup else 1
         silence_frames = 0
         start_ts = time.monotonic()
         noise_floor = self._noise_floor
@@ -518,7 +518,12 @@ class VoiceListener:
                     silero_speech = None
 
                 if silero_speech is True:
-                    is_voiced = rms >= max(18.0, noise_floor * 1.25)
+                    min_silero_rms = (
+                        max(45.0, noise_floor * 1.8)
+                        if is_followup
+                        else max(22.0, noise_floor * 1.3)
+                    )
+                    is_voiced = rms >= min_silero_rms
                 elif silero_speech is False:
                     is_voiced = rms >= (speech_rms_threshold * 1.8)
                 else:
@@ -570,9 +575,11 @@ class VoiceListener:
             return
 
         wav_bytes = pcm16_to_wav(frames)
-        self._emit_async(self._transcribe_and_run(wav_bytes))
+        self._emit_async(self._transcribe_and_run(wav_bytes, is_followup=is_followup))
 
-    async def _transcribe_and_run(self, wav_bytes: bytes) -> None:
+    async def _transcribe_and_run(
+        self, wav_bytes: bytes, *, is_followup: bool = False
+    ) -> None:
         try:
             await self.bus.set_status(
                 "thinking",
@@ -581,7 +588,9 @@ class VoiceListener:
                 tts=self.config.runtime.tts_enabled,
                 wake_word=self.config.runtime.wake_word_enabled,
             )
-            transcript = await self.stt.transcribe_wav(wav_bytes)
+            transcript = await self.stt.transcribe_wav(
+                wav_bytes, is_followup=is_followup
+            )
             if not transcript:
                 await self.bus.set_status(
                     "idle",

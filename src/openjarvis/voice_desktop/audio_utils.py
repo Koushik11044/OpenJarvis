@@ -37,7 +37,7 @@ def normalize_pcm16_for_stt(
     *,
     target_rms: float = 3200.0,
     max_gain: float = 14.0,
-    min_active_rms: float = 18.0,
+    min_active_rms: float = 45.0,
     sample_rate: int = 16000,
 ) -> np.ndarray:
     """Remove DC offset and gently apply AGC + soft peak limiting without wiping short speech."""

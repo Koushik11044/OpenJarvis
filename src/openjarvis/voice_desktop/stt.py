@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import re
 import subprocess
 import tempfile
 import threading
+import wave
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import numpy as np
 
 from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.llm_compat import LLMRouter
@@ -27,8 +30,43 @@ _PHANTOM_CAPTIONS_RE = re.compile(
     r"(?:thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|subtitles\s+by|amara\.org|please\s+subscribe|以上です|ご視聴ありがとうございました|字幕|mbc\s*뉴스|시청해\s*주셔서\s*감사합니다)",
     re.I,
 )
-_SILENCE_HALLUCINATIONS = frozenset({"thank you", "you", "bye"})
+_SILENCE_HALLUCINATIONS = frozenset(
+    {
+        "thank you",
+        "thank you very much",
+        "thanks a lot",
+        "you",
+        "bye",
+        "bye bye",
+        "pfff",
+        "puh",
+        "uh",
+        "um",
+        "hmm",
+        "so",
+        "the",
+        "a",
+        "i",
+    }
+)
 _SOFT_HALLUCINATIONS = frozenset({"thanks", "okay"})
+
+
+def _wav_pcm_rms(wav_bytes: bytes) -> float | None:
+    """Return raw PCM16 RMS from a RIFF WAV buffer, or None for non-WAV synthetic bytes."""
+    if len(wav_bytes) < 44 or wav_bytes[:4] != b"RIFF":
+        return None
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return None
+            pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+            if pcm.size == 0:
+                return 0.0
+            arr = pcm.astype(np.float32, copy=False)
+            return float(np.sqrt(np.mean(arr * arr)))
+    except Exception:
+        return None
 
 
 def clean_stt_transcript(
@@ -36,6 +74,8 @@ def clean_stt_transcript(
     *,
     wav_bytes: bytes = b"",
     max_no_speech_prob: float | None = None,
+    avg_logprob: float | None = None,
+    is_followup: bool = False,
 ) -> str:
     """Filter Whisper silence hallucinations and noise artifacts while preserving real short replies."""
     cleaned = (text or "").strip()
@@ -47,13 +87,21 @@ def clean_stt_transcript(
     if _PHANTOM_CAPTIONS_RE.search(norm) or _PHANTOM_CAPTIONS_RE.search(cleaned):
         return ""
     if norm in _SOFT_HALLUCINATIONS:
-        if max_no_speech_prob is not None and max_no_speech_prob >= 0.70:
+        if (max_no_speech_prob is not None and max_no_speech_prob >= 0.55) or (
+            avg_logprob is not None and avg_logprob <= -0.75
+        ):
             return ""
     elif norm in _SILENCE_HALLUCINATIONS:
-        if max_no_speech_prob is not None:
-            if max_no_speech_prob >= 0.50:
-                return ""
-        elif bool(wav_bytes) and len(wav_bytes) < 8000:
+        if is_followup:
+            return ""
+        if max_no_speech_prob is not None and max_no_speech_prob >= 0.22:
+            return ""
+        if avg_logprob is not None and avg_logprob <= -0.55:
+            return ""
+        wav_rms = _wav_pcm_rms(wav_bytes) if wav_bytes else None
+        if wav_rms is not None and wav_rms < 120.0:
+            return ""
+        if bool(wav_bytes) and len(wav_bytes) < 24000:
             return ""
     return cleaned
 
@@ -117,6 +165,7 @@ class STTProvider:
         *,
         filename: str = "speech.wav",
         mime_type: str = "audio/wav",
+        is_followup: bool = False,
     ) -> str:
         if not wav_bytes:
             return ""
@@ -125,7 +174,10 @@ class STTProvider:
             if self.config.groq_api_key:
                 try:
                     return await self._transcribe_groq(
-                        wav_bytes, filename=filename, mime_type=mime_type
+                        wav_bytes,
+                        filename=filename,
+                        mime_type=mime_type,
+                        is_followup=is_followup,
                     )
                 except Exception as exc:
                     logger.warning("Groq STT failed, trying fallback: %s", exc)
@@ -135,7 +187,9 @@ class STTProvider:
                     gem_txt = await self._transcribe_gemini(
                         wav_bytes, mime_type=mime_type
                     )
-                    return clean_stt_transcript(gem_txt, wav_bytes=wav_bytes)
+                    return clean_stt_transcript(
+                        gem_txt, wav_bytes=wav_bytes, is_followup=is_followup
+                    )
                 except Exception as exc:
                     logger.warning("Gemini audio STT failed: %s", exc)
 
@@ -144,7 +198,9 @@ class STTProvider:
                     oai_txt = await self._transcribe_openai(
                         wav_bytes, filename=filename, mime_type=mime_type
                     )
-                    return clean_stt_transcript(oai_txt, wav_bytes=wav_bytes)
+                    return clean_stt_transcript(
+                        oai_txt, wav_bytes=wav_bytes, is_followup=is_followup
+                    )
                 except Exception as exc:
                     logger.warning("OpenAI STT failed: %s", exc)
 
@@ -153,6 +209,7 @@ class STTProvider:
             sh_txt = clean_stt_transcript(
                 await asyncio.to_thread(self._transcribe_sherpa, wav_bytes),
                 wav_bytes=wav_bytes,
+                is_followup=is_followup,
             )
             if sh_txt:
                 return sh_txt
@@ -162,6 +219,7 @@ class STTProvider:
             fw_txt = clean_stt_transcript(
                 await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes),
                 wav_bytes=wav_bytes,
+                is_followup=is_followup,
             )
             if fw_txt:
                 return fw_txt
@@ -171,6 +229,7 @@ class STTProvider:
             offline_txt = clean_stt_transcript(
                 await asyncio.to_thread(self._transcribe_windows_offline, wav_bytes),
                 wav_bytes=wav_bytes,
+                is_followup=is_followup,
             )
             if offline_txt:
                 return offline_txt
@@ -211,6 +270,7 @@ class STTProvider:
         *,
         filename: str = "speech.wav",
         mime_type: str = "audio/wav",
+        is_followup: bool = False,
     ) -> str:
         client = self._get_http()
         resp = await client.post(
@@ -238,14 +298,24 @@ class STTProvider:
             for s in segments
             if s.get("no_speech_prob") is not None
         ]
+        logprobs = [
+            float(s["avg_logprob"])
+            for s in segments
+            if s.get("avg_logprob") is not None and (s.get("text") or "").strip()
+        ]
         probs = text_probs or all_probs
-        if probs and min(probs) >= 0.65:
+        if probs and min(probs) >= 0.55:
+            return ""
+        best_logprob: float | None = max(logprobs) if logprobs else None
+        if best_logprob is not None and best_logprob <= -0.95:
             return ""
         seg_prob: float | None = min(probs) if probs else None
         return clean_stt_transcript(
             payload.get("text") or "",
             wav_bytes=wav_bytes,
             max_no_speech_prob=seg_prob,
+            avg_logprob=best_logprob,
+            is_followup=is_followup,
         )
 
     @staticmethod

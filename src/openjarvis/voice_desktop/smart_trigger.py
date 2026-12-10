@@ -578,7 +578,7 @@ class SmartHoldTrigger:
                 )
             else:
                 p92_rms = frame_rms(pcm)
-            if p92_rms < 25.0:
+            if p92_rms < 45.0:
                 return
             wav_bytes = pcm16_to_wav(pcm, sample_rate=16000, normalize=True)
 
