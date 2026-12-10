@@ -223,15 +223,67 @@ class BraveController:
             self._playwright = None
 
 
-def register_browser_tools(registry: ToolRegistry, controller: BraveController) -> None:
-    """Register 1-step Google Chrome / multi-browser launchers plus Playwright inspection tools."""
+def register_browser_tools(
+    registry: ToolRegistry,
+    controller: BraveController,
+    *,
+    chrome_hub: Any | None = None,
+    tracker: Any | None = None,
+) -> None:
+    """Register 1-step Google Chrome / multi-browser launchers (reusing active tab by default) plus Playwright tools."""
     cfg = controller.config
+
+    async def _open_in_current_or_new_tab(
+        url: str, browser: str = "default", *, new_tab: bool = False
+    ) -> dict[str, Any]:
+        cleaned = (url or "").strip()
+        target = (
+            _COMMON_SITES[cleaned.lower()]
+            if cleaned.lower() in _COMMON_SITES
+            else cleaned
+            if cleaned.startswith(("http://", "https://"))
+            else f"https://{cleaned}"
+        )
+        pref = (browser or "default").strip().lower()
+        if pref in ("", "default", "auto"):
+            pref = (cfg.default_browser or "chrome").strip().lower()
+        is_chrome = pref in ("chrome", "google", "google chrome")
+
+        if not new_tab and is_chrome:
+            if chrome_hub is not None and getattr(chrome_hub, "is_connected", False):
+                res = await chrome_hub.call(
+                    "navigate_tab",
+                    {"url": target, "tab_query": "active", "new_tab": False},
+                )
+                if isinstance(res, dict) and res.get("ok"):
+                    return {
+                        **res,
+                        "ok": True,
+                        "browser": "chrome",
+                        "url": target,
+                        "reused_tab": True,
+                        "via": "chrome_extension",
+                    }
+            try:
+                from openjarvis.win32_hands.chrome_bridge import (
+                    navigate_active_chrome_tab_win32,
+                )
+
+                reused = await asyncio.to_thread(
+                    navigate_active_chrome_tab_win32, target, tracker
+                )
+                if isinstance(reused, dict) and reused.get("ok"):
+                    return reused
+            except Exception:
+                pass
+
+        return launch_in_browser(target, browser, cfg)
 
     @registry.register(
         name="open_url",
         description=(
-            "Open a website URL or web search URL directly inside the user's real browser window "
-            "(defaults to Google Chrome with the configured profile)."
+            "Open a website URL or search URL directly inside the user's CURRENT active Chrome tab by default "
+            "(set new_tab=true ONLY when explicitly asked to open in a new tab)."
         ),
         parameters={
             "type": "object",
@@ -245,26 +297,33 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
                     "enum": ["default", "chrome", "brave", "edge"],
                     "description": "Target browser ('default' or 'chrome' uses Google Chrome).",
                 },
+                "new_tab": {
+                    "type": "boolean",
+                    "description": "False (default) reuses the active tab; set true ONLY if user asks for a new tab.",
+                },
             },
             "required": ["url"],
         },
         tier=PermissionTier.AUTO_SAFE,
     )
-    async def open_url(url: str, browser: str = "default") -> dict[str, Any]:
+    async def open_url(
+        url: str, browser: str = "default", new_tab: bool = False
+    ) -> dict[str, Any]:
         cleaned = (url or "").strip()
         if not cleaned:
             return {"ok": False, "error": "url is required for open_url."}
-        return launch_in_browser(cleaned, browser, cfg)
+        return await _open_in_current_or_new_tab(
+            cleaned, browser, new_tab=bool(new_tab)
+        )
 
     @registry.register(
         name="smart_open_web_or_youtube",
         description=(
-            "Primary 1-step web & YouTube launcher (defaults to the user's real Google Chrome; pass browser='brave' "
-            "or 'edge' ONLY if the user explicitly asks for Brave or Edge; 'google' means Google Chrome). "
-            "Modes: 'direct_url' opens a website/URL directly; 'youtube_search' opens YouTube search results for a query "
-            "WITHOUT auto-playing (use this whenever asked to search YouTube); 'youtube' finds & plays the #1 or Nth "
-            "YouTube video immediately (ONLY when asked to play); 'web_search_open' searches the web and opens a match; "
-            "'google_search' opens a Google search results tab."
+            "Primary 1-step web & YouTube launcher reusing the user's CURRENT active Google Chrome tab by default "
+            "(pass new_tab=true ONLY if asked to open a new tab; pass browser='brave' or 'edge' ONLY if explicitly asked). "
+            "Modes: 'direct_url' navigates current tab to URL; 'youtube_search' shows YouTube search results "
+            "WITHOUT auto-playing; 'youtube' finds & plays the #1 or Nth video immediately; 'web_search_open' opens a match; "
+            "'google_search' opens Google search results."
         ),
         parameters={
             "type": "object",
@@ -293,6 +352,10 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
                     "enum": ["default", "chrome", "brave", "edge"],
                     "description": "Target browser ('default' uses Google Chrome; map 'in Google' -> 'chrome').",
                 },
+                "new_tab": {
+                    "type": "boolean",
+                    "description": "False (default) navigates the current active tab; true opens a new tab.",
+                },
             },
             "required": ["mode", "query_or_url"],
         },
@@ -303,21 +366,23 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         query_or_url: str,
         pick_rank: int = 1,
         browser: str = "default",
+        new_tab: bool = False,
     ) -> dict[str, Any]:
         rank = max(1, min(5, int(pick_rank or 1)))
         q = query_or_url.strip()
+        nt = bool(new_tab)
 
         if mode == "direct_url":
-            return launch_in_browser(q, browser, cfg)
+            return await _open_in_current_or_new_tab(q, browser, new_tab=nt)
 
         if mode == "google_search":
             g_url = f"https://www.google.com/search?q={quote_plus(q)}"
-            res = launch_in_browser(g_url, browser, cfg)
+            res = await _open_in_current_or_new_tab(g_url, browser, new_tab=nt)
             return {**res, "mode": "google_search", "query": q}
 
         if mode == "youtube_search":
             search_url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
-            res = launch_in_browser(search_url, browser, cfg)
+            res = await _open_in_current_or_new_tab(search_url, browser, new_tab=nt)
             return {
                 **res,
                 "mode": "youtube_search",
@@ -331,7 +396,7 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
                 chosen_idx = min(rank - 1, len(videos) - 1)
                 vid, title = videos[chosen_idx]
                 watch_url = f"https://www.youtube.com/watch?v={vid}"
-                res = launch_in_browser(watch_url, browser, cfg)
+                res = await _open_in_current_or_new_tab(watch_url, browser, new_tab=nt)
                 return {
                     **res,
                     "status": "playing",
@@ -342,7 +407,7 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
             fallback_yt = (
                 f"https://www.youtube.com/results?search_query={quote_plus(q)}"
             )
-            res = launch_in_browser(fallback_yt, browser, cfg)
+            res = await _open_in_current_or_new_tab(fallback_yt, browser, new_tab=nt)
             return {**res, "status": "opened_search", "query": q}
 
         # mode == "web_search_open"
@@ -352,7 +417,7 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
         if hits:
             chosen_idx = min(rank - 1, len(hits) - 1)
             picked = hits[chosen_idx]
-            res = launch_in_browser(picked["url"], browser, cfg)
+            res = await _open_in_current_or_new_tab(picked["url"], browser, new_tab=nt)
             return {
                 **res,
                 "status": "opened_match",
@@ -360,7 +425,7 @@ def register_browser_tools(registry: ToolRegistry, controller: BraveController) 
                 "title": picked["title"],
             }
         g_url = f"https://www.google.com/search?q={quote_plus(q)}"
-        return launch_in_browser(g_url, browser, cfg)
+        return await _open_in_current_or_new_tab(g_url, browser, new_tab=nt)
 
     @registry.register(
         name="browser_navigate_url",

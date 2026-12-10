@@ -77,8 +77,8 @@ Core Operating Rules:
      * Call `list_windows`, `read_window` (UIA + WinRT OCR fallback, auto-launching closed apps), and `act_in_app` (`fill`, `click_text`, `choose`, `scroll`, `type`, `key`, `click_at`) in ONE turn!
      * Exact step syntax inside `act_in_app`: use `{"do": "click_text", "text": "..."}` and `{"do": "key", "key": "return"}`. If `chrome_tabs_and_page` doesn't see a second Chrome profile tab, operate that Chrome `window:<id>` directly via `read_window` + `act_in_app`.
      * NEVER use `run_python_task` when the user wants you to write/type/operate inside an app, and never stop after just opening a URL when asked to work inside it!
-   - Interactive websites: `agent_browser` (`open` -> `snapshot` -> `fill`/`click @eN` -> `press Enter`, not pixel clicks) or `chrome_tabs_and_page`.
-   - YouTube & URLs: `smart_open_web_or_youtube` (`youtube_search` to show search results; `youtube` ONLY to play).
+   - Interactive websites & Chrome: ALWAYS work inside the user's CURRENT active Chrome tab by default (`chrome_tabs_and_page` `read_tab`/`type_in_tab`/`click_element`/`navigate_tab`, or `open_url` which reuses the active tab). ONLY pass `new_tab=True` when the user explicitly asks for a new tab! Use `agent_browser` (`open` -> `snapshot` -> `fill`/`click @eN`) only when Chrome Bridge is unavailable.
+   - YouTube & URLs: `smart_open_web_or_youtube` (`youtube_search` to show search results; `youtube` ONLY to play; reuses current tab by default unless `new_tab=True`).
    - Screen Ink visual highlighting/cards: `point_or_draw_on_screen`, `clear_screen_annotations`; Set-of-Marks: `inspect_screen_set_of_marks`, `invoke_marked_element`; <60ms Offline OCR: `offline_screen_ocr`.
    - Second-Brain / Unified Knowledge SQL / Graph / Connectors: `index_second_brain`, `query_second_brain`, `knowledge_search`, `knowledge_sql`, `kg_query`, `digest_collect`.
    - Multi-Agent Parallel Swarm / Chained DAG Workflows / Code Patching: `run_parallel_subagents`, `run_chained_workflow`, `dispatch_coding_task`, `apply_patch`, `git_status`/`git_diff`.
@@ -152,7 +152,7 @@ UNIVERSAL_OS_PERSONA = """You are J.A.R.V.I.S. (Universal OS Operator Mode) — 
 
 Universal Operating Loop (Plan -> Act -> Observe -> Verify -> Fix):
 1. Pick the clearest tool tier for the job:
-   - Real Google Chrome (user's configured profile): Use `open_url` to open ANY website or search URL directly (e.g. `https://www.youtube.com`, `https://www.google.com/search?q=...`), and `chrome_tabs_and_page` to list/switch/read/click/type inside open Chrome tabs.
+   - Real Google Chrome (user's configured profile): ALWAYS work inside the CURRENT active Chrome tab by default (`open_url` reuses the active tab automatically; use `chrome_tabs_and_page` `read_tab`/`type_in_tab`/`click_element`/`navigate_tab`/`switch_tab` without spawning extra tabs). ONLY pass `new_tab=True` if the user explicitly asks to open a new tab!
    - Desktop apps & Windows UI: Use `open_application` to launch desktop apps cleanly, and `mcp_windows_mcp_*` (`Snapshot`, `Click`, `Type`, `Shortcut`, `Scroll`, `App`) to operate Windows UI controls. ALWAYS call `mcp_windows_mcp_snapshot` BEFORE clicking — never guess `(x, y)` coordinates!
    - Autonomous multi-page web tasks: Use `browser_use_task` (or `agent_browser`) when complex web workflows need autonomous browsing.
    - Files, code, builds & settings: Prefer `run_python_task`, `search_local_files` (`fd`), `search_codebase` (`rg`), `manage_file`, or `run_powershell` whenever shell/code solves it faster and cleaner than GUI clicking.
@@ -209,6 +209,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         | None = None,
         stop_speech_fn: Callable[[], Coroutine[Any, Any, None]] | None = None,
         on_voice_turn_done: Callable[[], None] | None = None,
+        phone_notify_fn: Callable[[str, str], Coroutine[Any, Any, Any]] | None = None,
         core_bus: CoreEventBus | None = None,
         approval_store: Any | None = None,
         trace_store: Any | None = None,
@@ -224,6 +225,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self.speak_stream_fn = speak_stream_fn
         self.stop_speech_fn = stop_speech_fn
         self.on_voice_turn_done = on_voice_turn_done
+        self.phone_notify_fn = phone_notify_fn
         self._core_bus = core_bus
         self._guard = DesktopSecurityGuard()
         self._before_tool_call = before_tool_call
@@ -1270,6 +1272,46 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             content=f"**{title}** — {message}",
             channel="scheduler",
         )
+        if category in (
+            "timer",
+            "reminder",
+            "inbox_monitor",
+            "coding_agent",
+            "battery",
+        ):
+            clean_title = self._guard.scrub_outbound_text(title)
+            clean_msg = self._guard.scrub_outbound_text(message)
+            if (getattr(self.config, "ntfy_topic_url", "") or "").strip():
+                try:
+                    from openjarvis.win32_hands.ntfy_alerts import send_ntfy_alert_sync
+
+                    ntfy_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            send_ntfy_alert_sync,
+                            self.config,
+                            title=clean_title,
+                            message=clean_msg,
+                            priority="high"
+                            if category in ("timer", "battery")
+                            else "default",
+                            tags="bell",
+                        )
+                    )
+                    ntfy_task.add_done_callback(
+                        lambda t: t.exception() if not t.cancelled() else None
+                    )
+                except Exception:
+                    pass
+            if self.phone_notify_fn is not None:
+                try:
+                    tg_task = asyncio.create_task(
+                        self.phone_notify_fn(clean_title, clean_msg)
+                    )
+                    tg_task.add_done_callback(
+                        lambda t: t.exception() if not t.cancelled() else None
+                    )
+                except Exception:
+                    pass
         if spoken and self.speak_fn:
             await self.bus.set_status(
                 "speaking",

@@ -83,6 +83,7 @@ class UnifiedDesktopStore(MemoryStore):
         self._embedder_checked = False
         self._vec_enabled = False
         self._init_vector_tables()
+        self.backfill_knowledge_and_kg()
 
     def _init_vector_tables(self) -> None:
         try:
@@ -291,6 +292,79 @@ class UnifiedDesktopStore(MemoryStore):
         if title.strip():
             self.record_kg_fact("user", "noted", title.strip()[:120], category="note")
         return note_id
+
+    def backfill_knowledge_and_kg(self) -> dict[str, int]:
+        """Idempotently backfill pre-v9 memories and notes into KnowledgeStore & KnowledgeGraph."""
+        k_added = 0
+        kg_added = 0
+        try:
+            with self._lock:
+                k_row = self.knowledge._conn.execute(
+                    "SELECT COUNT(*) FROM knowledge_chunks WHERE deleted_at IS NULL"
+                ).fetchone()
+                k_count = int(k_row[0]) if k_row else 0
+                kg_count = int(self.kg.entity_count())
+                if k_count > 0 and kg_count > 0:
+                    return {"knowledge_backfilled": 0, "kg_backfilled": 0}
+                mem_rows = self._conn.execute(
+                    "SELECT id, content, category FROM memories ORDER BY id DESC LIMIT 200"
+                ).fetchall()
+                note_rows = self._conn.execute(
+                    "SELECT id, title, body, tags FROM notes ORDER BY id DESC LIMIT 200"
+                ).fetchall()
+
+            for mid, content, category in mem_rows:
+                cleaned = str(content or "").strip()
+                cat = str(category or "general").strip()
+                if not cleaned:
+                    continue
+                if k_count == 0:
+                    try:
+                        with self._lock:
+                            self.knowledge.store(
+                                cleaned,
+                                source="jarvis_memory",
+                                doc_id=f"memory:{mid}",
+                                title=f"Memory ({cat})",
+                                doc_type="memory",
+                                metadata={"category": cat, "memory_id": int(mid)},
+                            )
+                        k_added += 1
+                    except Exception:
+                        pass
+                if kg_count == 0:
+                    rel = (
+                        f"has_{cat}"
+                        if cat
+                        in ("preference", "project", "identity", "schedule", "location")
+                        else "remembers"
+                    )
+                    self.record_kg_fact("user", rel, cleaned[:120], category=cat)
+                    kg_added += 1
+
+            for nid, title, body, tags in note_rows:
+                t_clean = str(title or "").strip()
+                b_clean = str(body or "").strip()
+                if k_count == 0 and (b_clean or t_clean):
+                    try:
+                        with self._lock:
+                            self.knowledge.store(
+                                b_clean or t_clean,
+                                source="jarvis_notes",
+                                doc_id=f"note:{nid}",
+                                title=t_clean or f"Note {nid}",
+                                doc_type="note",
+                                metadata={"tags": str(tags or ""), "note_id": int(nid)},
+                            )
+                        k_added += 1
+                    except Exception:
+                        pass
+                if kg_count == 0 and t_clean:
+                    self.record_kg_fact("user", "noted", t_clean[:120], category="note")
+                    kg_added += 1
+        except Exception as exc:
+            logger.debug("Second-brain backfill skipped: %s", exc)
+        return {"knowledge_backfilled": k_added, "kg_backfilled": kg_added}
 
     def ingest_text_to_second_brain(
         self, source_path: str, title: str, content: str, *, chunk_size: int = 700

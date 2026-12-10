@@ -161,18 +161,41 @@ def _msg_chars(msg: Any) -> int:
     return len(_msg_content(msg)) + tc_len + 24
 
 
+_CTX_OVERFLOW_RE = re.compile(
+    r"(?:available\s+context\s+size|n_ctx)[^0-9]{0,12}(\d+)", re.IGNORECASE
+)
+
+
+def _parse_local_ctx_overflow(exc: Exception) -> int | None:
+    """Extract server context limit from llama.cpp/local HTTP 400 overflow errors."""
+    m = _CTX_OVERFLOW_RE.search(str(exc))
+    if not m:
+        return None
+    try:
+        server_ctx = int(m.group(1))
+    except ValueError:
+        return None
+    if server_ctx < 512:
+        return None
+    return max(1024, server_ctx - 256)
+
+
 def _fit_messages_for_local(
     messages: Sequence[Message] | Sequence[dict[str, Any]],
     *,
     tools: Any = None,
     max_tokens: int | None = None,
+    ctx_override: int | None = None,
 ) -> list[Any]:
     """Fit messages cleanly within `LOCAL_LLM_CTX_SIZE` without orphaning tool messages."""
-    raw_ctx = os.environ.get("LOCAL_LLM_CTX_SIZE", "8192").strip() or "8192"
-    try:
-        n_ctx = max(2048, int(raw_ctx))
-    except ValueError:
-        n_ctx = 8192
+    if ctx_override is not None:
+        n_ctx = max(1024, int(ctx_override))
+    else:
+        raw_ctx = os.environ.get("LOCAL_LLM_CTX_SIZE", "8192").strip() or "8192"
+        try:
+            n_ctx = max(2048, int(raw_ctx))
+        except ValueError:
+            n_ctx = 8192
     reserve = max(512, min(1536, int(max_tokens or 1024))) + 400
     tool_tokens = 0
     if tools:
@@ -180,7 +203,8 @@ def _fit_messages_for_local(
             tool_tokens = len(json.dumps(tools, ensure_ascii=False, default=str)) // 3
         except Exception:
             tool_tokens = len(str(tools)) // 3
-    char_budget = max(2400, (n_ctx - reserve - tool_tokens) * 3)
+    min_chars = 900 if ctx_override is not None else 2400
+    char_budget = max(min_chars, (n_ctx - reserve - tool_tokens) * 3)
 
     msgs = list(messages)
     if sum(_msg_chars(m) for m in msgs) <= char_budget:
@@ -910,13 +934,45 @@ class DualGearEngine(InferenceEngine):
                     fitted_msgs = _fit_messages_for_local(
                         messages, tools=local_kw.get("tools"), max_tokens=max_tokens
                     )
-                    res = self._local.generate(
-                        fitted_msgs,
-                        model=self._resolve_local_model(),
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        **local_kw,
-                    )
+                    local_model = self._resolve_local_model()
+                    try:
+                        res = self._local.generate(
+                            fitted_msgs,
+                            model=local_model,
+                            temperature=temperature,
+                            max_tokens=max_tokens,
+                            **local_kw,
+                        )
+                    except Exception as exc:
+                        retry_ctx = _parse_local_ctx_overflow(exc)
+                        if retry_ctx is None:
+                            raise
+                        if local_kw.get("tools"):
+                            tool_est = (
+                                len(
+                                    json.dumps(
+                                        local_kw["tools"],
+                                        ensure_ascii=False,
+                                        default=str,
+                                    )
+                                )
+                                // 3
+                            )
+                            if retry_ctx - tool_est < 1600:
+                                local_kw.pop("tools", None)
+                        fitted_msgs = _fit_messages_for_local(
+                            messages,
+                            tools=local_kw.get("tools"),
+                            max_tokens=max_tokens,
+                            ctx_override=retry_ctx,
+                        )
+                        res = self._local.generate(
+                            fitted_msgs,
+                            model=local_model,
+                            temperature=temperature,
+                            max_tokens=min(max_tokens, max(256, retry_ctx // 4)),
+                            **local_kw,
+                        )
                     if isinstance(res, dict) and res.get("content"):
                         res["content"] = _strip_think_tags(str(res["content"]))
                 elif provider == "ollama":
@@ -1100,33 +1156,67 @@ class DualGearEngine(InferenceEngine):
                     from openjarvis.engine.litellm_router import _ThinkStreamFilter
 
                     think_filter = _ThinkStreamFilter()
-                    async for ch in self._local.stream_full(
-                        fitted_msgs,
-                        model=local_model,
-                        temperature=temperature,
-                        max_tokens=max_tokens,
-                        **local_kw,
-                    ):
-                        if ch.content:
-                            cleaned = think_filter.feed(ch.content)
-                            if cleaned:
-                                emitted = True
-                                yield StreamChunk(
-                                    content=cleaned,
-                                    tool_calls=ch.tool_calls,
-                                    finish_reason=ch.finish_reason,
-                                    usage=ch.usage,
+                    stream_max_tokens = max_tokens
+                    for _attempt in range(2):
+                        try:
+                            async for ch in self._local.stream_full(
+                                fitted_msgs,
+                                model=local_model,
+                                temperature=temperature,
+                                max_tokens=stream_max_tokens,
+                                **local_kw,
+                            ):
+                                if ch.content:
+                                    cleaned = think_filter.feed(ch.content)
+                                    if cleaned:
+                                        emitted = True
+                                        yield StreamChunk(
+                                            content=cleaned,
+                                            tool_calls=ch.tool_calls,
+                                            finish_reason=ch.finish_reason,
+                                            usage=ch.usage,
+                                        )
+                                    elif ch.tool_calls or ch.finish_reason:
+                                        yield StreamChunk(
+                                            content="",
+                                            tool_calls=ch.tool_calls,
+                                            finish_reason=ch.finish_reason,
+                                            usage=ch.usage,
+                                        )
+                                else:
+                                    emitted = True
+                                    yield ch
+                            break
+                        except Exception as exc:
+                            retry_ctx = (
+                                _parse_local_ctx_overflow(exc)
+                                if not emitted and _attempt == 0
+                                else None
+                            )
+                            if retry_ctx is None:
+                                raise
+                            if local_kw.get("tools"):
+                                tool_est = (
+                                    len(
+                                        json.dumps(
+                                            local_kw["tools"],
+                                            ensure_ascii=False,
+                                            default=str,
+                                        )
+                                    )
+                                    // 3
                                 )
-                            elif ch.tool_calls or ch.finish_reason:
-                                yield StreamChunk(
-                                    content="",
-                                    tool_calls=ch.tool_calls,
-                                    finish_reason=ch.finish_reason,
-                                    usage=ch.usage,
-                                )
-                        else:
-                            emitted = True
-                            yield ch
+                                if retry_ctx - tool_est < 1600:
+                                    local_kw.pop("tools", None)
+                            fitted_msgs = _fit_messages_for_local(
+                                messages,
+                                tools=local_kw.get("tools"),
+                                max_tokens=max_tokens,
+                                ctx_override=retry_ctx,
+                            )
+                            stream_max_tokens = min(
+                                max_tokens, max(256, retry_ctx // 4)
+                            )
                     tail_txt = think_filter.flush()
                     if tail_txt:
                         emitted = True

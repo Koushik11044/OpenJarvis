@@ -13,6 +13,21 @@ logger = logging.getLogger("jarvis.smtc_media")
 _SMTC_MANAGER: Any | None = None
 
 
+async def _await_winrt_safe(awaitable: Any, *, timeout: float = 2.5) -> Any:
+    """Await a WinRT IAsyncOperation safely without cancelled Future.set_result tracebacks."""
+    fut = asyncio.ensure_future(awaitable)
+
+    def _consume_late(done_fut: asyncio.Future[Any]) -> None:
+        if not done_fut.cancelled():
+            try:
+                done_fut.exception()
+            except BaseException:
+                pass
+
+    fut.add_done_callback(_consume_late)
+    return await asyncio.wait_for(asyncio.shield(fut), timeout=timeout)
+
+
 async def query_active_smtc_media() -> dict[str, Any]:
     """Query Windows 10/11 SMTC for currently playing/paused track across Spotify, Chrome, Brave, VLC, etc."""
     global _SMTC_MANAGER
@@ -20,7 +35,9 @@ async def query_active_smtc_media() -> dict[str, Any]:
         if _SMTC_MANAGER is None:
             import winsdk.windows.media.control as smtc
 
-            _SMTC_MANAGER = await smtc.GlobalSystemMediaTransportControlsSessionManager.request_async()
+            _SMTC_MANAGER = await _await_winrt_safe(
+                smtc.GlobalSystemMediaTransportControlsSessionManager.request_async()
+            )
         session = _SMTC_MANAGER.get_current_session()
         if session is None:
             return {
@@ -38,7 +55,7 @@ async def query_active_smtc_media() -> dict[str, Any]:
             "playing" if pb_status == 4 else "paused" if pb_status == 5 else "stopped"
         )
 
-        props = await session.try_get_media_properties_async()
+        props = await _await_winrt_safe(session.try_get_media_properties_async())
         title = (props.title or "").strip() if props else ""
         artist = (props.artist or "").strip() if props else ""
         source_app = (session.source_app_user_model_id or "").strip()

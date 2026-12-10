@@ -12,6 +12,7 @@ import threading
 import time
 import wave
 from pathlib import Path
+from typing import Any
 
 import edge_tts
 import miniaudio
@@ -134,10 +135,23 @@ def _synthesize_winrt_wav_sync(
         if opts is not None and hasattr(opts, "speaking_rate"):
             opts.speaking_rate = _parse_rate_multiplier(rate)
 
-        stream = await synth.synthesize_text_to_stream_async(text)
+        async def _await_winrt(op: Any) -> Any:
+            fut = asyncio.ensure_future(op)
+
+            def _consume(done_f: asyncio.Future[Any]) -> None:
+                if not done_f.cancelled():
+                    try:
+                        done_f.exception()
+                    except BaseException:
+                        pass
+
+            fut.add_done_callback(_consume)
+            return await asyncio.wait_for(asyncio.shield(fut), timeout=10.0)
+
+        stream = await _await_winrt(synth.synthesize_text_to_stream_async(text))
         size = int(stream.size)
         reader = DataReader(stream.get_input_stream_at(0))
-        await reader.load_async(size)
+        await _await_winrt(reader.load_async(size))
         raw = bytearray(size)
         reader.read_bytes(raw)
         return bytes(raw)

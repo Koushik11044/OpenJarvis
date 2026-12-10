@@ -229,6 +229,7 @@ def create_jarvis_app(
         ),
     )
     telegram_bridge = TelegramRemoteBridge(desktop_config, orchestrator, bus, stt=stt)
+    orchestrator.phone_notify_fn = telegram_bridge.send_notification
 
     # Register all 90 J.A.R.V.I.S. v8 Windows Physical Body & Productivity tools
     register_windows_tools(registry)
@@ -244,7 +245,9 @@ def create_jarvis_app(
     register_web_tools(registry)
     register_productivity_tools(registry, store, config=desktop_config)
     register_ntfy_alert_tools(registry, desktop_config)
-    register_browser_tools(registry, brave)
+    register_browser_tools(
+        registry, brave, chrome_hub=chrome_hub, tracker=window_tracker
+    )
     register_agent_browser_tools(registry, desktop_config)
     register_browser_use_tools(registry, desktop_config)
     register_chrome_bridge_tools(registry, chrome_hub, window_tracker, desktop_config)

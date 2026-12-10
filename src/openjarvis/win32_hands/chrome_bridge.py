@@ -149,6 +149,62 @@ class ChromeBridgeHub:
             return {"ok": False, "error": str(exc)}
 
 
+def navigate_active_chrome_tab_win32(
+    url: str, tracker: ExternalWindowTracker | None = None
+) -> dict[str, Any] | None:
+    """Navigate the active tab inside an already-open Chrome window via Ctrl+L + paste when extension isn't linked."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    clean = (url or "").strip()
+    if not clean:
+        return None
+    if not clean.lower().startswith(("http://", "https://")):
+        clean = f"https://{clean}"
+    hwnd, title = _find_window_by_query("chrome")
+    if not hwnd:
+        return None
+    try:
+        import time
+
+        import pyperclip
+
+        if not force_focus_hwnd(hwnd):
+            return None
+        time.sleep(0.08)
+        if tracker is not None:
+            tracker.last_hwnd = hwnd
+            tracker.last_title = title
+        prev_clip = None
+        try:
+            prev_clip = pyperclip.paste()
+        except Exception:
+            prev_clip = None
+        try:
+            pyperclip.copy(clean)
+            send_key_chord("ctrl+l")
+            time.sleep(0.06)
+            send_key_chord("ctrl+v")
+            time.sleep(0.05)
+            send_key_chord("enter")
+        finally:
+            if prev_clip is not None:
+                time.sleep(0.12)
+                try:
+                    pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
+        return {
+            "ok": True,
+            "browser": "chrome",
+            "url": clean,
+            "reused_tab": True,
+            "via": "win32_address_bar",
+            "window": title,
+        }
+    except Exception:
+        return None
+
+
 def register_chrome_bridge_tools(
     registry: ToolRegistry,
     hub: ChromeBridgeHub,
@@ -162,6 +218,7 @@ def register_chrome_bridge_tools(
         description=(
             "Interact directly with the user's real open Google Chrome tabs: "
             "'list_tabs' lists open tabs; 'switch_tab' jumps to an already-open tab (e.g. 'gemini', 'youtube', 'github'); "
+            "'navigate_tab' opens a URL inside the CURRENT active (or queried) tab WITHOUT spawning a new tab; "
             "'close_tab' closes a tab; 'read_tab' reads visible inputs/buttons/text of a tab; "
             "'type_in_tab' types/pastes text into a webpage's prompt/search/input box (like Gemini, ChatGPT, YouTube) and optionally submits; "
             "'click_element' clicks a safe link/tab/button; 'media_control' plays/pauses/seeks/speeds up background video."
@@ -174,6 +231,7 @@ def register_chrome_bridge_tools(
                     "enum": [
                         "list_tabs",
                         "switch_tab",
+                        "navigate_tab",
                         "close_tab",
                         "read_tab",
                         "type_in_tab",
@@ -228,6 +286,18 @@ def register_chrome_bridge_tools(
                 return await hub.call(
                     "switch_tab", {"query": q_clean, "fallback_url": fb}
                 )
+            if action == "navigate_tab":
+                nav_url = (text_or_target or "").strip() or _SITE_FALLBACKS.get(
+                    q_clean.lower(), ""
+                )
+                return await hub.call(
+                    "navigate_tab",
+                    {
+                        "url": nav_url,
+                        "tab_query": q_clean or "active",
+                        "new_tab": False,
+                    },
+                )
             if action == "close_tab":
                 return await hub.call("close_tab", {"query": q_clean})
             if action == "read_tab":
@@ -252,6 +322,16 @@ def register_chrome_bridge_tools(
                 )
 
         # Automatic Focus-Safe Fallback when unpacked Chrome extension isn't loaded yet
+        if action == "navigate_tab":
+            nav_url = (text_or_target or "").strip() or _SITE_FALLBACKS.get(
+                q_clean.lower(), ""
+            )
+            reused = await asyncio.to_thread(
+                navigate_active_chrome_tab_win32, nav_url, tracker
+            )
+            if reused and reused.get("ok"):
+                return reused
+            return launch_in_browser(nav_url, "chrome", config)
         if action == "switch_tab":
             res = await asyncio.to_thread(
                 switch_chrome_tab_via_shortcut, q_clean, tracker
@@ -261,6 +341,17 @@ def register_chrome_bridge_tools(
                     _SITE_FALLBACKS[q_clean.lower()], "chrome", config
                 )
             return res
+
+        if action == "navigate_tab":
+            nav_url = (text_or_target or "").strip() or _SITE_FALLBACKS.get(
+                q_clean.lower(), ""
+            )
+            reused = await asyncio.to_thread(
+                navigate_active_chrome_tab_win32, nav_url, tracker
+            )
+            if reused and reused.get("ok"):
+                return reused
+            return launch_in_browser(nav_url, "chrome", config)
 
         if action == "type_in_tab":
             return {

@@ -397,7 +397,11 @@ class LocalReflexEngine:
                 return None
 
         # 11) Direct YouTube Play (single-clause only)
-        m_yt = _YT_PLAY_RE.match(q)
+        wants_new_tab = bool(re.search(r"\b(?:in\s+a\s+)?new\s+tab\b", q, re.I))
+        q_tab_clean = re.sub(
+            r"\s+(?:in\s+a\s+|into\s+a\s+)?new\s+tab\b", "", q, flags=re.I
+        ).strip()
+        m_yt = _YT_PLAY_RE.match(q_tab_clean)
         if m_yt and self.registry.get("smart_open_web_or_youtube"):
             song = m_yt.group(1).strip()
             low_song = f" {song.lower()} "
@@ -405,10 +409,10 @@ class LocalReflexEngine:
                 sep in low_song
                 for sep in (",", ";", " then ", " in brave ", " in edge ")
             ):
-                approved, out = await self._call(
-                    "smart_open_web_or_youtube",
-                    {"mode": "youtube", "query_or_url": song},
-                )
+                yt_args: dict[str, Any] = {"mode": "youtube", "query_or_url": song}
+                if wants_new_tab:
+                    yt_args["new_tab"] = True
+                approved, out = await self._call("smart_open_web_or_youtube", yt_args)
                 if approved and out.get("ok"):
                     if out.get("status") == "playing":
                         if self.bus is not None:
@@ -424,8 +428,8 @@ class LocalReflexEngine:
                         return f"Playing '{song}' on YouTube, Sir."
                     return f"Opened YouTube search results for '{song}', Sir."
 
-        # 11b) Direct Web / Site Launch & Web Search (<50ms, uses configured default browser)
-        m_search = _SEARCH_WEB_RE.match(q)
+        # 11b) Direct Web / Site Launch & Web Search (<50ms, reuses active tab by default)
+        m_search = _SEARCH_WEB_RE.match(q_tab_clean)
         if m_search:
             query = m_search.group(1).strip()
             eng = m_search.group(2).strip().lower()
@@ -435,22 +439,27 @@ class LocalReflexEngine:
                 else f"https://www.google.com/search?q={quote_plus(query)}"
             )
             if self.registry.get("open_url"):
-                approved, out = await self._call(
-                    "open_url", {"url": target_url, "browser": "default"}
-                )
+                open_args: dict[str, Any] = {"url": target_url, "browser": "default"}
+                if wants_new_tab:
+                    open_args["new_tab"] = True
+                approved, out = await self._call("open_url", open_args)
                 if approved and out.get("ok"):
                     site_lbl = "YouTube" if eng.startswith("y") else "Google"
                     return f"Opened {site_lbl} search for '{query}', Sir."
             if self.registry.get("smart_open_web_or_youtube"):
                 mode = "youtube_search" if eng.startswith("y") else "google_search"
-                approved, out = await self._call(
-                    "smart_open_web_or_youtube",
-                    {"mode": mode, "query_or_url": query, "browser": "default"},
-                )
+                sm_args: dict[str, Any] = {
+                    "mode": mode,
+                    "query_or_url": query,
+                    "browser": "default",
+                }
+                if wants_new_tab:
+                    sm_args["new_tab"] = True
+                approved, out = await self._call("smart_open_web_or_youtube", sm_args)
                 if approved and out.get("ok"):
                     return f"Opened search for '{query}', Sir."
 
-        m_site = _OPEN_SITE_RE.match(q)
+        m_site = _OPEN_SITE_RE.match(q_tab_clean)
         if m_site:
             raw_site = m_site.group(1).strip().lower()
             raw_browser = (m_site.group(2) or "default").strip().lower()
@@ -470,19 +479,25 @@ class LocalReflexEngine:
                         site_url = _COMMON_SITE_MAP[close[0]]
             if site_url:
                 if self.registry.get("open_url"):
-                    approved, out = await self._call(
-                        "open_url", {"url": site_url, "browser": browser_arg}
-                    )
+                    site_args: dict[str, Any] = {
+                        "url": site_url,
+                        "browser": browser_arg,
+                    }
+                    if wants_new_tab:
+                        site_args["new_tab"] = True
+                    approved, out = await self._call("open_url", site_args)
                     if approved and out.get("ok"):
                         return f"Opened {site_url} in {out.get('browser', browser_arg)}, Sir."
                 if self.registry.get("smart_open_web_or_youtube"):
+                    sm_site_args: dict[str, Any] = {
+                        "mode": "direct_url",
+                        "query_or_url": site_url,
+                        "browser": browser_arg,
+                    }
+                    if wants_new_tab:
+                        sm_site_args["new_tab"] = True
                     approved, out = await self._call(
-                        "smart_open_web_or_youtube",
-                        {
-                            "mode": "direct_url",
-                            "query_or_url": site_url,
-                            "browser": browser_arg,
-                        },
+                        "smart_open_web_or_youtube", sm_site_args
                     )
                     if approved and out.get("ok"):
                         return f"Opened {site_url}, Sir."

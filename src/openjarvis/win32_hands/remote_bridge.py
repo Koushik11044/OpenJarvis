@@ -2,13 +2,78 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import logging
+import shutil
 import subprocess
 import tempfile
+import wave
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger("jarvis.remote_bridge")
+
+
+def decode_audio_to_wav_16k_mono(raw_bytes: bytes) -> bytes:
+    """Decode OGG/Opus or arbitrary audio bytes into 16 kHz mono s16 PCM WAV in-process via PyAV."""
+    if not raw_bytes:
+        return b""
+    try:
+        import av
+
+        out_pcm = bytearray()
+        with av.open(io.BytesIO(raw_bytes), mode="r") as container:
+            audio_streams = [s for s in container.streams if s.type == "audio"]
+            if audio_streams:
+                resampler = av.AudioResampler(format="s16", layout="mono", rate=16000)
+                for frame in container.decode(audio_streams[0]):
+                    for rf in resampler.resample(frame):
+                        arr = rf.to_ndarray()
+                        out_pcm.extend(arr.tobytes())
+                for rf in resampler.resample(None):
+                    arr = rf.to_ndarray()
+                    out_pcm.extend(arr.tobytes())
+        if out_pcm:
+            wav_buf = io.BytesIO()
+            with wave.open(wav_buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(bytes(out_pcm))
+            return wav_buf.getvalue()
+    except Exception as exc:
+        logger.debug("PyAV audio decode fallback triggered: %s", exc)
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            with tempfile.TemporaryDirectory() as tmpd:
+                src_path = Path(tmpd) / "voice.ogg"
+                wav_path = Path(tmpd) / "voice.wav"
+                src_path.write_bytes(raw_bytes)
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(src_path),
+                        "-ar",
+                        "16000",
+                        "-ac",
+                        "1",
+                        str(wav_path),
+                    ],
+                    capture_output=True,
+                    timeout=15.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    check=False,
+                )
+                if wav_path.exists():
+                    return wav_path.read_bytes()
+        except Exception:
+            pass
+    return raw_bytes
 
 
 class TelegramRemoteBridge:
@@ -88,6 +153,28 @@ class TelegramRemoteBridge:
         for i in range(0, len(clean), 3900):
             await message_obj.reply_text(clean[i : i + 3900])
 
+    async def send_notification(self, title: str, message: str) -> bool:
+        """Push a secret-scrubbed proactive alert to the paired Telegram user."""
+        if not self._running or self._app is None or not self.allowed_user_id:
+            return False
+        try:
+            from openjarvis.security.desktop_guard import DesktopSecurityGuard
+
+            guard = DesktopSecurityGuard()
+            clean_title = guard.scrub_outbound_text(
+                str(title or "J.A.R.V.I.S. Alert")
+            ).strip()
+            clean_msg = guard.scrub_outbound_text(str(message or "")).strip()
+            body = f"🔔 {clean_title}\n{clean_msg[:3500]}".strip()
+            await self._app.bot.send_message(
+                chat_id=int(self.allowed_user_id),
+                text=body,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Telegram notification push skipped: %s", exc)
+            return False
+
     async def start(self) -> bool:
         if not self.is_configured() or self._running:
             return False
@@ -140,37 +227,10 @@ class TelegramRemoteBridge:
             tg_file = await context.bot.get_file(voice_obj.file_id)
             with tempfile.TemporaryDirectory() as tmpd:
                 ogg_path = Path(tmpd) / "voice.ogg"
-                wav_path = Path(tmpd) / "voice.wav"
                 await tg_file.download_to_drive(custom_path=str(ogg_path))
-                raw_bytes = ogg_path.read_bytes()
-                try:
-                    import shutil
-
-                    ffmpeg = shutil.which("ffmpeg")
-                    if ffmpeg:
-                        subprocess.run(
-                            [
-                                ffmpeg,
-                                "-y",
-                                "-i",
-                                str(ogg_path),
-                                "-ar",
-                                "16000",
-                                "-ac",
-                                "1",
-                                str(wav_path),
-                            ],
-                            capture_output=True,
-                            timeout=15.0,
-                            creationflags=getattr(
-                                subprocess, "CREATE_NO_WINDOW", 0x08000000
-                            ),
-                            check=False,
-                        )
-                        if wav_path.exists():
-                            raw_bytes = wav_path.read_bytes()
-                except Exception:
-                    pass
+                raw_bytes = await asyncio.to_thread(
+                    decode_audio_to_wav_16k_mono, ogg_path.read_bytes()
+                )
                 transcript = await self.stt.transcribe_wav(raw_bytes)
             if not transcript.strip():
                 await update.message.reply_text(
@@ -236,4 +296,4 @@ class TelegramRemoteBridge:
             logger.debug("Telegram bridge shutdown note: %s", exc)
 
 
-__all__ = ["TelegramRemoteBridge"]
+__all__ = ["TelegramRemoteBridge", "decode_audio_to_wav_16k_mono"]
