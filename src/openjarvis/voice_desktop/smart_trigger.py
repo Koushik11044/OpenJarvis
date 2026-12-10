@@ -39,6 +39,7 @@ _VK_RMENU = (
 )
 _VK_LCONTROL = 0xA2
 _VK_RCONTROL = 0xA3
+_VK_LMENU = 0xA4
 _VK_SHIFT = 0x10
 _VK_TAB = 0x09
 _VK_DELETE = 0x2E
@@ -47,6 +48,22 @@ _VK_RWIN = 0x5C
 _VK_F4 = 0x73
 _VK_V = 0x56
 _BLOCKING_CHORD_VKS = (_VK_SHIFT, _VK_LWIN, _VK_RWIN, _VK_TAB, _VK_DELETE, _VK_F4)
+_TYPING_CHORD_VKS = (
+    _VK_LMENU,
+    *range(0x30, 0x3A),  # 0-9
+    *range(0x41, 0x5B),  # A-Z
+    0xBA,
+    0xBB,
+    0xBC,
+    0xBD,
+    0xBE,
+    0xBF,
+    0xC0,
+    0xDB,
+    0xDC,
+    0xDD,
+    0xDE,
+)
 
 _SMART_TRIGGER_VKS = {
     "right_alt": _VK_RMENU,
@@ -54,6 +71,23 @@ _SMART_TRIGGER_VKS = {
     "f8": 0x77,
     "caps_lock": 0x14,
 }
+
+_TRIGGER_KEY_LABELS = {
+    "right_alt": "Right Alt",
+    "right_ctrl": "Right Ctrl",
+    "f8": "F8",
+    "caps_lock": "Caps Lock",
+}
+
+
+def is_altgr_typing_chord_down(user32: Any) -> bool:
+    """Detect active alphanumeric/punctuation or Left Alt chords to avoid AltGr false triggers."""
+    try:
+        return any(
+            bool(user32.GetAsyncKeyState(vk) & 0x8000) for vk in _TYPING_CHORD_VKS
+        )
+    except Exception:
+        return False
 
 
 def resolve_smart_key_effective_down(
@@ -210,6 +244,22 @@ class SmartHoldTrigger:
         self._running = False
         self._capturing = False
 
+    def _trigger_label(self) -> str:
+        key_name = (self.config.smart_trigger_key or "right_alt").strip().lower()
+        return _TRIGGER_KEY_LABELS.get(key_name, "Right Alt")
+
+    def cancel_active(self) -> bool:
+        """Abort any active hold or hands-free capture cleanly (prevents mic contention)."""
+        was_active = bool(self._capturing or self._hands_free_locked or self._key_down)
+        self._capture_id += 1
+        self._capturing = False
+        self._hands_free_locked = False
+        self._key_down = False
+        self._ignore_next_release = False
+        with self._frames_lock:
+            self._frames = []
+        return was_active
+
     def process_key_state_tick(self, is_down: bool, now: float) -> str | None:
         """Pure state-machine transition for a single poll tick (returns transition name for testing)."""
         if is_down and not self._key_down:
@@ -290,6 +340,8 @@ class SmartHoldTrigger:
                     )
                     if lctrl_down and bool(user32.GetAsyncKeyState(_VK_V) & 0x8000):
                         blocking_down = True
+                    if primary_vk == _VK_RMENU and is_altgr_typing_chord_down(user32):
+                        blocking_down = True
 
                     effective_down = resolve_smart_key_effective_down(
                         primary_down=primary_down,
@@ -328,15 +380,7 @@ class SmartHoldTrigger:
         self._capturing = True
         self._surface_ctx = {"is_editable": False, "has_selection": False}
         self._surface_ready.clear()
-        if (
-            self._loop is not None
-            and self.on_barge_in is not None
-            and not self._loop.is_closed()
-        ):
-            try:
-                asyncio.run_coroutine_threadsafe(self.on_barge_in(), self._loop)
-            except RuntimeError:
-                pass
+        trig_label = self._trigger_label()
 
         def _probe_surface() -> None:
             try:
@@ -350,12 +394,14 @@ class SmartHoldTrigger:
                 self._target_title = title
                 self._surface_ctx = ctx
                 if self._loop and self._capturing and ctx.get("is_editable"):
+                    if not hands_free and (time.monotonic() - self._cap_start) < 0.11:
+                        return
                     asyncio.run_coroutine_threadsafe(
                         self.bus.set_status(
                             "dictating",
-                            "Hands-free dictation (tap Right Alt to finish)..."
+                            f"Hands-free dictation (tap {trig_label} to finish)..."
                             if hands_free
-                            else "Hold Right Alt & speak (dictating to app)...",
+                            else f"Hold {trig_label} & speak (dictating to app)...",
                             dnd=self.config.runtime.dnd_enabled,
                             tts=self.config.runtime.tts_enabled,
                             wake_word=self.config.runtime.wake_word_enabled,
@@ -369,16 +415,37 @@ class SmartHoldTrigger:
         def _cap_worker() -> None:
             import sounddevice as sd
 
+            if not hands_free:
+                debounce_until = time.monotonic() + 0.11
+                while time.monotonic() < debounce_until:
+                    if not self._capturing or self._capture_id != my_id:
+                        return
+                    time.sleep(0.015)
+                if not self._capturing or self._capture_id != my_id:
+                    return
+
+            if (
+                self._loop is not None
+                and self.on_barge_in is not None
+                and not self._loop.is_closed()
+            ):
+                try:
+                    asyncio.run_coroutine_threadsafe(self.on_barge_in(), self._loop)
+                except RuntimeError:
+                    pass
+
             local_frames: list[np.ndarray] = []
             detail = (
-                "Hands-free active (tap Right Alt to finish)..."
+                f"Hands-free active (tap {trig_label} to finish)..."
                 if hands_free
-                else "Hold Right Alt & speak (release to finish)..."
+                else f"Hold {trig_label} & speak (release to finish)..."
             )
             if self._loop and self._capturing and self._capture_id == my_id:
                 asyncio.run_coroutine_threadsafe(
                     self.bus.set_status(
-                        "listening",
+                        "dictating"
+                        if self._surface_ctx.get("is_editable")
+                        else "listening",
                         detail,
                         dnd=self.config.runtime.dnd_enabled,
                         tts=self.config.runtime.tts_enabled,

@@ -396,6 +396,7 @@ def create_hud_bridge_router() -> APIRouter:
             "ui_sound_enabled": cfg.runtime.ui_sound_enabled,
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
+            "smart_trigger_key": cfg.smart_trigger_key,
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
@@ -480,6 +481,8 @@ def create_hud_bridge_router() -> APIRouter:
     @router.post("/api/interrupt")
     async def interrupt_speech(request: Request) -> dict[str, Any]:
         st = request.app.state
+        if getattr(st, "smart_trigger", None) is not None:
+            st.smart_trigger.cancel_active()
         await st.orchestrator.interrupt()
         await st.bus.set_status(
             "idle",
@@ -492,11 +495,17 @@ def create_hud_bridge_router() -> APIRouter:
 
     @router.post("/api/voice/ptt")
     async def push_to_talk(request: Request) -> dict[str, Any]:
-        return await request.app.state.voice.trigger_push_to_talk()
+        st = request.app.state
+        if getattr(st, "smart_trigger", None) is not None:
+            st.smart_trigger.cancel_active()
+        return await st.voice.trigger_push_to_talk()
 
     @router.post("/api/voice/dictate-toggle")
     async def toggle_wispr_dictation(request: Request) -> dict[str, Any]:
-        return await request.app.state.dictation.toggle_dictation()
+        st = request.app.state
+        if getattr(st, "smart_trigger", None) is not None:
+            st.smart_trigger.cancel_active()
+        return await st.dictation.toggle_dictation()
 
     @router.post("/api/voice/paste-last")
     async def paste_last_voice_transcript(request: Request) -> dict[str, Any]:
@@ -760,6 +769,7 @@ def create_hud_bridge_router() -> APIRouter:
             "ui_sound_enabled": cfg.runtime.ui_sound_enabled,
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
+            "smart_trigger_key": cfg.smart_trigger_key,
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
@@ -915,6 +925,7 @@ def create_hud_bridge_router() -> APIRouter:
             "ui_sound_enabled": cfg.runtime.ui_sound_enabled,
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
+            "smart_trigger_key": cfg.smart_trigger_key,
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
@@ -976,6 +987,10 @@ def create_hud_bridge_router() -> APIRouter:
                 cfg.runtime.hold_key_enabled = (
                     str(payload.updates["HOLD_KEY_ENABLED"]).lower() == "true"
                 )
+            if "SMART_TRIGGER_KEY" in payload.updates:
+                sk_val = str(payload.updates["SMART_TRIGGER_KEY"]).strip().lower()
+                if sk_val in ("right_alt", "right_ctrl", "f8", "caps_lock"):
+                    cfg.smart_trigger_key = sk_val
             if "AMBIENT_AUTOHIDE" in payload.updates:
                 cfg.runtime.ambient_autohide = (
                     str(payload.updates["AMBIENT_AUTOHIDE"]).lower() == "true"
@@ -1017,6 +1032,7 @@ def create_hud_bridge_router() -> APIRouter:
             "ui_sound_enabled": cfg.runtime.ui_sound_enabled,
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
+            "smart_trigger_key": cfg.smart_trigger_key,
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
