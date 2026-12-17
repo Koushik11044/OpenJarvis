@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 import uuid
@@ -20,13 +21,19 @@ from openjarvis.core.tool_pruner import select_relevant_tools
 from openjarvis.security.desktop_guard import DesktopSecurityGuard
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.input_guard import ScopedFreefallGuard
 from openjarvis.win32_hands.llm_compat import LLMRouter
 from openjarvis.win32_hands.memory_extractor import (
     extract_facts_heuristic,
     record_episodic_takeaway,
 )
 from openjarvis.win32_hands.memory_store import MemoryStore
-from openjarvis.win32_hands.permissions import PermissionGate, ToolDef, ToolRegistry
+from openjarvis.win32_hands.permissions import (
+    PermissionGate,
+    PermissionTier,
+    ToolDef,
+    ToolRegistry,
+)
 from openjarvis.win32_hands.reflex import LocalReflexEngine
 
 logger = logging.getLogger("jarvis.orchestrator")
@@ -164,6 +171,61 @@ Universal Operating Loop (Plan -> Act -> Observe -> Verify -> Fix):
 """
 
 
+_TAKEOVER_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "act_in_app",
+        "desktop_interact",
+        "windows_ui_automation",
+        "windows_ui_confirm_click",
+        "invoke_marked_element",
+        "browser_use_task",
+        "agent_browser",
+        "chrome_tabs_and_page",
+        "chrome_confirm_click",
+        "mcp_windows_mcp_app",
+        "mcp_windows_mcp_click",
+        "mcp_windows_mcp_type",
+        "mcp_windows_mcp_scroll",
+        "mcp_windows_mcp_shortcut",
+        "mcp_windows_mcp_drag",
+        "mcp_windows_mcp_move",
+    }
+)
+
+
+def _is_takeover_tool(tool_name: str, args: dict[str, Any] | None) -> bool:
+    if tool_name not in _TAKEOVER_TOOL_NAMES:
+        return False
+    if tool_name == "chrome_tabs_and_page" and isinstance(args, dict):
+        act = str(args.get("action") or "").strip().lower()
+        if act in ("list_tabs", "read_tab"):
+            return False
+    if tool_name == "agent_browser" and isinstance(args, dict):
+        act = str(args.get("action") or "").strip().lower()
+        if act in ("snapshot", "get", "read"):
+            return False
+    return True
+
+
+def _extract_takeover_target(args: dict[str, Any] | None) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in (
+        "window_query",
+        "target",
+        "app_name",
+        "control_name",
+        "url",
+        "start_url",
+        "tab_query",
+        "task",
+    ):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:80]
+    return ""
+
+
 def _get_foreground_window_title() -> str:
     try:
         import pygetwindow as gw
@@ -216,6 +278,8 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         tracker: Any | None = None,
         numbered_session: Any | None = None,
         app_notes: Any | None = None,
+        chrome_bridge: Any | None = None,
+        chrome_hub: Any | None = None,
         **kwargs: Any,
     ) -> None:
         self.config = config or JarvisConfig()
@@ -235,6 +299,8 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self._trace_store = trace_store
         self._tracker = tracker
         self._app_notes = app_notes
+        self.chrome_bridge = chrome_bridge or chrome_hub
+        self.chrome_hub = chrome_hub or chrome_bridge
         self.agent_mode: str = self.config.agent_mode
 
         if engine is not None or isinstance(bus, CoreEventBus):
@@ -285,6 +351,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self._interrupted = False
         self._last_turn_tools: list[str] = []
         self._last_stream_spoke: bool = False
+        self._last_reply_id: int | None = None
+        self._active_turn_perf_t0: float | None = None
+        self._active_takeover_guard: ScopedFreefallGuard | None = None
 
     # -- OpenJarvis BaseAgent entrypoint ------------------------------------
 
@@ -426,10 +495,88 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         ):
             await self.speak_fn(text)
 
+    def _get_ambient_chrome_tab_line(self, fg_win: str) -> str:
+        bridge = getattr(self, "chrome_bridge", None) or getattr(
+            self, "chrome_hub", None
+        )
+        title = ""
+        url = ""
+        if bridge is not None and getattr(bridge, "is_connected", True):
+            tab: Any = None
+            getter = getattr(bridge, "get_cached_active_tab", None)
+            if callable(getter):
+                try:
+                    cand = getter()
+                    if not asyncio.iscoroutine(cand):
+                        tab = cand
+                except Exception:
+                    tab = None
+            if tab is None:
+                for attr in ("active_tab", "cached_active_tab", "last_active_tab"):
+                    val = getattr(bridge, attr, None)
+                    if val is not None:
+                        tab = val
+                        break
+            if isinstance(tab, dict):
+                title = str(tab.get("title") or "").strip()
+                url = str(tab.get("url") or "").strip()
+            elif tab is not None:
+                title = str(getattr(tab, "title", "") or "").strip()
+                url = str(getattr(tab, "url", "") or "").strip()
+            if not title:
+                title = str(getattr(bridge, "active_tab_title", "") or "").strip()
+            if not url:
+                url = str(getattr(bridge, "active_tab_url", "") or "").strip()
+
+        is_chrome_fg = bool(fg_win) and (
+            "google chrome" in fg_win.lower() or fg_win.lower().endswith("- chrome")
+        )
+        if not is_chrome_fg and not fg_win and self._tracker is not None:
+            tracked = str(getattr(self._tracker, "last_title", "") or "").strip()
+            if "google chrome" in tracked.lower() or tracked.lower().endswith(
+                "- chrome"
+            ):
+                fg_win = tracked
+                is_chrome_fg = True
+        if not title and not url and is_chrome_fg:
+            title = re.sub(r"\s*-\s*Google Chrome\s*$", "", fg_win, flags=re.I).strip()
+
+        if not title and not url:
+            return ""
+
+        raw = f"{title} | {url}" if (title and url) else (title or url)
+        raw = re.sub(r"[\r\n\t]+", " ", raw).strip()
+        guard = getattr(self, "_guard", None)
+        if guard is not None and hasattr(guard, "scrub_outbound_text"):
+            try:
+                raw = guard.scrub_outbound_text(raw)
+            except Exception:
+                pass
+        if len(raw) > 180:
+            raw = raw[:177].rstrip() + "..."
+        return f"Active Chrome Tab: {raw}\n"
+
+    def _resolve_model_used(self, *, is_reflex: bool = False) -> str:
+        if is_reflex:
+            return "reflex"
+        last_model = str(getattr(self.llm, "last_model_used", "") or "").strip()
+        if last_model:
+            return last_model
+        active_fn = getattr(self.llm, "active_provider_name", None)
+        if callable(active_fn):
+            try:
+                prov = str(active_fn() or "").strip()
+                if prov:
+                    return prov
+            except Exception:
+                pass
+        return str(getattr(self.config, "llm_provider", "") or "").strip() or "unknown"
+
     def _build_system_prompt(self, user_query: str, *, channel: str = "hud") -> str:
         now_local = datetime.now().astimezone().strftime("%A, %Y-%m-%d %H:%M %Z")
         fg_win = _get_foreground_window_title()
         fg_line = f"Active Foreground Window: {fg_win}\n" if fg_win else ""
+        chrome_tab_line = self._get_ambient_chrome_tab_line(fg_win)
 
         profile_md = self.store.read_profile().strip()[:900]
         recalled = self.store.search_memories(user_query, limit=3)
@@ -505,6 +652,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             f"{persona}\n"
             f"Time: {now_local} | Default Browser: {self.config.default_browser} | DND: {self.config.runtime.dnd_enabled} | AgentMode: {self.agent_mode}{chrome_rule}\n"
             f"{fg_line}"
+            f"{chrome_tab_line}"
             f"Active Timers: {timers_block}{voice_rule}\n\n"
             f"=== USER PROFILE ===\n{profile_md}\n\n"
             f"=== RECALLED MEMORIES ===\n{recalled_block}{kb_block}{notes_block}\n"
@@ -512,6 +660,8 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
     async def interrupt(self, *, cancel_approvals: bool = True) -> None:
         self._interrupted = True
+        if self._active_takeover_guard is not None:
+            self._active_takeover_guard.trigger_abort("Interrupted by user")
         if cancel_approvals:
             await self.gate.cancel_all()
         if self.stop_speech_fn:
@@ -587,6 +737,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         image_mime: str = "image/png",
         attachment_context: str = "",
     ) -> str:
+        turn_t0 = time.perf_counter()
         cleaned = text.strip()
         if not cleaned and not image_bytes and not attachment_context:
             return ""
@@ -646,6 +797,17 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 content=closing,
                 channel=channel,
                 session_id=active_sid,
+                model_used="reflex",
+                latency_ms=max(0, int(round((time.perf_counter() - turn_t0) * 1000.0))),
+            )
+            await self.bus.emit(
+                "message_end",
+                id=rid,
+                role="assistant",
+                channel=channel,
+                session_id=active_sid,
+                model_used="reflex",
+                latency_ms=max(0, int(round((time.perf_counter() - turn_t0) * 1000.0))),
             )
             if (
                 speak_reply
@@ -674,6 +836,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 image_bytes=image_bytes,
                 image_mime=image_mime,
                 attachment_context=attachment_context,
+                _turn_t0=turn_t0,
             )
 
     async def _stream_direct_reply(
@@ -702,6 +865,11 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             )
             tts_task = asyncio.create_task(self.speak_stream_fn(sentence_q))
 
+        stream_t0 = (
+            self._active_turn_perf_t0
+            if self._active_turn_perf_t0 is not None
+            else time.perf_counter()
+        )
         full_chunks: list[str] = []
         pending_buf = ""
         in_code_fence = False
@@ -763,6 +931,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             reply_id = self.store.add_message(
                 "assistant", final_text, channel=channel, session_id=session_id
             )
+            self._last_reply_id = reply_id
             await self.bus.emit(
                 "message_done",
                 stream_id=stream_id,
@@ -771,6 +940,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 content=final_text,
                 channel=channel,
                 session_id=session_id,
+                model_used=self._resolve_model_used(is_reflex=False),
+                latency_ms=max(
+                    0, int(round((time.perf_counter() - stream_t0) * 1000.0))
+                ),
             )
 
         if tts_task is not None and not stream_failed and not self._interrupted:
@@ -794,8 +967,12 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         image_bytes: bytes | None = None,
         image_mime: str = "image/png",
         attachment_context: str = "",
+        _turn_t0: float | None = None,
     ) -> str:
         turn_started_at = time.time()
+        turn_perf_t0 = _turn_t0 if _turn_t0 is not None else time.perf_counter()
+        self._active_turn_perf_t0 = turn_perf_t0
+        self._last_reply_id = None
         msg_id = self.store.add_message(
             "user", user_text, channel=channel, session_id=session_id
         )
@@ -1072,7 +1249,35 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                     continue
 
                                 step_t0 = time.perf_counter()
-                                res = await self.gate.execute(tool_def, tc.args)
+                                if _is_takeover_tool(tc.name, tc.args):
+                                    use_hooks = not bool(
+                                        os.environ.get("PYTEST_CURRENT_TEST")
+                                    ) and (
+                                        getattr(tool_def, "tier", None)
+                                        != PermissionTier.CONFIRM
+                                    )
+                                    with ScopedFreefallGuard(
+                                        enable_hooks=use_hooks,
+                                        bus=self.bus,
+                                        action=tc.name,
+                                        target=_extract_takeover_target(tc.args),
+                                        on_takeover=lambda _r: setattr(
+                                            self, "_interrupted", True
+                                        ),
+                                        on_kill=lambda _r: setattr(
+                                            self, "_interrupted", True
+                                        ),
+                                    ) as takeover_guard:
+                                        self._active_takeover_guard = takeover_guard
+                                        try:
+                                            res = await self.gate.execute(
+                                                tool_def, tc.args
+                                            )
+                                        finally:
+                                            self._active_takeover_guard = None
+                                    await takeover_guard.aflush()
+                                else:
+                                    res = await self.gate.execute(tool_def, tc.args)
                                 step_dur = round(time.perf_counter() - step_t0, 4)
                                 await self.bus.set_status(
                                     "thinking",
@@ -1218,6 +1423,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             except Exception:
                 pass
 
+        model_used = self._resolve_model_used(is_reflex=(reflex_reply is not None))
+        latency_ms = max(0, int(round((time.perf_counter() - turn_perf_t0) * 1000.0)))
+        self._active_turn_perf_t0 = None
+
         if not already_emitted:
             reply_id = self.store.add_message(
                 "assistant", final_text, channel=channel, session_id=session_id
@@ -1229,7 +1438,21 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 content=final_text,
                 channel=channel,
                 session_id=session_id,
+                model_used=model_used,
+                latency_ms=latency_ms,
             )
+        else:
+            reply_id = self._last_reply_id
+
+        await self.bus.emit(
+            "message_end",
+            id=reply_id,
+            role="assistant",
+            channel=channel,
+            session_id=session_id,
+            model_used=model_used,
+            latency_ms=latency_ms,
+        )
 
         if (
             not already_spoken

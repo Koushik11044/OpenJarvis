@@ -22,9 +22,9 @@ from openjarvis.engine._stubs import StreamChunk
 logger = logging.getLogger(__name__)
 
 _DEFAULT_GROQ_MODELS = (
-    "qwen/qwen3.8-27b",
-    "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
 )
 
 
@@ -111,7 +111,7 @@ class GroqEngine(_OpenAICompatibleEngine):
             ms = (mid or "").strip()
             if ms and ms not in self._dead_models and ms not in out:
                 out.append(ms)
-        return out or ["qwen/qwen3.8-27b"]
+        return out or ["openai/gpt-oss-20b"]
 
     def _record_bad_model_status(
         self, model_id: str, status_code: int, body: str = ""
@@ -139,7 +139,7 @@ class GroqEngine(_OpenAICompatibleEngine):
         self,
         messages: Sequence[Message],
         *,
-        model: str = "qwen/qwen3.8-27b",
+        model: str = "openai/gpt-oss-20b",
         temperature: float = 0.7,
         max_tokens: int = 1024,
         **kwargs: Any,
@@ -236,7 +236,7 @@ class GroqEngine(_OpenAICompatibleEngine):
         self,
         messages: Sequence[Message],
         *,
-        model: str = "qwen/qwen3.8-27b",
+        model: str = "openai/gpt-oss-20b",
         temperature: float = 0.7,
         max_tokens: int = 1024,
         **kwargs: Any,
@@ -255,7 +255,7 @@ class GroqEngine(_OpenAICompatibleEngine):
         self,
         messages: Sequence[Message],
         *,
-        model: str = "qwen/qwen3.8-27b",
+        model: str = "openai/gpt-oss-20b",
         temperature: float = 0.7,
         max_tokens: int = 1024,
         **kwargs: Any,

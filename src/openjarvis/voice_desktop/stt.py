@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger("jarvis.stt")
 _FW_LOCK = threading.Lock()
 _FW_CACHE: Any | None = None
+_LOCAL_STT_LOCK = threading.Lock()
 
 _PHANTOM_CAPTIONS_RE = re.compile(
     r"(?:thanks?\s+for\s+watching|thank\s+you\s+for\s+watching|subtitles\s+by|amara\.org|please\s+subscribe|以上です|ご視聴ありがとうございました|字幕|mbc\s*뉴스|시청해\s*주셔서\s*감사합니다)",
@@ -166,68 +168,115 @@ class STTProvider:
         filename: str = "speech.wav",
         mime_type: str = "audio/wav",
         is_followup: bool = False,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> str:
-        if not wav_bytes:
+        def _cancelled() -> bool:
+            return bool(cancel_check is not None and cancel_check())
+
+        if not wav_bytes or _cancelled():
             return ""
 
         if not self.config.runtime.offline_mode:
             if self.config.groq_api_key:
                 try:
-                    return await self._transcribe_groq(
+                    txt = await self._transcribe_groq(
                         wav_bytes,
                         filename=filename,
                         mime_type=mime_type,
                         is_followup=is_followup,
                     )
+                    return "" if _cancelled() else txt
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
+                    if _cancelled():
+                        return ""
                     logger.warning("Groq STT failed, trying fallback: %s", exc)
+
+            if _cancelled():
+                return ""
 
             if self.config.gemini_api_key:
                 try:
                     gem_txt = await self._transcribe_gemini(
                         wav_bytes, mime_type=mime_type
                     )
+                    if _cancelled():
+                        return ""
                     return clean_stt_transcript(
                         gem_txt, wav_bytes=wav_bytes, is_followup=is_followup
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
+                    if _cancelled():
+                        return ""
                     logger.warning("Gemini audio STT failed: %s", exc)
+
+            if _cancelled():
+                return ""
 
             if self.config.openai_api_key:
                 try:
                     oai_txt = await self._transcribe_openai(
                         wav_bytes, filename=filename, mime_type=mime_type
                     )
+                    if _cancelled():
+                        return ""
                     return clean_stt_transcript(
                         oai_txt, wav_bytes=wav_bytes, is_followup=is_followup
                     )
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
+                    if _cancelled():
+                        return ""
                     logger.warning("OpenAI STT failed: %s", exc)
+
+        if _cancelled():
+            return ""
 
         # Local sherpa-onnx Moonshine CPU primary offline (fast ONNX)
         if mime_type == "audio/wav":
+            raw_sh = await asyncio.to_thread(self._transcribe_sherpa, wav_bytes)
+            if _cancelled():
+                return ""
             sh_txt = clean_stt_transcript(
-                await asyncio.to_thread(self._transcribe_sherpa, wav_bytes),
+                raw_sh,
                 wav_bytes=wav_bytes,
                 is_followup=is_followup,
             )
             if sh_txt:
                 return sh_txt
 
+        if _cancelled():
+            return ""
+
         # OpenJarvis local Faster-Whisper offline engine fallback
         if mime_type == "audio/wav":
+            raw_fw = await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes)
+            if _cancelled():
+                return ""
             fw_txt = clean_stt_transcript(
-                await asyncio.to_thread(self._transcribe_faster_whisper, wav_bytes),
+                raw_fw,
                 wav_bytes=wav_bytes,
                 is_followup=is_followup,
             )
             if fw_txt:
                 return fw_txt
 
+        if _cancelled():
+            return ""
+
         # Zero-Internet Survival Mode: built-in Windows .NET System.Speech offline recognizer
         if mime_type == "audio/wav":
+            raw_off = await asyncio.to_thread(
+                self._transcribe_windows_offline, wav_bytes
+            )
+            if _cancelled():
+                return ""
             offline_txt = clean_stt_transcript(
-                await asyncio.to_thread(self._transcribe_windows_offline, wav_bytes),
+                raw_off,
                 wav_bytes=wav_bytes,
                 is_followup=is_followup,
             )
@@ -238,18 +287,19 @@ class STTProvider:
 
     def _transcribe_faster_whisper(self, wav_bytes: bytes) -> str:
         try:
-            fw = _get_cached_faster_whisper()
-            if fw is not None:
-                try:
-                    res = fw.transcribe(
-                        wav_bytes,
-                        format="wav",
-                        language="en",
-                        hotwords=self._build_vocab_prompt(),
-                    )
-                except TypeError:
-                    res = fw.transcribe(wav_bytes, format="wav")
-                return (getattr(res, "text", "") or "").strip()
+            with _LOCAL_STT_LOCK:
+                fw = _get_cached_faster_whisper()
+                if fw is not None:
+                    try:
+                        res = fw.transcribe(
+                            wav_bytes,
+                            format="wav",
+                            language="en",
+                            hotwords=self._build_vocab_prompt(),
+                        )
+                    except TypeError:
+                        res = fw.transcribe(wav_bytes, format="wav")
+                    return (getattr(res, "text", "") or "").strip()
         except Exception as exc:
             logger.debug("Faster-Whisper fallback skipped: %s", exc)
         return ""
@@ -259,7 +309,8 @@ class STTProvider:
         try:
             from openjarvis.voice_desktop.sherpa_runtime import transcribe_wav_sherpa
 
-            return transcribe_wav_sherpa(wav_bytes)
+            with _LOCAL_STT_LOCK:
+                return transcribe_wav_sherpa(wav_bytes)
         except Exception as exc:
             logger.debug("Sherpa STT fallback skipped: %s", exc)
             return ""

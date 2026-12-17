@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import queue
 import threading
@@ -86,18 +87,45 @@ def _play_wake_earcon() -> None:
         pass
 
 
+def _supports_cancel_check(fn: Any) -> bool:
+    try:
+        return "cancel_check" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 class _LoopSTTBridge:
     """Adapt async `STTProvider.transcribe_wav` onto Freefall's `EarlyTranscriber` interface."""
 
-    def __init__(self, stt: STTProvider) -> None:
+    def __init__(
+        self,
+        stt: STTProvider,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> None:
         self._stt = stt
+        self._is_cancelled = is_cancelled
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
+        if self._is_cancelled and self._is_cancelled():
+            return ""
         arr = np.frombuffer(pcm[: (len(pcm) // 2) * 2], dtype=np.int16)
         if not arr.size:
             return ""
         wav_bytes = pcm16_to_wav([arr], sample_rate=rate)
-        return (await self._stt.transcribe_wav(wav_bytes)) or ""
+        if self._is_cancelled and self._is_cancelled():
+            return ""
+        if self._is_cancelled and _supports_cancel_check(self._stt.transcribe_wav):
+            text = (
+                await self._stt.transcribe_wav(
+                    wav_bytes, cancel_check=self._is_cancelled
+                )
+            ) or ""
+        else:
+            text = (await self._stt.transcribe_wav(wav_bytes)) or ""
+        if self._is_cancelled and self._is_cancelled():
+            return ""
+        return text
 
 
 class VoiceListener:
@@ -123,9 +151,14 @@ class VoiceListener:
         self._running = False
         self._ptt_trigger = threading.Event()
         self._stop_capture = threading.Event()
+        self._capture_cancelled = threading.Event()
         self._mic_idle_ev = threading.Event()
         self._mic_idle_ev.set()
         self._capturing = False
+        self._capture_gen = 0
+        self._active_early_tx: EarlyTranscriber | None = None
+        self._transcribe_task: asyncio.Task[Any] | None = None
+        self._clear_preroll_pending = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._oww_model = None
@@ -159,10 +192,89 @@ class VoiceListener:
         )
         self._thread.start()
 
+    def _run_on_loop(self, fn: Callable[[], Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            fn()
+        else:
+            try:
+                loop.call_soon_threadsafe(fn)
+            except RuntimeError:
+                pass
+
+    def _cancel_early_tx_ref(self, early_tx: EarlyTranscriber | None) -> None:
+        if early_tx is None:
+            return
+
+        def _do_cancel() -> None:
+            if self._active_early_tx is early_tx:
+                self._active_early_tx = None
+            try:
+                early_tx.cancel()
+            except Exception:
+                pass
+
+        if self._loop is not None and not self._loop.is_closed():
+            self._run_on_loop(_do_cancel)
+        else:
+            _do_cancel()
+
+    def _cancel_active_transcriptions(self) -> None:
+        self._capture_gen += 1
+        early_tx = self._active_early_tx
+        self._active_early_tx = None
+        tx_task = self._transcribe_task
+        self._transcribe_task = None
+
+        def _do_cancel() -> None:
+            if early_tx is not None:
+                try:
+                    early_tx.cancel()
+                except Exception:
+                    pass
+            if tx_task is not None and not tx_task.done():
+                tx_task.cancel()
+
+        if self._loop is not None and not self._loop.is_closed():
+            self._run_on_loop(_do_cancel)
+        else:
+            _do_cancel()
+
+    def _feed_early_if_current(
+        self,
+        early_tx: EarlyTranscriber,
+        capture_gen: int,
+        raw_pcm: bytes,
+        snapshot_bytes: bytes,
+    ) -> None:
+        if (
+            not self._running
+            or self._capture_cancelled.is_set()
+            or capture_gen != self._capture_gen
+            or self._active_early_tx is not early_tx
+        ):
+            return
+        early_tx.feed(raw_pcm, snapshot_bytes)
+
+    def cancel_capture(self) -> None:
+        """Abort any active voice capture or pre-transcription and discard stale audio."""
+        self._capture_cancelled.set()
+        self._stop_capture.set()
+        self._ptt_trigger.clear()
+        self._clear_preroll_pending = True
+        self._cancel_active_transcriptions()
+
     def stop(self) -> None:
         self._running = False
         self._followup_until = 0.0
-        self._stop_capture.set()
+        self._followup_ready_at = 0.0
+        self.cancel_capture()
 
     def arm_followup_window(
         self, duration: float | None = None, *, skip_duck: bool = False
@@ -189,6 +301,8 @@ class VoiceListener:
             self._stop_capture.set()
             return {"status": "stopping_capture"}
         await self.on_barge_in()
+        self._cancel_active_transcriptions()
+        self._capture_cancelled.clear()
         self._stop_capture.clear()
         self._ptt_trigger.set()
         return {"status": "listening"}
@@ -332,6 +446,14 @@ class VoiceListener:
         )  # 0.48s pre-roll so first words never clip
         try:
             while self._running:
+                if self._clear_preroll_pending:
+                    self._clear_preroll_pending = False
+                    preroll.clear()
+                    while not audio_q.empty():
+                        try:
+                            audio_q.get_nowait()
+                        except queue.Empty:
+                            break
                 now_mono = time.monotonic()
                 ext_busy = bool(
                     self.is_external_mic_busy and self.is_external_mic_busy()
@@ -459,9 +581,12 @@ class VoiceListener:
         max_wait_override: float | None = None,
         is_followup: bool = False,
     ) -> None:
-        if not self._loop:
+        if not self._loop or not self._running:
             return
         self._stop_capture.clear()
+        self._capture_cancelled.clear()
+        self._capture_gen += 1
+        my_gen = self._capture_gen
         self._capturing = True
 
         try:
@@ -519,16 +644,30 @@ class VoiceListener:
         use_early = early_mode == "on" or (early_mode == "auto" and is_local_stt)
         early_tx = (
             EarlyTranscriber(
-                stt=_LoopSTTBridge(self.stt),
+                stt=_LoopSTTBridge(
+                    self.stt,
+                    is_cancelled=lambda: (
+                        not self._running
+                        or self._capture_cancelled.is_set()
+                        or my_gen != self._capture_gen
+                    ),
+                ),
                 rate=SAMPLE_RATE,
                 pause_ms=250,
             )
             if use_early
             else None
         )
+        self._active_early_tx = early_tx
+        last_voice_level_ts = 0.0
 
         try:
-            while self._running and not self._stop_capture.is_set():
+            while (
+                self._running
+                and not self._stop_capture.is_set()
+                and not self._capture_cancelled.is_set()
+                and my_gen == self._capture_gen
+            ):
                 elapsed = time.monotonic() - start_ts
                 if elapsed > max_total_duration:
                     break
@@ -544,9 +683,22 @@ class VoiceListener:
                 rms = frame_rms(chunk)
                 speech_rms_threshold = adaptive_speech_threshold(noise_floor)
                 level = mic_meter_level(rms)
+                normalized = min(1.0, max(0.0, float(level)))
                 self._emit_async(
-                    self.bus.emit("audio_level", source="mic", level=round(level, 3))
+                    self.bus.emit(
+                        "audio_level", source="mic", level=round(normalized, 3)
+                    )
                 )
+                now_emit = time.monotonic()
+                if (now_emit - last_voice_level_ts) >= 0.1:
+                    last_voice_level_ts = now_emit
+                    self._emit_async(
+                        self.bus.emit(
+                            "voice_level",
+                            rms=round(float(rms), 2),
+                            normalized=round(normalized, 3),
+                        )
+                    )
 
                 try:
                     from openjarvis.voice_desktop.sherpa_runtime import is_speech_silero
@@ -604,6 +756,8 @@ class VoiceListener:
                     early_tx is not None
                     and speech_detected
                     and frames
+                    and not self._capture_cancelled.is_set()
+                    and my_gen == self._capture_gen
                     and self._loop
                     and not self._loop.is_closed()
                 ):
@@ -612,7 +766,11 @@ class VoiceListener:
                     )
                     try:
                         self._loop.call_soon_threadsafe(
-                            early_tx.feed, raw_pcm, snapshot_bytes
+                            self._feed_early_if_current,
+                            early_tx,
+                            my_gen,
+                            raw_pcm,
+                            snapshot_bytes,
                         )
                     except RuntimeError:
                         pass
@@ -628,29 +786,68 @@ class VoiceListener:
             _restore_master_volume(prev_vol)
             self._emit_async(self.bus.emit("audio_level", source="mic", level=0.0))
 
-        if not frames or not speech_detected:
-            if early_tx is not None and self._loop and not self._loop.is_closed():
-                try:
-                    self._loop.call_soon_threadsafe(early_tx.cancel)
-                except RuntimeError:
-                    pass
-            self._emit_async(
-                self.bus.set_status(
-                    "idle",
-                    "Ready" if is_followup else "No speech detected",
-                    dnd=self.config.runtime.dnd_enabled,
-                    tts=self.config.runtime.tts_enabled,
-                    wake_word=self.config.runtime.wake_word_enabled,
+        was_cancelled = (
+            not self._running
+            or self._capture_cancelled.is_set()
+            or my_gen != self._capture_gen
+        )
+        if was_cancelled or not frames or not speech_detected:
+            self._cancel_early_tx_ref(early_tx)
+            frames.clear()
+            rolling_lead.clear()
+            if self._running and not was_cancelled:
+                self._emit_async(
+                    self.bus.set_status(
+                        "idle",
+                        "Ready" if is_followup else "No speech detected",
+                        dnd=self.config.runtime.dnd_enabled,
+                        tts=self.config.runtime.tts_enabled,
+                        wake_word=self.config.runtime.wake_word_enabled,
+                    )
                 )
-            )
             return
 
         wav_bytes = pcm16_to_wav(frames)
-        self._emit_async(
-            self._transcribe_and_run(
-                wav_bytes, is_followup=is_followup, early_tx=early_tx
+        loop = self._loop
+
+        def _spawn_transcribe() -> None:
+            if (
+                not self._running
+                or self._capture_cancelled.is_set()
+                or my_gen != self._capture_gen
+                or loop is None
+                or loop.is_closed()
+            ):
+                if early_tx is not None:
+                    try:
+                        early_tx.cancel()
+                    except Exception:
+                        pass
+                if self._active_early_tx is early_tx:
+                    self._active_early_tx = None
+                return
+            task = loop.create_task(
+                self._transcribe_and_run(
+                    wav_bytes,
+                    is_followup=is_followup,
+                    early_tx=early_tx,
+                    capture_gen=my_gen,
+                )
             )
-        )
+            self._transcribe_task = task
+
+            def _clear_done(done_t: asyncio.Task[Any]) -> None:
+                if self._transcribe_task is done_t:
+                    self._transcribe_task = None
+                if not done_t.cancelled():
+                    try:
+                        done_t.exception()
+                    except BaseException:
+                        pass
+
+            task.add_done_callback(_clear_done)
+
+        self._run_on_loop(_spawn_transcribe)
 
     async def _transcribe_and_run(
         self,
@@ -658,8 +855,19 @@ class VoiceListener:
         *,
         is_followup: bool = False,
         early_tx: EarlyTranscriber | None = None,
+        capture_gen: int | None = None,
     ) -> None:
+        def _is_stale() -> bool:
+            return self._capture_cancelled.is_set() or (
+                capture_gen is not None
+                and (not self._running or capture_gen != self._capture_gen)
+            )
+
         try:
+            if _is_stale():
+                if early_tx is not None:
+                    early_tx.cancel()
+                return
             await self.bus.set_status(
                 "thinking",
                 "Transcribing speech...",
@@ -671,12 +879,25 @@ class VoiceListener:
             if early_tx is not None:
                 try:
                     transcript = (await early_tx.take()) or ""
+                except asyncio.CancelledError:
+                    raise
                 except Exception:
                     transcript = ""
+                if self._active_early_tx is early_tx:
+                    self._active_early_tx = None
+            if _is_stale():
+                return
             if not transcript:
-                transcript = await self.stt.transcribe_wav(
-                    wav_bytes, is_followup=is_followup
-                )
+                if _supports_cancel_check(self.stt.transcribe_wav):
+                    transcript = await self.stt.transcribe_wav(
+                        wav_bytes, is_followup=is_followup, cancel_check=_is_stale
+                    )
+                else:
+                    transcript = await self.stt.transcribe_wav(
+                        wav_bytes, is_followup=is_followup
+                    )
+            if _is_stale():
+                return
             if not transcript:
                 await self.bus.set_status(
                     "idle",
@@ -687,13 +908,31 @@ class VoiceListener:
                 )
                 return
             await self.bus.emit("voice_transcript", text=transcript)
+            if _is_stale():
+                return
             await self.on_utterance(transcript)
+        except asyncio.CancelledError:
+            if early_tx is not None:
+                try:
+                    early_tx.cancel()
+                except Exception:
+                    pass
+            raise
         except Exception as exc:
             logger.exception("Voice transcription/utterance failed: %s", exc)
-            await self.bus.set_status(
-                "idle",
-                "Ready",
-                dnd=self.config.runtime.dnd_enabled,
-                tts=self.config.runtime.tts_enabled,
-                wake_word=self.config.runtime.wake_word_enabled,
-            )
+            if not _is_stale():
+                await self.bus.set_status(
+                    "idle",
+                    "Ready",
+                    dnd=self.config.runtime.dnd_enabled,
+                    tts=self.config.runtime.tts_enabled,
+                    wake_word=self.config.runtime.wake_word_enabled,
+                )
+        finally:
+            if self._active_early_tx is early_tx:
+                self._active_early_tx = None
+            if early_tx is not None and _is_stale():
+                try:
+                    early_tx.cancel()
+                except Exception:
+                    pass

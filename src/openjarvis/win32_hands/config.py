@@ -167,11 +167,11 @@ class JarvisConfig(BaseModel):
     )
     gemini_model: str = Field(
         default_factory=lambda: os.getenv(
-            "GEMINI_MODEL", "gemini-3.1-flash-lite"
+            "GEMINI_MODEL", "gemini-3.5-flash-lite"
         ).strip()
     )
     groq_model: str = Field(
-        default_factory=lambda: os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+        default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
     )
     openai_model: str = Field(
         default_factory=lambda: os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
@@ -307,8 +307,8 @@ class JarvisConfig(BaseModel):
         self.agent_mode = (
             os.getenv("AGENT_MODE", "jarvis_desktop").strip() or "jarvis_desktop"
         )
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
-        self.groq_model = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        self.groq_model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
         self.openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
         self.openrouter_model = os.getenv(
             "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"

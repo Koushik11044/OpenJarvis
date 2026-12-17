@@ -524,7 +524,7 @@ class LiteLLMRouterBridge:
                         "arguments": str(getattr(fn, "arguments", "{}") or "{}"),
                     }
                 )
-            resolved_model = str(getattr(resp, "model", group) or group)
+            resolved_model = str(getattr(resp, "model", None) or group)
             self.last_model_used = resolved_model
             self.last_latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
             out: dict[str, Any] = {
@@ -599,47 +599,52 @@ class LiteLLMRouterBridge:
                 think_filter = _ThinkStreamFilter()
                 tc_acc: dict[int, dict[str, str]] = {}
                 resolved_model = group
-                async for chunk in resp:
-                    ch_model = getattr(chunk, "model", None)
-                    if ch_model:
-                        resolved_model = str(ch_model)
-                    choices = getattr(chunk, "choices", None) or []
-                    if not choices:
-                        continue
-                    delta = getattr(choices[0], "delta", None)
-                    if delta is None:
-                        continue
-                    for tc_delta in getattr(delta, "tool_calls", None) or []:
-                        idx = int(getattr(tc_delta, "index", 0) or 0)
-                        entry = tc_acc.setdefault(
-                            idx, {"id": "", "name": "", "arguments": ""}
-                        )
-                        tc_id = getattr(tc_delta, "id", None)
-                        if tc_id:
-                            entry["id"] = str(tc_id)
-                        fn = getattr(tc_delta, "function", None)
-                        if fn is not None:
-                            fn_name = getattr(fn, "name", None)
-                            fn_args = getattr(fn, "arguments", None)
-                            if fn_name:
-                                entry["name"] += str(fn_name)
-                            if fn_args:
-                                entry["arguments"] += str(fn_args)
-
-                    piece = str(getattr(delta, "content", None) or "")
-                    if piece:
-                        clean = think_filter.feed(piece)
-                        if clean:
-                            any_emitted = True
-                            yield StreamChunk(content=clean)
-
-                rem = think_filter.flush()
-                if rem:
-                    any_emitted = True
-                    yield StreamChunk(content=rem)
-
                 self.last_model_used = resolved_model
-                self.last_latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+                try:
+                    async for chunk in resp:
+                        ch_model = getattr(chunk, "model", None)
+                        if ch_model:
+                            resolved_model = str(ch_model)
+                            self.last_model_used = resolved_model
+                        choices = getattr(chunk, "choices", None) or []
+                        if not choices:
+                            continue
+                        delta = getattr(choices[0], "delta", None)
+                        if delta is None:
+                            continue
+                        for tc_delta in getattr(delta, "tool_calls", None) or []:
+                            idx = int(getattr(tc_delta, "index", 0) or 0)
+                            entry = tc_acc.setdefault(
+                                idx, {"id": "", "name": "", "arguments": ""}
+                            )
+                            tc_id = getattr(tc_delta, "id", None)
+                            if tc_id:
+                                entry["id"] = str(tc_id)
+                            fn = getattr(tc_delta, "function", None)
+                            if fn is not None:
+                                fn_name = getattr(fn, "name", None)
+                                fn_args = getattr(fn, "arguments", None)
+                                if fn_name:
+                                    entry["name"] += str(fn_name)
+                                if fn_args:
+                                    entry["arguments"] += str(fn_args)
+
+                        piece = str(getattr(delta, "content", None) or "")
+                        if piece:
+                            clean = think_filter.feed(piece)
+                            if clean:
+                                any_emitted = True
+                                yield StreamChunk(content=clean)
+
+                    rem = think_filter.flush()
+                    if rem:
+                        any_emitted = True
+                        yield StreamChunk(content=rem)
+                finally:
+                    self.last_model_used = resolved_model
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_start) * 1000.0, 1
+                    )
 
                 collected_tcs = [
                     {
@@ -660,6 +665,9 @@ class LiteLLMRouterBridge:
                 return
             except Exception as exc:
                 if any_emitted:
+                    self.last_latency_ms = round(
+                        (time.monotonic() - t_start) * 1000.0, 1
+                    )
                     raise
                 last_exc = exc
                 if self._is_tool_parse_error(exc):

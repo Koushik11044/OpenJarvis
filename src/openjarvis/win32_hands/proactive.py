@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -12,8 +13,11 @@ import psutil
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from openjarvis.agents.guarded_desktop import JarvisOrchestrator
+from openjarvis.core.events import EventType
+from openjarvis.scheduler.scheduler import TaskScheduler
 from openjarvis.win32_hands.config import GOOGLE_TOKEN_PATH, JarvisConfig
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.productivity import (
     fetch_upcoming_calendar_events_sync,
     get_google_credentials,
@@ -278,3 +282,280 @@ class ProactiveDaemon:
             message=summary,
         )
         return summary
+
+
+class OrchestratorSchedulerBridge:
+    """Bridges ``TaskScheduler`` execution and events onto the desktop orchestrator and bus."""
+
+    def __init__(
+        self,
+        *,
+        orchestrator: Any,
+        config: JarvisConfig,
+        bus: Any = None,
+        core_bus: Any = None,
+    ) -> None:
+        self.orchestrator = orchestrator
+        self.config = config
+        self.bus = bus
+        self.core_bus = core_bus
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        self._loop = loop
+
+    def publish(self, event_type: Any, data: dict[str, Any] | None = None) -> Any:
+        """Forward ``TaskScheduler`` string events as typed ``EventType`` events."""
+        typed_event = event_type
+        if isinstance(event_type, str):
+            try:
+                typed_event = EventType(event_type)
+            except ValueError:
+                typed_event = event_type
+        res = None
+        if self.core_bus is not None and isinstance(typed_event, EventType):
+            try:
+                res = self.core_bus.publish(typed_event, data)
+            except Exception as exc:
+                logger.debug("Scheduler core_bus publish skipped: %s", exc)
+        if (
+            self.bus is not None
+            and self._loop is not None
+            and not self._loop.is_closed()
+        ):
+            ev_name = (
+                typed_event.value
+                if isinstance(typed_event, EventType)
+                else str(event_type)
+            )
+            safe_data = {
+                k: v
+                for k, v in (data or {}).items()
+                if isinstance(v, (str, int, float, bool))
+            }
+            try:
+                self._loop.call_soon_threadsafe(
+                    lambda name=ev_name, payload=safe_data: asyncio.create_task(
+                        self.bus.emit("openjarvis_event", event=name, data=payload)
+                    )
+                )
+            except RuntimeError:
+                pass
+        return res
+
+    def ask(self, prompt: str, **_kwargs: Any) -> str:
+        """Execute a due scheduled prompt synchronously from the scheduler thread."""
+        speak_reply = not bool(getattr(self.config.runtime, "dnd_enabled", False))
+        coro = self.orchestrator.handle_user_input(
+            prompt,
+            channel="scheduler",
+            speak_reply=speak_reply,
+        )
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+            return str(fut.result(timeout=120.0) or "")
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return str(asyncio.run(coro) or "")
+
+        result_box: list[str] = []
+        err_box: list[BaseException] = []
+
+        def _runner() -> None:
+            try:
+                result_box.append(str(asyncio.run(coro) or ""))
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+
+        t = threading.Thread(target=_runner, daemon=True)
+        t.start()
+        t.join(timeout=125.0)
+        if err_box:
+            raise err_box[0]
+        return result_box[0] if result_box else ""
+
+
+def register_scheduler_tools(registry: ToolRegistry, scheduler: TaskScheduler) -> None:
+    """Register native OpenJarvis cron/interval/once scheduler tools on ``ToolRegistry``."""
+
+    @registry.register(
+        name="schedule_task",
+        description=(
+            "Schedule a task for future or recurring execution. "
+            "Supports cron expressions, interval (seconds), or "
+            "one-time ISO datetime scheduling."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "The prompt/query to execute on schedule.",
+                },
+                "schedule_type": {
+                    "type": "string",
+                    "description": "Schedule type: 'cron', 'interval', or 'once'.",
+                    "enum": ["cron", "interval", "once"],
+                },
+                "schedule_value": {
+                    "type": "string",
+                    "description": (
+                        "Schedule value: cron expression, seconds for "
+                        "interval, or ISO datetime for once."
+                    ),
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Agent to use for execution (default: simple).",
+                },
+                "tools": {
+                    "type": "string",
+                    "description": (
+                        "Comma-separated tool names for agent (e.g. 'calculator,think')."
+                    ),
+                },
+            },
+            "required": ["prompt", "schedule_type", "schedule_value"],
+        },
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    def schedule_task(
+        prompt: str,
+        schedule_type: str,
+        schedule_value: str,
+        agent: str = "simple",
+        tools: str = "",
+    ) -> dict[str, Any]:
+        clean_prompt = str(prompt or "").strip()
+        clean_type = str(schedule_type or "").strip().lower()
+        clean_value = str(schedule_value or "").strip()
+        if not clean_prompt or not clean_type or not clean_value:
+            return {
+                "ok": False,
+                "error": "Missing required parameters: prompt, schedule_type, schedule_value.",
+            }
+        if clean_type not in ("cron", "interval", "once"):
+            return {
+                "ok": False,
+                "error": f"Invalid schedule_type {schedule_type!r}; expected 'cron', 'interval', or 'once'.",
+            }
+        if clean_type == "interval":
+            try:
+                secs = float(clean_value)
+            except ValueError:
+                return {
+                    "ok": False,
+                    "error": "Interval schedule_value must be a positive number of seconds.",
+                }
+            if secs <= 0:
+                return {
+                    "ok": False,
+                    "error": "Interval schedule_value must be a positive number of seconds.",
+                }
+        elif clean_type == "once":
+            try:
+                datetime.fromisoformat(clean_value.replace("Z", "+00:00"))
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "error": f"Invalid ISO datetime for once schedule: {exc}",
+                }
+        try:
+            task = scheduler.create_task(
+                prompt=clean_prompt,
+                schedule_type=clean_type,
+                schedule_value=clean_value,
+                agent=str(agent or "simple"),
+                tools=str(tools or ""),
+            )
+            return {
+                "ok": True,
+                "task_id": task.id,
+                "schedule_type": task.schedule_type,
+                "schedule_value": task.schedule_value,
+                "next_run": task.next_run,
+                "status": task.status,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to schedule task: {exc}"}
+
+    @registry.register(
+        name="list_scheduled_tasks",
+        description="List all scheduled tasks, optionally filtered by status.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "description": (
+                        "Filter by status: 'active', 'paused', 'completed', 'cancelled'."
+                    ),
+                },
+            },
+        },
+        tier=PermissionTier.AUTO_READ,
+    )
+    def list_scheduled_tasks(status: str | None = None) -> dict[str, Any]:
+        try:
+            tasks = scheduler.list_tasks(status=status or None)
+            items = [t.to_dict() for t in tasks]
+            return {"ok": True, "count": len(items), "tasks": items}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to list tasks: {exc}"}
+
+    @registry.register(
+        name="pause_scheduled_task",
+        description="Pause an active scheduled task.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "ID of the task to pause.",
+                },
+            },
+            "required": ["task_id"],
+        },
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    def pause_scheduled_task(task_id: str) -> dict[str, Any]:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            return {"ok": False, "error": "Missing required parameter: task_id."}
+        try:
+            scheduler.pause_task(clean_id)
+            return {"ok": True, "task_id": clean_id, "status": "paused"}
+        except KeyError:
+            return {"ok": False, "error": f"Task not found: {clean_id}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to pause task: {exc}"}
+
+    @registry.register(
+        name="resume_scheduled_task",
+        description="Resume a paused scheduled task.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "task_id": {
+                    "type": "string",
+                    "description": "ID of the task to resume.",
+                },
+            },
+            "required": ["task_id"],
+        },
+        tier=PermissionTier.AUTO_SAFE,
+    )
+    def resume_scheduled_task(task_id: str) -> dict[str, Any]:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            return {"ok": False, "error": "Missing required parameter: task_id."}
+        try:
+            scheduler.resume_task(clean_id)
+            return {"ok": True, "task_id": clean_id, "status": "active"}
+        except KeyError:
+            return {"ok": False, "error": f"Task not found: {clean_id}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Failed to resume task: {exc}"}

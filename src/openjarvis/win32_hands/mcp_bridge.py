@@ -176,6 +176,22 @@ def _extract_mcp_images(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _is_reconnectable_mcp_error(exc: BaseException, client: Any | None = None) -> bool:
+    """Return True when an MCP call failed due to a closed/broken pipe or dead subprocess."""
+    if isinstance(exc, (BrokenPipeError, EOFError, OSError)):
+        return True
+    if isinstance(exc, ValueError) and "closed file" in str(exc).lower():
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        if "timed out" in msg:
+            transport = getattr(client, "_transport", None)
+            proc = getattr(transport, "_process", None)
+            return proc is not None and proc.poll() is not None
+        return True
+    return False
+
+
 class McpBridgeManager:
     """Loads external MCP servers from `data/mcp_servers.json` via persistent MCPClient sessions."""
 
@@ -190,6 +206,8 @@ class McpBridgeManager:
         self.on_reload = on_reload
         self.loaded_tools: list[str] = []
         self._clients: dict[str, MCPClient] = {}
+        self._server_specs: dict[str, tuple[str, list[str], dict[str, str]]] = {}
+        self._reconnect_locks: dict[str, asyncio.Lock] = {}
         self._reload_lock = asyncio.Lock()
 
     def configured_servers(self) -> dict[str, dict[str, Any]]:
@@ -202,6 +220,72 @@ class McpBridgeManager:
             except Exception:
                 pass
         self._clients.clear()
+        self._server_specs.clear()
+
+    @staticmethod
+    def _spawn_client_sync(
+        cmd: str,
+        args: list[str],
+        safe_env: dict[str, str],
+        *,
+        list_tools: bool = True,
+    ) -> tuple[MCPClient, list[Any]]:
+        transport: StdioTransport | None = None
+        client: MCPClient | None = None
+        try:
+            transport = StdioTransport(
+                [cmd, *args], env=safe_env, response_timeout=20.0
+            )
+            client = MCPClient(transport)
+            client.initialize()
+            specs = client.list_tools() if list_tools else []
+            return client, specs
+        except Exception:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+            elif transport is not None:
+                try:
+                    transport.close()
+                except Exception:
+                    pass
+            raise
+
+    async def _reconnect_server(
+        self, srv_name: str, dead_client: MCPClient | None
+    ) -> MCPClient:
+        lock = self._reconnect_locks.setdefault(srv_name, asyncio.Lock())
+        async with lock:
+            current = self._clients.get(srv_name)
+            if current is not None and current is not dead_client:
+                return current
+            if dead_client is not None:
+                try:
+                    await asyncio.to_thread(dead_client.close)
+                except Exception:
+                    pass
+            if current is not None and current is not dead_client:
+                try:
+                    await asyncio.to_thread(current.close)
+                except Exception:
+                    pass
+            self._clients.pop(srv_name, None)
+
+            spec_entry = self._server_specs.get(srv_name)
+            if spec_entry is None:
+                raise RuntimeError(f"MCP server '{srv_name}' is not configured")
+            cmd, args, safe_env = spec_entry
+            new_client, _ = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._spawn_client_sync, cmd, args, safe_env, list_tools=False
+                ),
+                timeout=25.0,
+            )
+            self._clients[srv_name] = new_client
+            logger.warning("Reconnected dead MCP server '%s'", srv_name)
+            return new_client
 
     async def reload_servers(self) -> dict[str, Any]:
         async with self._reload_lock:
@@ -225,24 +309,19 @@ class McpBridgeManager:
                 safe_env = _build_mcp_env(spec)
                 safe_srv = re.sub(r"[^a-z0-9_]", "_", srv_name.lower())
 
-                holder: list[MCPClient] = []
-                transport_holder: list[StdioTransport] = []
-
-                def _connect_and_list() -> tuple[MCPClient, list[Any]]:
-                    transport = StdioTransport(
-                        [cmd, *args], env=safe_env, response_timeout=20.0
-                    )
-                    transport_holder.append(transport)
-                    client = MCPClient(transport)
-                    holder.append(client)
-                    client.initialize()
-                    return client, client.list_tools()
-
                 try:
                     client, specs = await asyncio.wait_for(
-                        asyncio.to_thread(_connect_and_list), timeout=25.0
+                        asyncio.to_thread(
+                            self._spawn_client_sync,
+                            cmd,
+                            args,
+                            safe_env,
+                            list_tools=True,
+                        ),
+                        timeout=25.0,
                     )
                     self._clients[srv_name] = client
+                    self._server_specs[srv_name] = (cmd, args, safe_env)
                     for t in specs:
                         raw_tname = str(getattr(t, "name", "") or "")
                         if not raw_tname:
@@ -259,17 +338,6 @@ class McpBridgeManager:
                         )
                         self.loaded_tools.append(full_name)
                 except Exception as exc:
-                    for leftover in holder:
-                        try:
-                            await asyncio.to_thread(leftover.close)
-                        except Exception:
-                            pass
-                    if not holder:
-                        for tr in transport_holder:
-                            try:
-                                tr.close()
-                            except Exception:
-                                pass
                     errors[srv_name] = str(exc) or type(exc).__name__
 
             if self.on_reload is not None:
@@ -372,16 +440,39 @@ class McpBridgeManager:
                 bounds_err = _validate_virtual_screen_coords(kwargs)
                 if bounds_err:
                     return {"ok": False, "error": bounds_err}
+            active_client = self._clients.get(srv_name) or client
             try:
                 raw_res = await asyncio.to_thread(
-                    client.call_tool, remote_tool_name, kwargs
+                    active_client.call_tool, remote_tool_name, kwargs
                 )
                 return _extract_mcp_images(raw_res)
             except Exception as exc:
-                return {
-                    "ok": False,
-                    "error": f"MCP tool '{remote_tool_name}' failed: {exc}",
-                }
+                if (
+                    srv_name not in self._server_specs
+                    or not _is_reconnectable_mcp_error(exc, active_client)
+                ):
+                    return {
+                        "ok": False,
+                        "error": f"MCP tool '{remote_tool_name}' failed: {exc}",
+                    }
+                logger.warning(
+                    "MCP server '%s' call '%s' failed (%s); reconnecting once",
+                    srv_name,
+                    remote_tool_name,
+                    exc,
+                )
+                try:
+                    fresh_client = await self._reconnect_server(srv_name, active_client)
+                    raw_res = await asyncio.to_thread(
+                        fresh_client.call_tool, remote_tool_name, kwargs
+                    )
+                    return _extract_mcp_images(raw_res)
+                except Exception as retry_exc:
+                    return {
+                        "ok": False,
+                        "reconnected": True,
+                        "error": f"MCP tool '{remote_tool_name}' failed after reconnect: {retry_exc}",
+                    }
 
 
 def register_mcp_bridge_tools(

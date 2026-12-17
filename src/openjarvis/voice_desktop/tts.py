@@ -60,17 +60,48 @@ def summarize_for_speech(text: str, *, max_chars: int = 340) -> str:
     return f"{summary} Full details are on screen, Sir."
 
 
+def _split_first_sentence(text: str, *, max_chars: int = 140) -> tuple[str, str]:
+    """Split a long opening sentence at a natural boundary so first audio starts quickly."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned, ""
+    window = cleaned[:max_chars]
+    min_head = min(35, max_chars // 3)
+    for sep in (". ", "! ", "? ", "; ", ": ", ", ", " — ", " - "):
+        idx = window.rfind(sep)
+        if idx >= min_head:
+            cut = idx + len(sep.rstrip())
+            head = cleaned[:cut].strip()
+            tail = cleaned[cut:].strip()
+            if head and tail:
+                return head, tail
+    space_idx = window.rfind(" ")
+    if space_idx >= min_head:
+        return cleaned[:space_idx].strip(), cleaned[space_idx + 1 :].strip()
+    return cleaned[:max_chars].strip(), cleaned[max_chars:].strip()
+
+
 def _coalesce_sentences(
-    sentences: list[str], *, max_chunk_chars: int = 440
+    sentences: list[str],
+    *,
+    max_chunk_chars: int = 440,
+    first_chunk_max_chars: int = 140,
 ) -> list[str]:
-    """Merge short sentences into natural speech chunks to eliminate inter-sentence gaps."""
+    """Merge short sentences into natural speech chunks while keeping chunk 0 concise."""
     out: list[str] = []
     buf = ""
     for raw in sentences:
         s = raw.strip()
         if not s:
             continue
-        if buf and (len(buf) + 1 + len(s)) > max_chunk_chars:
+        if not out and not buf and len(s) > first_chunk_max_chars:
+            head, tail = _split_first_sentence(s, max_chars=first_chunk_max_chars)
+            out.append(head)
+            if tail:
+                buf = tail
+            continue
+        limit = first_chunk_max_chars if not out else max_chunk_chars
+        if buf and (len(buf) + 1 + len(s)) > limit:
             out.append(buf)
             buf = s
         else:
@@ -165,7 +196,10 @@ def _synthesize_winrt_wav_sync(
 
 
 class NeuralTTS:
-    """Zero-gap sentence-pipelined TTS with 50ms WinRT local engine, Edge-TTS option & <50ms barge-in."""
+    """Zero-gap sentence-pipelined TTS with hybrid British Edge/WinRT failover & <50ms barge-in."""
+
+    HYBRID_EDGE_TIMEOUT_S = 2.5
+    FIRST_CHUNK_MAX_CHARS = 140
 
     def __init__(self, config: JarvisConfig, bus: EventBus) -> None:
         self.config = config
@@ -173,22 +207,28 @@ class NeuralTTS:
         self._stop_flag = threading.Event()
         self._interrupt_gen = 0
         self._play_lock = asyncio.Lock()
+        self._local_synth_lock = threading.Lock()
+        self._hybrid_timeout_s = self.HYBRID_EDGE_TIMEOUT_S
+        self._first_chunk_max_chars = self.FIRST_CHUNK_MAX_CHARS
+
+    def _provider_name(self) -> str:
+        return (
+            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
+        )
+
+    def _prefers_hybrid(self) -> bool:
+        return self._provider_name() == "hybrid"
 
     def _prefers_winrt(self) -> bool:
         # Respect caller/test monkeypatching of _synthesize_mp3 explicitly
         if "_synthesize_mp3" in self.__dict__:
             return False
-        prov = (
-            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
-        )
-        return prov in ("winrt", "local", "fast", "auto")
+        return self._provider_name() in ("winrt", "local", "fast", "auto")
 
     def _prefers_kokoro(self) -> bool:
         if "_synthesize_mp3" in self.__dict__:
             return False
-        prov = (
-            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
-        )
+        prov = self._provider_name()
         if prov in ("kokoro", "kokoro_british"):
             return True
         if prov == "sherpa":
@@ -203,26 +243,25 @@ class NeuralTTS:
     def _prefers_sherpa(self) -> bool:
         if "_synthesize_mp3" in self.__dict__:
             return False
-        prov = (
-            (getattr(self.config, "tts_provider", "winrt") or "winrt").strip().lower()
-        )
-        return prov == "sherpa"
+        return self._provider_name() == "sherpa"
 
     def _synthesize_kokoro_wav(self, text: str) -> bytes:
         from openjarvis.voice_desktop.sherpa_runtime import synthesize_wav_kokoro
 
-        return synthesize_wav_kokoro(
-            text,
-            speed=_parse_rate_multiplier(self.config.tts_rate),
-            voice_hint=self.config.tts_voice,
-        )
+        with self._local_synth_lock:
+            return synthesize_wav_kokoro(
+                text,
+                speed=_parse_rate_multiplier(self.config.tts_rate),
+                voice_hint=self.config.tts_voice,
+            )
 
     def _synthesize_sherpa_wav(self, text: str) -> bytes:
         from openjarvis.voice_desktop.sherpa_runtime import synthesize_wav_sherpa
 
-        return synthesize_wav_sherpa(
-            text, speed=_parse_rate_multiplier(self.config.tts_rate)
-        )
+        with self._local_synth_lock:
+            return synthesize_wav_sherpa(
+                text, speed=_parse_rate_multiplier(self.config.tts_rate)
+            )
 
     async def stop(self) -> None:
         """Immediately interrupt ongoing speech playback (barge-in)."""
@@ -238,7 +277,11 @@ class NeuralTTS:
         sentences = [
             s.strip() for s in re.split(r"(?<=[.!?])\s+", spoken) if s.strip()
         ] or [spoken]
-        batched = _coalesce_sentences(sentences, max_chunk_chars=440)
+        batched = _coalesce_sentences(
+            sentences,
+            max_chunk_chars=440,
+            first_chunk_max_chars=self._first_chunk_max_chars,
+        )
 
         q: asyncio.Queue[str | None] = asyncio.Queue()
         for s in batched:
@@ -263,6 +306,7 @@ class NeuralTTS:
             self._stop_flag.clear()
             loop = asyncio.get_running_loop()
             offline = bool(self.config.runtime.offline_mode)
+            use_hybrid = self._prefers_hybrid()
             use_winrt = self._prefers_winrt() or offline
             use_kokoro = self._prefers_kokoro()
             use_sherpa = self._prefers_sherpa()
@@ -270,75 +314,194 @@ class NeuralTTS:
                 maxsize=4
             )
 
+            async def _synthesize_chunk(
+                cleaned: str,
+            ) -> tuple[str, bytes | str] | None:
+                if self._stop_flag.is_set():
+                    return None
+
+                if use_hybrid:
+                    if not offline:
+                        try:
+                            mp3_bytes = await asyncio.wait_for(
+                                self._synthesize_mp3(cleaned),
+                                timeout=self._hybrid_timeout_s,
+                            )
+                            if self._stop_flag.is_set():
+                                return None
+                            if mp3_bytes:
+                                return ("mp3", mp3_bytes)
+                            logger.debug(
+                                "Hybrid Edge-TTS returned empty audio; falling back to WinRT"
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.debug("Hybrid Edge-TTS fallback to WinRT (%s)", exc)
+                    if self._stop_flag.is_set():
+                        return None
+                    try:
+                        wav_bytes = await self._synthesize_winrt_pcm(cleaned)
+                        if self._stop_flag.is_set():
+                            return None
+                        if wav_bytes:
+                            return ("wav", wav_bytes)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug(
+                            "Hybrid WinRT fallback skipped (%s); using offline Windows voice",
+                            exc,
+                        )
+                    return None if self._stop_flag.is_set() else ("offline", cleaned)
+
+                if use_kokoro:
+                    try:
+                        wav_bytes = await asyncio.to_thread(
+                            self._synthesize_kokoro_wav, cleaned
+                        )
+                        if self._stop_flag.is_set():
+                            return None
+                        if wav_bytes:
+                            return ("wav", wav_bytes)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug(
+                            "Kokoro TTS skipped (%s); trying Sherpa/WinRT", exc
+                        )
+
+                if use_sherpa or use_kokoro:
+                    try:
+                        wav_bytes = await asyncio.to_thread(
+                            self._synthesize_sherpa_wav, cleaned
+                        )
+                        if self._stop_flag.is_set():
+                            return None
+                        if wav_bytes:
+                            return ("wav", wav_bytes)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("Sherpa TTS skipped (%s); trying WinRT/Edge", exc)
+
+                if use_winrt or use_sherpa or use_kokoro:
+                    try:
+                        wav_bytes = await self._synthesize_winrt_pcm(cleaned)
+                        if self._stop_flag.is_set():
+                            return None
+                        if wav_bytes:
+                            return ("wav", wav_bytes)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("WinRT TTS skipped (%s); trying Edge/SAPI", exc)
+
+                mp3_bytes = b""
+                if not offline:
+                    try:
+                        mp3_bytes = await self._synthesize_mp3(cleaned)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Edge-TTS unavailable (%s); falling back to offline Windows voice",
+                            exc,
+                        )
+                if self._stop_flag.is_set():
+                    return None
+                if mp3_bytes:
+                    return ("mp3", mp3_bytes)
+                return ("offline", cleaned)
+
             async def _producer() -> None:
+                pending: asyncio.Queue[
+                    asyncio.Task[tuple[str, bytes | str] | None] | None
+                ] = asyncio.Queue(maxsize=2)
+                inflight: set[asyncio.Task[Any]] = set()
+
+                def _launch(
+                    piece: str,
+                ) -> asyncio.Task[tuple[str, bytes | str] | None]:
+                    t = asyncio.create_task(_synthesize_chunk(piece))
+                    inflight.add(t)
+                    t.add_done_callback(inflight.discard)
+                    return t
+
+                async def _reader() -> None:
+                    first_chunk = True
+                    sentinel_sent = False
+                    try:
+                        while not self._stop_flag.is_set():
+                            raw_sentence = await sentence_queue.get()
+                            if raw_sentence is None:
+                                await pending.put(None)
+                                sentinel_sent = True
+                                break
+                            cleaned = clean_for_speech(raw_sentence)
+                            if not cleaned or self._stop_flag.is_set():
+                                continue
+                            if (
+                                first_chunk
+                                and len(cleaned) > self._first_chunk_max_chars
+                            ):
+                                head, tail = _split_first_sentence(
+                                    cleaned, max_chars=self._first_chunk_max_chars
+                                )
+                                pieces = [p for p in (head, tail) if p]
+                            else:
+                                pieces = [cleaned]
+                            first_chunk = False
+                            for piece in pieces:
+                                if self._stop_flag.is_set():
+                                    break
+                                await pending.put(_launch(piece))
+                    finally:
+                        if not sentinel_sent:
+                            while True:
+                                try:
+                                    pending.put_nowait(None)
+                                    break
+                                except asyncio.QueueFull:
+                                    if not self._stop_flag.is_set():
+                                        break
+                                    try:
+                                        dropped = pending.get_nowait()
+                                        if dropped is not None and not dropped.done():
+                                            dropped.cancel()
+                                    except asyncio.QueueEmpty:
+                                        break
+
+                reader_task = asyncio.create_task(_reader())
                 try:
                     while not self._stop_flag.is_set():
-                        raw_sentence = await sentence_queue.get()
-                        if raw_sentence is None:
+                        task = await pending.get()
+                        if task is None or self._stop_flag.is_set():
                             break
-                        cleaned = clean_for_speech(raw_sentence)
-                        if not cleaned or self._stop_flag.is_set():
-                            continue
-
-                        if use_kokoro:
-                            try:
-                                wav_bytes = await asyncio.to_thread(
-                                    self._synthesize_kokoro_wav, cleaned
-                                )
-                                if self._stop_flag.is_set():
-                                    break
-                                if wav_bytes:
-                                    await audio_q.put(("wav", wav_bytes))
-                                    continue
-                            except Exception as exc:
-                                logger.debug(
-                                    "Kokoro TTS skipped (%s); trying Sherpa/WinRT", exc
-                                )
-
-                        if use_sherpa or use_kokoro:
-                            try:
-                                wav_bytes = await asyncio.to_thread(
-                                    self._synthesize_sherpa_wav, cleaned
-                                )
-                                if self._stop_flag.is_set():
-                                    break
-                                if wav_bytes:
-                                    await audio_q.put(("wav", wav_bytes))
-                                    continue
-                            except Exception as exc:
-                                logger.debug(
-                                    "Sherpa TTS skipped (%s); trying WinRT/Edge", exc
-                                )
-
-                        if use_winrt or use_sherpa or use_kokoro:
-                            try:
-                                wav_bytes = await self._synthesize_winrt_pcm(cleaned)
-                                if self._stop_flag.is_set():
-                                    break
-                                if wav_bytes:
-                                    await audio_q.put(("wav", wav_bytes))
-                                    continue
-                            except Exception as exc:
-                                logger.debug(
-                                    "WinRT TTS skipped (%s); trying Edge/SAPI", exc
-                                )
-
-                        mp3_bytes = b""
-                        if not offline:
-                            try:
-                                mp3_bytes = await self._synthesize_mp3(cleaned)
-                            except Exception as exc:
-                                logger.warning(
-                                    "Edge-TTS unavailable (%s); falling back to offline Windows voice",
-                                    exc,
-                                )
-                        if self._stop_flag.is_set():
-                            break
-                        if mp3_bytes:
-                            await audio_q.put(("mp3", mp3_bytes))
-                        else:
-                            await audio_q.put(("offline", cleaned))
+                        try:
+                            item = await task
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.debug("TTS chunk synthesis skipped (%s)", exc)
+                            item = None
+                        if item is not None and not self._stop_flag.is_set():
+                            await audio_q.put(item)
                 finally:
+                    reader_task.cancel()
+                    for t in list(inflight):
+                        if not t.done():
+                            t.cancel()
+                    while not pending.empty():
+                        try:
+                            p = pending.get_nowait()
+                            if p is not None and not p.done():
+                                p.cancel()
+                        except asyncio.QueueEmpty:
+                            break
+                    await asyncio.gather(
+                        reader_task, *list(inflight), return_exceptions=True
+                    )
                     while True:
                         try:
                             audio_q.put_nowait(None)
@@ -565,9 +728,11 @@ class NeuralTTS:
                 tmp_path.unlink(missing_ok=True)
 
     async def _synthesize_mp3(self, text: str) -> bytes:
+        raw_voice = (self.config.tts_voice or "").strip()
+        edge_voice = raw_voice if "neural" in raw_voice.lower() else "en-GB-RyanNeural"
         comm = edge_tts.Communicate(
             text=text,
-            voice=self.config.tts_voice,
+            voice=edge_voice,
             rate=self.config.tts_rate,
         )
         chunks = bytearray()

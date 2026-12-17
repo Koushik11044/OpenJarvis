@@ -3049,3 +3049,676 @@ def test_mark_x_freefall_guard_resolver_live_ink_reflex_and_notes(
         return await et.take()
 
     assert asyncio.run(_run_early()) == "open chrome"
+
+
+def test_mark_xi_brain_router_telemetry_ambient_chrome_and_takeover_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Mark XI brain-router defaults, ambient Chrome tab context, message_end telemetry, and takeover events."""
+    import asyncio
+    import time as py_time
+    from types import SimpleNamespace
+
+    from openjarvis.agents.guarded_desktop import GuardedDesktopOrchestrator
+    from openjarvis.core.types import Message, Role
+    from openjarvis.engine.groq import _DEFAULT_GROQ_MODELS, GroqEngine
+    from openjarvis.engine.litellm_router import LiteLLMRouterBridge
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.input_guard import ScopedFreefallGuard
+    from openjarvis.win32_hands.llm_compat import LLMResponse, LLMRouter
+    from openjarvis.win32_hands.permissions import (
+        PermissionTier,
+        ToolRegistry,
+    )
+
+    # 1. Active model defaults aligned across config, GroqEngine, and LiteLLMRouterBridge
+    for var in ("GROQ_MODEL", "GEMINI_MODEL"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = JarvisConfig(
+        llm_provider="groq",
+        groq_api_key="gsk_test_fake",
+        gemini_api_key="gem_test_fake",
+    )
+    assert cfg.groq_model == "openai/gpt-oss-20b"
+    assert cfg.gemini_model == "gemini-3.5-flash-lite"
+    assert _DEFAULT_GROQ_MODELS == (
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+        "llama-3.3-70b-versatile",
+    )
+    groq_eng = GroqEngine(api_key="gsk_test_fake")
+    assert groq_eng._candidate_models("openai/gpt-oss-20b")[0] == "openai/gpt-oss-20b"
+
+    import litellm  # noqa: F401 - ensure litellm loads .env before monkeypatch clears keys
+
+    import openjarvis.engine.litellm_router as lr_mod
+
+    monkeypatch.setattr(lr_mod, "_probe_port_fast", lambda *_a, **_kw: False)
+    monkeypatch.setenv("LLM_PROVIDER", "litellm")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_fake")
+    monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LOCAL_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("FREE_LLM_BASE_URL", raising=False)
+    bridge = LiteLLMRouterBridge()
+    router_obj = bridge._ensure_router()
+    r_list = (
+        router_obj.get_model_list()
+        if hasattr(router_obj, "get_model_list")
+        else router_obj.model_list
+    )
+    groq_primary = next(m for m in r_list if m["model_name"] == "groq-primary")
+    groq_backup = next(m for m in r_list if m["model_name"] == "groq-backup")
+    gemini_entry = next(m for m in r_list if m["model_name"] == "gemini-tier")
+    assert groq_primary["litellm_params"]["model"] == "groq/openai/gpt-oss-120b"
+    assert groq_backup["litellm_params"]["model"] == "groq/openai/gpt-oss-20b"
+    assert gemini_entry["litellm_params"]["model"] == "gemini/gemini-3.5-flash-lite"
+
+    # LiteLLMRouterBridge tracks last_model_used & last_latency_ms across generate & early stream break
+    class _FakeRouterResp:
+        model = None
+        choices = [
+            SimpleNamespace(
+                message=SimpleNamespace(content="Bridge reply", tool_calls=[]),
+                finish_reason="stop",
+            )
+        ]
+
+    def _fake_completion(**_kw: Any) -> Any:
+        return _FakeRouterResp()
+
+    monkeypatch.setattr(router_obj, "completion", _fake_completion)
+    gen_out = bridge.generate([Message(role=Role.USER, content="hi")], tools=None)
+    assert gen_out["content"] == "Bridge reply"
+    assert bridge.last_model_used == bridge._candidate_groups(multimodal=False)[0]
+    assert isinstance(bridge.last_latency_ms, float) and bridge.last_latency_ms >= 0.0
+
+    async def _fake_stream_resp(**_kw: Any) -> Any:
+        async def _aiter():
+            yield SimpleNamespace(
+                model="groq/openai/gpt-oss-20b",
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="chunk1 ", tool_calls=None)
+                    )
+                ],
+            )
+            yield SimpleNamespace(
+                model="groq/openai/gpt-oss-20b",
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="chunk2", tool_calls=None)
+                    )
+                ],
+            )
+
+        return _aiter()
+
+    monkeypatch.setattr(router_obj, "acompletion", _fake_stream_resp)
+
+    async def _break_stream_early() -> None:
+        async for ev in bridge.stream_full([Message(role=Role.USER, content="hi")]):
+            if ev.content:
+                break
+
+    asyncio.run(_break_stream_early())
+    assert bridge.last_model_used == "groq/openai/gpt-oss-20b"
+    assert bridge.last_latency_ms >= 0.0
+
+    # 2. Ambient Chrome tab context + secret redaction + <=180 char truncation + <5ms overhead
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "mark_xi_brain.db",
+        profile_path=tmp_path / "PROFILE.md",
+    )
+    try:
+        bus = EventBus()
+        events: list[dict[str, Any]] = []
+
+        async def _collect(ev: dict[str, Any]) -> None:
+            events.append(ev)
+
+        bus.subscribe(_collect)
+
+        long_secret_title = (
+            "Release Notes\nLine2 with secret AIzaSyFakeSecretValue1234567890 "
+            + ("A" * 220)
+        )
+
+        class _CachedChromeHub:
+            is_connected = True
+
+            def get_cached_active_tab(self) -> dict[str, str]:
+                return {
+                    "title": long_secret_title,
+                    "url": "https://example.com/docs?token=gsk_FakeToken123456789012",
+                }
+
+        reg = ToolRegistry()
+        executed_actions: list[str] = []
+
+        @reg.register(
+            name="act_in_app",
+            description="Interact with app",
+            parameters={
+                "type": "object",
+                "properties": {"window_query": {"type": "string"}},
+            },
+            tier=PermissionTier.AUTO_SAFE,
+        )
+        async def _fake_act(window_query: str = "") -> dict[str, Any]:
+            executed_actions.append(window_query)
+            return {"ok": True, "window": window_query}
+
+        class _ScriptedRouter(LLMRouter):
+            def __init__(self, responses: list[LLMResponse]) -> None:
+                super().__init__(cfg)
+                self._responses = list(responses)
+                self.last_model_used = "groq/openai/gpt-oss-20b"
+
+            def active_provider_name(self) -> str:
+                return "groq"
+
+            async def complete(self, **_kwargs: Any) -> LLMResponse:
+                return (
+                    self._responses.pop(0)
+                    if self._responses
+                    else LLMResponse(text="Done, Sir.")
+                )
+
+        orch = GuardedDesktopOrchestrator(
+            config=cfg,
+            bus=bus,
+            store=store,
+            registry=reg,
+            llm=_ScriptedRouter([]),
+            chrome_hub=_CachedChromeHub(),
+        )
+        t0 = py_time.perf_counter()
+        tab_only = orch._get_ambient_chrome_tab_line("")
+        tab_ms = (py_time.perf_counter() - t0) * 1000.0
+        assert tab_ms < 5.0
+        prompt = orch._build_system_prompt("what tab am I looking at")
+        assert tab_only and tab_only in prompt
+        tab_line = next(
+            ln for ln in prompt.splitlines() if ln.startswith("Active Chrome Tab: ")
+        )
+        tab_payload = tab_line[len("Active Chrome Tab: ") :]
+        assert "\n" not in tab_payload and "\r" not in tab_payload
+        assert "AIzaSyFakeSecretValue" not in tab_payload
+        assert len(tab_payload) <= 180
+        assert tab_payload.endswith("...")
+
+        # Safe when chrome_bridge is None
+        orch_no_chrome = GuardedDesktopOrchestrator(
+            config=cfg, bus=bus, store=store, registry=reg, llm=_ScriptedRouter([])
+        )
+        assert orch_no_chrome._get_ambient_chrome_tab_line("") == ""
+
+        # 3. message_end telemetry for reflex + LLM tool/takeover turns
+        events.clear()
+        closing_reply = asyncio.run(
+            orch.handle_user_input("thanks jarvis", channel="hud", speak_reply=False)
+        )
+        assert closing_reply == "Anytime, Sir."
+        reflex_end = [e for e in events if e.get("type") == "message_end"][-1]
+        assert reflex_end["model_used"] == "reflex"
+        assert (
+            isinstance(reflex_end["latency_ms"], int) and reflex_end["latency_ms"] >= 0
+        )
+
+        # Tool takeover emits takeover_start -> takeover_end + message_end
+        events.clear()
+        from openjarvis.win32_hands.llm_compat import ToolCallRequest
+
+        orch.llm = _ScriptedRouter(
+            [
+                LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            call_id="tk1",
+                            name="act_in_app",
+                            args={"window_query": "Notepad"},
+                        )
+                    ]
+                ),
+                LLMResponse(text="Typed in Notepad, Sir."),
+            ]
+        )
+        llm_reply = asyncio.run(
+            orch.handle_user_input(
+                "type hello in Notepad", channel="hud", speak_reply=False
+            )
+        )
+        assert "Notepad" in llm_reply
+        assert executed_actions == ["Notepad"]
+        ev_types = [e.get("type") for e in events]
+        assert "takeover_start" in ev_types and "takeover_end" in ev_types
+        assert ev_types.index("takeover_start") < ev_types.index("takeover_end")
+        tk_start = next(e for e in events if e.get("type") == "takeover_start")
+        tk_end = next(e for e in events if e.get("type") == "takeover_end")
+        assert tk_start["action"] == "act_in_app"
+        assert tk_start["target"] == "Notepad"
+        assert tk_end["action"] == "act_in_app"
+        msg_end = [e for e in events if e.get("type") == "message_end"][-1]
+        assert msg_end["model_used"] == "groq/openai/gpt-oss-20b"
+        assert isinstance(msg_end["latency_ms"], int) and msg_end["latency_ms"] >= 0
+
+        # 4. ScopedFreefallGuard + orchestrator.interrupt() emit takeover_aborted once
+        events.clear()
+
+        async def _abort_flow() -> None:
+            with ScopedFreefallGuard(
+                enable_hooks=False,
+                bus=bus,
+                action="desktop_interact",
+                target="Calculator",
+            ) as g:
+                orch._active_takeover_guard = g
+                await orch.interrupt(cancel_approvals=False)
+                g.trigger_abort("duplicate abort ignored")
+                orch._active_takeover_guard = None
+            await g.aflush()
+
+        asyncio.run(_abort_flow())
+        aborted = [e for e in events if e.get("type") == "takeover_aborted"]
+        assert len(aborted) == 1
+        assert aborted[0]["reason"] == "Interrupted by user"
+    finally:
+        store.close()
+
+
+def test_mark_xi_native_scheduler_tools_and_mcp_self_healing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify native TaskScheduler lifecycle, ToolPruner parity, SchedulerBridge events, and MCP 1-shot reconnect."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from openjarvis.core.events import EventType
+    from openjarvis.win32_hands.mcp_bridge import (
+        McpBridgeManager,
+        _is_reconnectable_mcp_error,
+    )
+    from openjarvis.win32_hands.permissions import ToolRegistry
+
+    cfg = JarvisConfig(default_browser="chrome")
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "sched_mcp.db",
+        profile_path=tmp_path / "PROFILE.md",
+    )
+    try:
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        reg = app.state.registry
+        reg_names = {t.name for t in reg.all_tools()}
+        assert reg_names == all_pruner_bucket_tool_names()
+        for tool_name in (
+            "schedule_task",
+            "list_scheduled_tasks",
+            "pause_scheduled_task",
+            "resume_scheduled_task",
+        ):
+            assert tool_name in reg_names
+
+        # Pruner selects native scheduler tools for cron/interval/recurring queries
+        pruned = {
+            t.name
+            for t in select_relevant_tools(
+                "schedule a recurring cron task every 5 minutes", reg
+            )
+        }
+        assert {
+            "schedule_task",
+            "list_scheduled_tasks",
+            "pause_scheduled_task",
+            "resume_scheduled_task",
+        }.issubset(pruned)
+
+        # Scheduler DB stays isolated under tmp_path
+        sched_db_file = Path(app.state.scheduler_store._db_path)
+        assert sched_db_file.parent == tmp_path
+
+        # Schedule -> list -> pause -> resume -> execute via TaskScheduler + OrchestratorSchedulerBridge
+        sched_fn = reg.get("schedule_task").handler
+        list_fn = reg.get("list_scheduled_tasks").handler
+        pause_fn = reg.get("pause_scheduled_task").handler
+        resume_fn = reg.get("resume_scheduled_task").handler
+
+        bad_iv = sched_fn(prompt="ping", schedule_type="interval", schedule_value="-5")
+        assert bad_iv["ok"] is False
+
+        created = sched_fn(
+            prompt="thanks jarvis",
+            schedule_type="interval",
+            schedule_value="60",
+        )
+        assert created["ok"] is True
+        tid = created["task_id"]
+        listed = list_fn(status="active")
+        assert listed["ok"] is True and any(t["id"] == tid for t in listed["tasks"])
+
+        assert pause_fn(task_id=tid)["status"] == "paused"
+        assert resume_fn(task_id=tid)["status"] == "active"
+
+        with TestClient(app):
+            core_events: list[tuple[str, dict[str, Any]]] = []
+            bus_events: list[dict[str, Any]] = []
+            app.state.core_bus.subscribe(
+                EventType.SCHEDULER_TASK_START,
+                lambda ev: core_events.append((ev.event_type.value, dict(ev.data))),
+            )
+            app.state.core_bus.subscribe(
+                EventType.SCHEDULER_TASK_END,
+                lambda ev: core_events.append((ev.event_type.value, dict(ev.data))),
+            )
+
+            async def _collect_bus(ev: dict[str, Any]) -> None:
+                if ev.get("type") == "openjarvis_event":
+                    bus_events.append(ev)
+
+            app.state.bus.subscribe(_collect_bus)
+            task_obj = app.state.task_scheduler.list_tasks()[0]
+            app.state.task_scheduler._execute_task(task_obj)
+            assert any(name == "scheduler_task_start" for name, _ in core_events)
+            assert any(name == "scheduler_task_end" for name, _ in core_events)
+    finally:
+        store.close()
+
+    # MCP 1-shot auto-reconnect on dead pipe / subprocess exit
+    assert _is_reconnectable_mcp_error(BrokenPipeError("pipe closed")) is True
+    assert (
+        _is_reconnectable_mcp_error(ValueError("I/O operation on closed file")) is True
+    )
+    assert _is_reconnectable_mcp_error(ValueError("bad argument")) is False
+
+    mcp_cfg_path = tmp_path / "mcp_servers.json"
+    mcp_cfg_path.write_text(
+        '{"mcpServers": {"demo": {"command": "python", "args": ["-V"]}}}',
+        encoding="utf-8",
+    )
+    mcp_reg = ToolRegistry()
+    mgr = McpBridgeManager(registry=mcp_reg, config_path=mcp_cfg_path)
+
+    class _FakeClient:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.calls = 0
+            self.closed = False
+
+        def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+            self.calls += 1
+            if self.mode == "dead":
+                raise BrokenPipeError("subprocess died")
+            return {"ok": True, "tool": name, "args": args, "restarted": True}
+
+        def close(self) -> None:
+            self.closed = True
+
+    dead_client = _FakeClient("dead")
+    live_client = _FakeClient("live")
+    spawn_queue = [dead_client, live_client]
+    tool_spec = SimpleNamespace(
+        name="ping",
+        description="Ping MCP",
+        parameters={"type": "object", "properties": {}},
+    )
+
+    def _fake_spawn(
+        cmd: str, args: list[str], safe_env: dict[str, str], *, list_tools: bool = True
+    ):
+        c = spawn_queue.pop(0)
+        return c, ([tool_spec] if list_tools else [])
+
+    monkeypatch.setattr(mgr, "_spawn_client_sync", _fake_spawn)
+    reload_res = asyncio.run(mgr.reload_servers())
+    assert reload_res["ok"] is True
+    mcp_tool = mcp_reg.get("mcp_demo_ping")
+    assert mcp_tool is not None
+
+    # First call hits BrokenPipeError on dead_client -> reconnects once -> succeeds on live_client
+    ok_res = asyncio.run(mcp_tool.handler(hello="world"))
+    assert ok_res["ok"] is True and ok_res["restarted"] is True
+    assert dead_client.closed is True
+    assert live_client.calls == 1
+
+    # If the reconnected client ALSO fails, it returns structured error with reconnected=True (no infinite loop)
+    still_dead = _FakeClient("dead")
+    live_client.mode = "dead"
+    spawn_queue.append(still_dead)
+    err_res = asyncio.run(mcp_tool.handler(hello="again"))
+    assert err_res["ok"] is False
+    assert err_res["reconnected"] is True
+    assert "failed after reconnect" in err_res["error"]
+
+
+def test_mark_xi_voice_hybrid_tts_early_cancel_and_voice_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Mark XI hybrid TTS fallback/chunking/pipelining, EarlyTranscriber cancel, and voice_level throttling."""
+    import asyncio
+    import queue
+    import time as py_time
+
+    import numpy as np
+
+    from openjarvis.voice_desktop.listener import VoiceListener
+    from openjarvis.voice_desktop.stt import STTProvider
+    from openjarvis.voice_desktop.tts import (
+        NeuralTTS,
+        _coalesce_sentences,
+        _split_first_sentence,
+    )
+    from openjarvis.win32_hands.bus import EventBus
+
+    # 1. First chunk stays concise (<= 140 chars)
+    long_opening = (
+        "Good morning Sir, I have reviewed all repository builds, "
+        "verified every test suite across the workspace, and prepared a full summary of system health."
+    )
+    head, tail = _split_first_sentence(long_opening, max_chars=140)
+    assert len(head) <= 140 and tail
+    chunks = _coalesce_sentences(
+        [long_opening, "Everything is nominal."], first_chunk_max_chars=140
+    )
+    assert len(chunks[0]) <= 140 and len(chunks) >= 2
+
+    # 2. Hybrid TTS: Edge timeout -> instant non-throwing WinRT fallback + concurrent chunk N+1 prefetch
+    bus = EventBus()
+    cfg = JarvisConfig(
+        tts_provider="hybrid",
+        tts_voice="en-GB-RyanNeural",
+        gemini_api_key="",
+        groq_api_key="",
+        openai_api_key="",
+    )
+    tts = NeuralTTS(cfg, bus)
+    tts._hybrid_timeout_s = 0.05
+    played: list[tuple[str, Any]] = []
+
+    async def _slow_edge(_text: str) -> bytes:
+        await asyncio.sleep(0.5)
+        return b"late-mp3"
+
+    async def _fast_winrt(text: str) -> bytes:
+        return f"WINRT:{text}".encode("utf-8")
+
+    monkeypatch.setattr(tts, "_synthesize_mp3", _slow_edge)
+    monkeypatch.setattr(tts, "_synthesize_winrt_pcm", _fast_winrt)
+    monkeypatch.setattr(
+        tts, "_play_mp3_blocking", lambda b, _loop: played.append(("mp3", b))
+    )
+    monkeypatch.setattr(
+        tts, "_play_wav_blocking", lambda b, _loop: played.append(("wav", b))
+    )
+
+    asyncio.run(
+        tts.speak(
+            "First hybrid sentence is ready. "
+            + (
+                "Second hybrid sentence carries extra words so it stays a separate chunk. "
+                * 2
+            )
+        )
+    )
+    assert len(played) == 2
+    assert played[0][1].startswith(b"WINRT:First hybrid sentence is ready.")
+
+    # Hybrid happy path when Edge responds within timeout
+    played_mp3: list[bytes] = []
+
+    async def _fast_edge(text: str) -> bytes:
+        return f"MP3:{text}".encode("utf-8")
+
+    monkeypatch.setattr(tts, "_synthesize_mp3", _fast_edge)
+    monkeypatch.setattr(
+        tts, "_play_mp3_blocking", lambda b, _loop: played_mp3.append(b)
+    )
+    asyncio.run(tts.speak("British neural voice online."))
+    assert played_mp3 == [b"MP3:British neural voice online."]
+
+    # 3. STTProvider cancel_check early exit
+    stt = STTProvider(cfg)
+    assert asyncio.run(stt.transcribe_wav(b"RIFFfake", cancel_check=lambda: True)) == ""
+
+    # 4. VoiceListener cancel_capture + EarlyTranscriber cancel + voice_level throttling (<= 10 Hz, 0 when idle)
+    bus_events: list[dict[str, Any]] = []
+
+    async def _collect_ev(ev: dict[str, Any]) -> None:
+        bus_events.append(ev)
+
+    bus.subscribe(_collect_ev)
+
+    async def _noop_utt(_t: str) -> str:
+        return ""
+
+    async def _noop_barge() -> None:
+        return None
+
+    listener = VoiceListener(
+        config=cfg,
+        bus=bus,
+        stt=stt,
+        on_utterance=_noop_utt,
+        on_barge_in=_noop_barge,
+    )
+    # Idle state produces 0 voice_level events
+    assert [e for e in bus_events if e.get("type") == "voice_level"] == []
+
+    class _FakeEarly:
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    fake_early = _FakeEarly()
+    listener._active_early_tx = fake_early  # type: ignore[assignment]
+    gen_before = listener._capture_gen
+    listener.cancel_capture()
+    assert fake_early.cancelled is True
+    assert listener._capture_gen == gen_before + 1
+    assert listener._clear_preroll_pending is True
+
+    # Simulate _capture_and_dispatch with active speech frames -> throttled voice_level
+    cfg.runtime.auto_duck_audio = False
+
+    async def _run_capture_sim() -> None:
+        listener._loop = asyncio.get_running_loop()
+        listener._running = True
+        audio_q: queue.Queue[np.ndarray] = queue.Queue()
+        voiced = (np.sin(np.linspace(0, 40, 1280)) * 9000).astype(np.int16)
+        silence = np.zeros(1280, dtype=np.int16)
+        for _ in range(5):
+            audio_q.put(voiced)
+        for _ in range(14):
+            audio_q.put(silence)
+
+        async def _stop_soon() -> None:
+            for _ in range(30):
+                if any(e.get("type") == "voice_level" for e in bus_events):
+                    await asyncio.sleep(0.15)
+                    break
+                await asyncio.sleep(0.05)
+            listener._stop_capture.set()
+
+        stopper = asyncio.create_task(_stop_soon())
+        monkeypatch.setattr(
+            listener,
+            "_transcribe_and_run",
+            lambda *_a, **_kw: asyncio.sleep(0),
+        )
+        await asyncio.to_thread(listener._capture_and_dispatch, audio_q, [])
+        await stopper
+        await asyncio.sleep(0.05)
+
+    t_start = py_time.monotonic()
+    asyncio.run(_run_capture_sim())
+    elapsed = py_time.monotonic() - t_start
+    vl_events = [e for e in bus_events if e.get("type") == "voice_level"]
+    assert len(vl_events) >= 1
+    assert len(vl_events) <= max(3, int(elapsed * 10) + 2)
+    for ev in vl_events:
+        assert isinstance(ev["rms"], float)
+        assert 0.0 <= float(ev["normalized"]) <= 1.0
+
+
+def test_mark_xi_hud_ux_dom_events_and_zero_webgl() -> None:
+    """Verify Mark XI HUD DOM IDs, EventBus handlers, EDGE_HALO_ENABLED default, and zero WebGL."""
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    index_html = (root / "hud" / "index.html").read_text(encoding="utf-8")
+    renderer_js = (root / "hud" / "renderer.js").read_text(encoding="utf-8")
+    styles_css = (root / "hud" / "styles.css").read_text(encoding="utf-8")
+
+    # 1. Zero WebGL/WebGL2 calls across all hud/*.js
+    for js_file in (root / "hud").glob("*.js"):
+        src = js_file.read_text(encoding="utf-8")
+        assert 'getContext("webgl' not in src.lower()
+        assert "getcontext('webgl" not in src.lower()
+        assert not re.search(r"getContext\s*\(\s*['\"]webgl2?['\"]", src, re.I)
+        assert "WebGLRenderingContext" not in src
+        assert "WebGL2RenderingContext" not in src
+
+    # 2. EDGE_HALO_ENABLED default remains false
+    assert JarvisConfig().runtime.edge_halo_enabled is False
+    assert "let edgeHaloEnabled = false;" in renderer_js
+
+    # 3. All required Mark XI DOM IDs + every getElementById() target in renderer.js exist in index.html
+    html_ids = set(re.findall(r'id="([^"]+)"', index_html))
+    js_ids = set(re.findall(r'getElementById\("([^"]+)"\)', renderer_js))
+    assert not (js_ids - html_ids)
+    for req_id in (
+        "takeoverBanner",
+        "btnAbortTakeover",
+        "hudHealthDot",
+        "telBrain",
+        "telLatency",
+    ):
+        assert req_id in html_ids
+
+    # 4. EventBus & UI contracts in renderer.js and styles.css
+    for token in (
+        '"message_end"',
+        '"takeover_start"',
+        '"takeover_end"',
+        '"takeover_aborted"',
+        '"voice_level"',
+        "msg-telemetry-badge",
+        "btnAbortTakeover",
+        "openSettingsModal({ runDiagnostics: true })",
+        'currentState === "listening" || currentState === "dictating"',
+    ):
+        assert token in renderer_js
+
+    for css_tok in (
+        ".health-dot.state-ready",
+        ".takeover-banner",
+        ".msg-telemetry-badge",
+    ):
+        assert css_tok in styles_css

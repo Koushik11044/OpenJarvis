@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import ctypes
+import inspect
 import io
 import math
 import threading
@@ -52,14 +54,27 @@ class ScopedFreefallGuard:
         enable_hooks: bool = True,
         on_takeover: Callable[[str], Any] | None = None,
         on_kill: Callable[[str], Any] | None = None,
+        on_event: Callable[[str, dict[str, Any]], Any] | None = None,
+        bus: Any | None = None,
+        action: str = "",
+        target: str = "",
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         self.killswitch = KillSwitch(window_s=window_s)
         self.mouse_tolerance_px = max(2, int(mouse_tolerance_px))
         self.enable_hooks = bool(enable_hooks)
         self._on_takeover = on_takeover
         self._on_kill = on_kill
+        self._on_event = on_event
+        self._bus = bus
+        self.action = str(action or "").strip()
+        self.target = str(target or "").strip()
+        self._loop = loop
         self.took_over = threading.Event()
         self.reason: str | None = None
+        self._abort_emitted = False
+        self._event_lock = threading.Lock()
+        self._pending_tasks: set[asyncio.Task[Any]] = set()
         self._anchor: tuple[int, int] | None = _current_cursor_xy()
         self._last_agent_xy: tuple[int, int] | None = None
         self._last_agent_ts: float = 0.0
@@ -68,6 +83,60 @@ class ScopedFreefallGuard:
             on_user_input=self._handle_user_input,
             on_kill=self._handle_kill,
         )
+
+    def _track_task(self, task: asyncio.Task[Any]) -> None:
+        self._pending_tasks.add(task)
+        task.add_done_callback(self._pending_tasks.discard)
+
+    def _schedule_awaitable(self, maybe_coro: Any) -> None:
+        if not inspect.isawaitable(maybe_coro):
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and running.is_running():
+            if inspect.iscoroutine(maybe_coro):
+                self._track_task(running.create_task(maybe_coro))
+            else:
+                asyncio.ensure_future(maybe_coro)
+            return
+        if (
+            self._loop is not None
+            and not self._loop.is_closed()
+            and self._loop.is_running()
+            and inspect.iscoroutine(maybe_coro)
+        ):
+            asyncio.run_coroutine_threadsafe(maybe_coro, self._loop)
+            return
+        if inspect.iscoroutine(maybe_coro):
+            maybe_coro.close()
+
+    async def aflush(self) -> None:
+        """Await any pending async event-emission tasks scheduled by this guard."""
+        if self._pending_tasks:
+            await asyncio.gather(*list(self._pending_tasks), return_exceptions=True)
+
+    def _emit_event(self, event_name: str, **payload: Any) -> None:
+        if self._on_event is not None:
+            try:
+                self._schedule_awaitable(self._on_event(event_name, dict(payload)))
+            except Exception:
+                pass
+        if self._bus is not None:
+            emit_fn = getattr(self._bus, "emit", None)
+            if callable(emit_fn):
+                try:
+                    self._schedule_awaitable(emit_fn(event_name, **payload))
+                except Exception:
+                    pass
+
+    def _emit_aborted_once(self, reason: str) -> None:
+        with self._event_lock:
+            if self._abort_emitted:
+                return
+            self._abort_emitted = True
+        self._emit_event("takeover_aborted", reason=reason)
 
     def note_agent_move(self, x: int, y: int) -> None:
         """Record an expected cursor coordinate placed by J.A.R.V.I.S. (SetCursorPos carries no dwExtraInfo)."""
@@ -79,6 +148,7 @@ class ScopedFreefallGuard:
     def _handle_kill(self) -> None:
         self.reason = self.killswitch.reason or "Esc pressed twice"
         self.took_over.set()
+        self._emit_aborted_once(self.reason)
         if self._on_kill is not None:
             try:
                 self._on_kill(self.reason)
@@ -111,6 +181,7 @@ class ScopedFreefallGuard:
                     return
         self.reason = "Paused — you took control"
         self.took_over.set()
+        self._emit_aborted_once(self.reason)
         if self._on_takeover is not None:
             try:
                 self._on_takeover(self.reason)
@@ -137,10 +208,17 @@ class ScopedFreefallGuard:
     def trigger_abort(self, reason: str = "Action stopped") -> None:
         self.reason = reason
         self.took_over.set()
+        self._emit_aborted_once(self.reason)
 
     def __enter__(self) -> ScopedFreefallGuard:
+        if self._loop is None:
+            try:
+                self._loop = asyncio.get_running_loop()
+            except RuntimeError:
+                pass
         if self.enable_hooks:
             self.monitor.start()
+        self._emit_event("takeover_start", action=self.action, target=self.target)
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -149,6 +227,7 @@ class ScopedFreefallGuard:
                 self.monitor.stop()
             except Exception:
                 pass
+        self._emit_event("takeover_end", action=self.action)
 
 
 class PixelPatchGuard:

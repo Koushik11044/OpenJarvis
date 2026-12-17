@@ -278,6 +278,19 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "delete_scheduled_automation",
         ),
     ),
+    # 9b2) Native Cron / Interval / One-Time Task Scheduler
+    (
+        re.compile(
+            r"\b(?:cron|interval|scheduled\s+tasks?|schedule\s+(?:a\s+|an\s+|my\s+)?(?:task|prompt|job|reminder)|(?:pause|resume)\s+(?:a\s+|the\s+|my\s+)?(?:scheduled\s+)?task|recurring\s+task|one[- ]time\s+task|every\s+(?:\d+\s+(?:seconds?|minutes?|hours?|days?)|minute|hour))\b",
+            re.I,
+        ),
+        (
+            "schedule_task",
+            "list_scheduled_tasks",
+            "pause_scheduled_task",
+            "resume_scheduled_task",
+        ),
+    ),
     # 9c) Calendar, Gmail & External Messaging Channels
     (
         re.compile(

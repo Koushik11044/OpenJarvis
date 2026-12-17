@@ -18,6 +18,8 @@ from openjarvis.core.events import Event, EventType
 from openjarvis.core.events import EventBus as CoreEventBus
 from openjarvis.engine.dual_gear import DualGearEngine
 from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+from openjarvis.scheduler.scheduler import TaskScheduler
+from openjarvis.scheduler.store import SchedulerStore
 from openjarvis.server.app import create_app
 from openjarvis.server.hud_bridge_routes import create_hud_bridge_router
 from openjarvis.tools.win32_pack import (
@@ -74,7 +76,11 @@ from openjarvis.win32_hands.ntfy_alerts import register_ntfy_alert_tools
 from openjarvis.win32_hands.open_interpreter import register_open_interpreter_tools
 from openjarvis.win32_hands.permissions import ToolRegistry
 from openjarvis.win32_hands.powertoys_os import register_powertoys_os_tools
-from openjarvis.win32_hands.proactive import ProactiveDaemon
+from openjarvis.win32_hands.proactive import (
+    OrchestratorSchedulerBridge,
+    ProactiveDaemon,
+    register_scheduler_tools,
+)
 from openjarvis.win32_hands.productivity import register_productivity_tools
 from openjarvis.win32_hands.remote_bridge import TelegramRemoteBridge
 from openjarvis.win32_hands.routines import register_routine_tools
@@ -139,6 +145,17 @@ def _resolve_oj_config_and_trace_db(
     else:
         trace_db = str(DATA_DIR / "openjarvis_traces.db")
     return oj_cfg, trace_db
+
+
+def _resolve_scheduler_db(custom_store: MemoryStore | None) -> str:
+    """Keep OpenJarvis SchedulerStore isolated under custom test stores."""
+    if custom_store is not None:
+        raw_path = str(getattr(custom_store, "db_path", ""))
+        if raw_path == ":memory:":
+            return ":memory:"
+        if raw_path:
+            return str(Path(raw_path).parent / "openjarvis_scheduler.db")
+    return str(DATA_DIR / "openjarvis_scheduler.db")
 
 
 def create_jarvis_app(
@@ -306,6 +323,24 @@ def create_jarvis_app(
         gate_getter=lambda: orchestrator.gate,
     )
 
+    scheduler_db_path = _resolve_scheduler_db(custom_store)
+    if scheduler_db_path != ":memory:":
+        Path(scheduler_db_path).parent.mkdir(parents=True, exist_ok=True)
+    scheduler_store = SchedulerStore(scheduler_db_path)
+    scheduler_bridge = OrchestratorSchedulerBridge(
+        orchestrator=orchestrator,
+        config=desktop_config,
+        bus=bus,
+        core_bus=core_bus,
+    )
+    task_scheduler = TaskScheduler(
+        scheduler_store,
+        system=scheduler_bridge,
+        poll_interval=max(1, int(getattr(oj_cfg.scheduler, "poll_interval", 60) or 60)),
+        bus=scheduler_bridge,
+    )
+    register_scheduler_tools(registry, task_scheduler)
+
     # Unify native OpenJarvis tools (~54 extras) + SKILL.md skills + 144 tools into OpenJarvis ToolRegistry
     register_openjarvis_extras_into_desktop(
         registry,
@@ -415,6 +450,8 @@ def create_jarvis_app(
     app.state.stt = stt
     app.state.brave = brave
     app.state.telegram_bridge = telegram_bridge
+    app.state.scheduler_store = scheduler_store
+    app.state.task_scheduler = task_scheduler
 
     app.include_router(create_hud_bridge_router())
 
@@ -431,6 +468,8 @@ def create_jarvis_app(
                 logger.debug("TraceStore startup skipped: %s", exc)
 
         loop = asyncio.get_running_loop()
+        scheduler_bridge.set_loop(loop)
+        task_scheduler.start()
 
         def _forward_core_event(event: Event) -> None:
             payload: dict[str, Any] = {"event": event.event_type.value}
@@ -513,6 +552,8 @@ def create_jarvis_app(
         window_tracker.stop()
         voice.stop()
         proactive.stop()
+        task_scheduler.stop()
+        scheduler_bridge.set_loop(None)
         await brave.close()
         mcp_manager.close_all()
         try:
@@ -557,6 +598,10 @@ def create_jarvis_app(
                 trace_store.close()
             except Exception:
                 pass
+        try:
+            scheduler_store.close()
+        except Exception:
+            pass
         if owns_store:
             try:
                 store.close()
