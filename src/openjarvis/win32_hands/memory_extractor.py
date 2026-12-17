@@ -5,20 +5,49 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 # Lightweight patterns catching durable user facts automatically without extra API calls
 _AUTO_FACT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("identity", re.compile(r"\b(?:my name is|call me)\s+([A-Za-z][A-Za-z0-9 _-]{1,40})", re.I)),
-    ("preference", re.compile(r"\bi\s+(?:always\s+)?(?:prefer|like|love|hate|dislike|use)\s+([^.!?\n]{4,100})", re.I)),
-    ("project", re.compile(r"\bi(?:'m|\s+am)\s+(?:currently\s+)?(?:working on|building|studying|preparing for|learning)\s+([^.!?\n]{4,100})", re.I)),
-    ("schedule", re.compile(r"\bmy\s+(?:exam|interview|deadline|presentation|flight)\s+is\s+([^.!?\n]{3,80})", re.I)),
-    ("location", re.compile(r"\bi\s+(?:live in|am based in|am from)\s+([A-Za-z][A-Za-z ,.-]{2,60})", re.I)),
+    (
+        "identity",
+        re.compile(r"\b(?:my name is|call me)\s+([A-Za-z][A-Za-z0-9 _-]{1,40})", re.I),
+    ),
+    (
+        "preference",
+        re.compile(
+            r"\bi\s+(?:always\s+)?(?:prefer|like|love|hate|dislike|use)\s+([^.!?\n]{4,100})",
+            re.I,
+        ),
+    ),
+    (
+        "project",
+        re.compile(
+            r"\bi(?:'m|\s+am)\s+(?:currently\s+)?(?:working on|building|studying|preparing for|learning)\s+([^.!?\n]{4,100})",
+            re.I,
+        ),
+    ),
+    (
+        "schedule",
+        re.compile(
+            r"\bmy\s+(?:exam|interview|deadline|presentation|flight)\s+is\s+([^.!?\n]{3,80})",
+            re.I,
+        ),
+    ),
+    (
+        "location",
+        re.compile(
+            r"\bi\s+(?:live in|am based in|am from)\s+([A-Za-z][A-Za-z ,.-]{2,60})",
+            re.I,
+        ),
+    ),
 ]
 
 
-def record_episodic_takeaway(user_text: str, tool_names_used: list[str], store: MemoryStore) -> None:
+def record_episodic_takeaway(
+    user_text: str, tool_names_used: list[str], store: MemoryStore
+) -> None:
     """Store a compact <110-char episodic breadcrumb for substantive project/study turns (0 API tokens)."""
     cleaned = re.sub(r"\s+", " ", user_text).strip()
     if len(cleaned) < 18:
@@ -32,7 +61,9 @@ def record_episodic_takeaway(user_text: str, tool_names_used: list[str], store: 
     }
     if interesting_tools.intersection(tool_names_used):
         summary = f"Recent session activity: {cleaned[:95]}"
-        store.save_memory(summary, category="episodic", source="session_distiller", sync_profile=False)
+        store.save_memory(
+            summary, category="episodic", source="session_distiller", sync_profile=False
+        )
 
 
 def extract_facts_heuristic(user_text: str, store: MemoryStore) -> list[str]:
@@ -60,10 +91,19 @@ def register_memory_tools(registry: ToolRegistry, store: MemoryStore) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "fact": {"type": "string", "description": "Clear, concise fact or preference to remember permanently."},
+                "fact": {
+                    "type": "string",
+                    "description": "Clear, concise fact or preference to remember permanently.",
+                },
                 "category": {
                     "type": "string",
-                    "enum": ["preference", "project", "identity", "schedule", "general"],
+                    "enum": [
+                        "preference",
+                        "project",
+                        "identity",
+                        "schedule",
+                        "general",
+                    ],
                     "description": "Category for organizing the memory.",
                 },
             },
@@ -73,7 +113,12 @@ def register_memory_tools(registry: ToolRegistry, store: MemoryStore) -> None:
     )
     def remember_fact(fact: str, category: str = "general") -> dict[str, Any]:
         mem_id = store.save_memory(fact, category=category, source="jarvis_tool")
-        return {"status": "saved", "memory_id": mem_id, "fact": fact, "category": category}
+        return {
+            "status": "saved",
+            "memory_id": mem_id,
+            "fact": fact,
+            "category": category,
+        }
 
     @registry.register(
         name="recall_memories",
@@ -81,8 +126,14 @@ def register_memory_tools(registry: ToolRegistry, store: MemoryStore) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Keywords or topic to search in memory."},
-                "limit": {"type": "integer", "description": "Maximum results (default 8)."},
+                "query": {
+                    "type": "string",
+                    "description": "Keywords or topic to search in memory.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum results (default 8).",
+                },
             },
             "required": ["query"],
         },
@@ -98,7 +149,10 @@ def register_memory_tools(registry: ToolRegistry, store: MemoryStore) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "memory_id": {"type": "integer", "description": "ID of the memory entry to remove."},
+                "memory_id": {
+                    "type": "integer",
+                    "description": "ID of the memory entry to remove.",
+                },
             },
             "required": ["memory_id"],
         },

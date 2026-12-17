@@ -1,4 +1,4 @@
-"""Groq Cloud inference engine with live model discovery & 400/404 dead-model failover."""
+"""Groq Cloud engine with live model discovery & 400/404 dead-model failover."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _strip_unsupported_groq_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _sanitize_groq_messages(messages: Sequence[Message]) -> List[Dict[str, Any]]:
-    """Serialize messages for Groq OpenAI-compat endpoint without non-standard fields."""
+    """Serialize messages for Groq without non-standard fields."""
     dicts = messages_to_dicts(messages)
     for d in dicts:
         d.pop("images", None)
@@ -90,7 +90,8 @@ class GroqEngine(_OpenAICompatibleEngine):
                 found = [
                     str(item.get("id") or "").strip()
                     for item in resp.json().get("data") or []
-                    if item.get("active", True) and _is_chat_groq_model(str(item.get("id") or ""))
+                    if item.get("active", True)
+                    and _is_chat_groq_model(str(item.get("id") or ""))
                 ]
                 ordered = [m for m in _DEFAULT_GROQ_MODELS if m in found] + [
                     m for m in found if m not in _DEFAULT_GROQ_MODELS
@@ -165,20 +166,25 @@ class GroqEngine(_OpenAICompatibleEngine):
                 resp = self._client.post(url, json=payload)
                 if resp.status_code == 413:
                     last_exc = EngineConnectionError(
-                        f"groq payload too large for '{candidate}' ({resp.status_code}); shift to long-context engine"
+                        f"groq payload too large for '{candidate}' "
+                        f"({resp.status_code}); shift to long-context engine"
                     )
                     break
                 if resp.status_code in (400, 404, 429):
                     body_low = resp.text.lower()
                     if resp.status_code == 429 or "tool_use_failed" in body_low:
                         last_exc = EngineConnectionError(
-                            f"groq model '{candidate}' rejected ({resp.status_code}): {resp.text[:240]}"
+                            f"groq model '{candidate}' rejected "
+                            f"({resp.status_code}): {resp.text[:240]}"
                         )
                         continue
                     last_exc = EngineConnectionError(
-                        f"groq model '{candidate}' rejected ({resp.status_code}): {resp.text[:240]}"
+                        f"groq model '{candidate}' rejected "
+                        f"({resp.status_code}): {resp.text[:240]}"
                     )
-                    if self._record_bad_model_status(candidate, resp.status_code, resp.text):
+                    if self._record_bad_model_status(
+                        candidate, resp.status_code, resp.text
+                    ):
                         continue
                     break
                 resp.raise_for_status()
@@ -220,7 +226,9 @@ class GroqEngine(_OpenAICompatibleEngine):
                     ]
                 return result
             except httpx.HTTPError as exc:
-                last_exc = EngineConnectionError(f"groq request failed for '{candidate}': {exc}")
+                last_exc = EngineConnectionError(
+                    f"groq request failed for '{candidate}': {exc}"
+                )
 
         raise last_exc or EngineConnectionError("Groq completion failed")
 

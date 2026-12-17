@@ -7,15 +7,20 @@ import importlib.util
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any, Callable
 
 from openjarvis.win32_hands.config import CUSTOM_SKILLS_DIR, DATA_DIR, ROOT_DIR
-from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolDef, ToolRegistry
+from openjarvis.win32_hands.permissions import (
+    PermissionGate,
+    PermissionTier,
+    ToolDef,
+    ToolRegistry,
+)
 
 logger = logging.getLogger("jarvis.interpreter")
 
@@ -29,7 +34,9 @@ _DESTRUCTIVE_RE = re.compile(
 _SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 
 
-def detect_script_mutation_reason(code: str, declared_mutating: bool = False) -> str | None:
+def detect_script_mutation_reason(
+    code: str, declared_mutating: bool = False
+) -> str | None:
     """Inspect Python AST and source text to escalate destructive/overwrite scripts to Tier-3 CONFIRM."""
     if declared_mutating:
         return "Declared file/system mutation"
@@ -169,7 +176,9 @@ def _run_python_code_sync(code: str, timeout_sec: int = 30) -> dict[str, Any]:
 
 def _bind_skill_module(py_path: Path, fn_name: str) -> Callable[..., Any] | None:
     try:
-        spec = importlib.util.spec_from_file_location(f"jarvis_custom_{py_path.stem}", str(py_path))
+        spec = importlib.util.spec_from_file_location(
+            f"jarvis_custom_{py_path.stem}", str(py_path)
+        )
         if not spec or not spec.loader:
             return None
         mod = importlib.util.module_from_spec(spec)
@@ -208,14 +217,17 @@ def load_custom_skills(registry: ToolRegistry, skills_dir: Path | None = None) -
                 ToolDef(
                     name=name,
                     description=f"[Custom Skill] {meta.get('description', name)}",
-                    parameters=meta.get("parameters") or {"type": "object", "properties": {}},
+                    parameters=meta.get("parameters")
+                    or {"type": "object", "properties": {}},
                     handler=fn,
                     tier=tier,
                 )
             )
             loaded += 1
         except Exception as exc:
-            logger.warning("Skipping invalid custom skill metadata %s: %s", meta_file.name, exc)
+            logger.warning(
+                "Skipping invalid custom skill metadata %s: %s", meta_file.name, exc
+            )
     return loaded
 
 
@@ -264,7 +276,9 @@ def register_open_interpreter_tools(
         tier=PermissionTier.AUTO_SAFE,
     )
     async def run_python_task(
-        code: str, goal: str = "Execute Python task", mutates_existing_files: bool = False
+        code: str,
+        goal: str = "Execute Python task",
+        mutates_existing_files: bool = False,
     ) -> dict[str, Any]:
         try:
             ast.parse(code)
@@ -288,7 +302,11 @@ def register_open_interpreter_tools(
             )
             verdict = await gate.execute(confirm_stub, {"goal": goal, "reason": reason})
             if not verdict.approved:
-                return {"ok": False, "denied": True, "message": f"User declined Python mutation: {goal}"}
+                return {
+                    "ok": False,
+                    "denied": True,
+                    "message": f"User declined Python mutation: {goal}",
+                }
 
         import asyncio
 
@@ -335,17 +353,32 @@ def register_open_interpreter_tools(
         if not raw_name.startswith("skill_") and registry.get(raw_name) is not None:
             raw_name = f"skill_{raw_name}"
         if not _SKILL_NAME_RE.match(raw_name):
-            return {"ok": False, "error": "skill_name must be lowercase snake_case (3-40 chars)."}
+            return {
+                "ok": False,
+                "error": "skill_name must be lowercase snake_case (3-40 chars).",
+            }
 
         try:
             tree = ast.parse(python_code)
         except SyntaxError as syn:
-            return {"ok": False, "error": f"SyntaxError at line {syn.lineno}: {syn.msg}"}
+            return {
+                "ok": False,
+                "error": f"SyntaxError at line {syn.lineno}: {syn.msg}",
+            }
 
         fn_names = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
-        entry = "run" if "run" in fn_names else (raw_name if raw_name in fn_names else (fn_names[0] if fn_names else ""))
+        entry = (
+            "run"
+            if "run" in fn_names
+            else (
+                raw_name if raw_name in fn_names else (fn_names[0] if fn_names else "")
+            )
+        )
         if not entry:
-            return {"ok": False, "error": "python_code must define a top-level `def run(...):` function."}
+            return {
+                "ok": False,
+                "error": "python_code must define a top-level `def run(...):` function.",
+            }
 
         mut_reason = detect_script_mutation_reason(python_code, False)
         tier_val = "confirm" if mut_reason else "auto_safe"
@@ -371,7 +404,10 @@ def register_open_interpreter_tools(
 
         fn = _bind_skill_module(py_path, entry)
         if not fn:
-            return {"ok": False, "error": "Saved file, but failed importing entrypoint function."}
+            return {
+                "ok": False,
+                "error": "Saved file, but failed importing entrypoint function.",
+            }
 
         registry.add(
             ToolDef(
@@ -379,10 +415,17 @@ def register_open_interpreter_tools(
                 description=f"[Custom Skill] {description.strip()}",
                 parameters=schema,
                 handler=fn,
-                tier=PermissionTier.CONFIRM if tier_val == "confirm" else PermissionTier.AUTO_SAFE,
+                tier=PermissionTier.CONFIRM
+                if tier_val == "confirm"
+                else PermissionTier.AUTO_SAFE,
             )
         )
-        return {"ok": True, "skill_name": raw_name, "tier": tier_val, "hot_loaded": True}
+        return {
+            "ok": True,
+            "skill_name": raw_name,
+            "tier": tier_val,
+            "hot_loaded": True,
+        }
 
     @registry.register(
         name="list_custom_skills",

@@ -3,23 +3,26 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import io
+from ctypes import wintypes
 from typing import Any
 
 import mss
-from PIL import Image, ImageGrab
 import pygetwindow as gw
+from PIL import Image, ImageGrab
 
-from openjarvis.win32_hands.config import DATA_DIR
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry, ToolResult
 from openjarvis.win32_hands.app_hands import (
     capture_window_pixels_sync,
     get_window_frame_bounds,
     record_capture_geometry,
     resolve_target_window_sync,
 )
-from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker, ensure_per_monitor_dpi_aware
+from openjarvis.win32_hands.config import DATA_DIR
+from openjarvis.win32_hands.desktop_agent import (
+    ExternalWindowTracker,
+    ensure_per_monitor_dpi_aware,
+)
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry, ToolResult
 
 
 def _find_active_monitor_bbox(sct: mss.base.MSSBase) -> dict[str, int]:
@@ -107,7 +110,9 @@ def register_vision_tools(
         img: Image.Image | None = None
 
         if target.strip():
-            resolved = resolve_target_window_sync(target, win_tracker, allow_launch=False)
+            resolved = resolve_target_window_sync(
+                target, win_tracker, allow_launch=False
+            )
             if resolved:
                 cap_hwnd = int(resolved["id"])
                 win_title = resolved.get("title") or resolved.get("app") or ""
@@ -133,9 +138,18 @@ def register_vision_tools(
                         and active.height > 120
                     ):
                         cap_hwnd = int(getattr(active, "_hWnd", 0) or 0)
-                        fb = get_window_frame_bounds(cap_hwnd) if cap_hwnd else [0, 0, 0, 0]
+                        fb = (
+                            get_window_frame_bounds(cap_hwnd)
+                            if cap_hwnd
+                            else [0, 0, 0, 0]
+                        )
                         if fb[2] > 10 and fb[3] > 10:
-                            bbox = {"left": fb[0], "top": fb[1], "width": fb[2], "height": fb[3]}
+                            bbox = {
+                                "left": fb[0],
+                                "top": fb[1],
+                                "width": fb[2],
+                                "height": fb[3],
+                            }
                         else:
                             bbox = {
                                 "left": int(active.left),
@@ -189,6 +203,17 @@ def register_vision_tools(
             "active_window_title": win_title,
             "dimensions": f"{img.width}x{img.height}",
             "saved_preview": str(latest_path),
-            **({"window_bounds": [bbox["left"], bbox["top"], bbox["width"], bbox["height"]]} if bbox else {}),
+            **(
+                {
+                    "window_bounds": [
+                        bbox["left"],
+                        bbox["top"],
+                        bbox["width"],
+                        bbox["height"],
+                    ]
+                }
+                if bbox
+                else {}
+            ),
         }
         return ToolResult(output=meta, image_bytes=png_bytes, image_mime="image/png")

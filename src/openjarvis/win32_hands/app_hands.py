@@ -4,23 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from ctypes import wintypes
 import io
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import time
+from ctypes import wintypes
+from pathlib import Path
 from typing import Any, Callable
 
 import mss
-from PIL import Image
 import psutil
+from PIL import Image
 
 from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolDef, ToolRegistry
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     _get_hwnd_title,
@@ -34,6 +33,12 @@ from openjarvis.win32_hands.desktop_agent import (
     send_key_chord,
     type_text_unicode,
     window_at_point_hwnd,
+)
+from openjarvis.win32_hands.permissions import (
+    PermissionGate,
+    PermissionTier,
+    ToolDef,
+    ToolRegistry,
 )
 
 logger = logging.getLogger("jarvis.app_hands")
@@ -67,8 +72,17 @@ CT_PANE = 50033
 CT_TABLE = 50036
 
 _CONTENT_CTS = {
-    CT_HYPERLINK, CT_TEXT, CT_GROUP, CT_BUTTON, CT_EDIT, CT_IMAGE,
-    CT_LIST, CT_CUSTOM, CT_TABLE, CT_COMBOBOX, CT_CHECKBOX,
+    CT_HYPERLINK,
+    CT_TEXT,
+    CT_GROUP,
+    CT_BUTTON,
+    CT_EDIT,
+    CT_IMAGE,
+    CT_LIST,
+    CT_CUSTOM,
+    CT_TABLE,
+    CT_COMBOBOX,
+    CT_CHECKBOX,
 }
 _FIELD_CTS = {CT_EDIT, CT_COMBOBOX, CT_DOCUMENT}
 _DROP_CTS = {CT_COMBOBOX, CT_SPLITBUTTON, CT_EDIT, CT_BUTTON}
@@ -83,8 +97,19 @@ _SHELL_CLASSES = {
     "XamlExplorerHostIslandWindow",
 }
 _BROWSER_EXES = {
-    "chrome", "msedge", "brave", "firefox", "opera", "vivaldi",
-    "chromium", "arc", "zen", "librewolf", "waterfox", "floorp", "thorium",
+    "chrome",
+    "msedge",
+    "brave",
+    "firefox",
+    "opera",
+    "vivaldi",
+    "chromium",
+    "arc",
+    "zen",
+    "librewolf",
+    "waterfox",
+    "floorp",
+    "thorium",
 }
 
 _RISKY_CLICK_RE = re.compile(
@@ -103,7 +128,9 @@ _JOINERS = {".", "/", ":", "@", "\\"}
 
 def fold_text(s: str) -> str:
     """Normalize UI labels/text for resilient matching (handles Unicode ellipsis and colons)."""
-    cleaned = (s or "").lower().replace("\u2026", "...").replace("*", "").replace(":", "")
+    cleaned = (
+        (s or "").lower().replace("\u2026", "...").replace("*", "").replace(":", "")
+    )
     return " ".join(cleaned.split())
 
 
@@ -127,12 +154,15 @@ def match_score(low_text: str, low_query: str) -> int:
         prev_ch = low_text[idx - 1] if idx > 0 else ""
         next_idx = idx + n
         next_ch = low_text[next_idx] if next_idx < len(low_text) else ""
-        before_ok = idx == 0 or not (prev_ch.isalnum() or prev_ch == "_" or prev_ch in _JOINERS)
-        after_ok = (
-            next_idx == len(low_text)
-            or (
-                not (next_ch.isalnum() or next_ch == "_")
-                and not (next_ch in _JOINERS and next_idx + 1 < len(low_text) and low_text[next_idx + 1].isalnum())
+        before_ok = idx == 0 or not (
+            prev_ch.isalnum() or prev_ch == "_" or prev_ch in _JOINERS
+        )
+        after_ok = next_idx == len(low_text) or (
+            not (next_ch.isalnum() or next_ch == "_")
+            and not (
+                next_ch in _JOINERS
+                and next_idx + 1 < len(low_text)
+                and low_text[next_idx + 1].isalnum()
             )
         )
         if before_ok and after_ok:
@@ -159,7 +189,12 @@ def record_capture_geometry(
 ) -> None:
     """Remember screenshot->window scale so `click_at` maps downscaled image pixels back accurately."""
     if cap_w > 0 and cap_h > 0 and src_bounds and len(src_bounds) == 4:
-        _LAST_CAPTURE_GEOM[int(hwnd or 0)] = (int(cap_w), int(cap_h), list(src_bounds), time.monotonic())
+        _LAST_CAPTURE_GEOM[int(hwnd or 0)] = (
+            int(cap_w),
+            int(cap_h),
+            list(src_bounds),
+            time.monotonic(),
+        )
 
 
 def resolve_click_coordinates(
@@ -196,9 +231,18 @@ def normalize_app_step(step: dict[str, Any]) -> dict[str, Any]:
     what = str(s.get("do") or "").strip().lower()
     if what == "click_text" and not s.get("text") and s.get("click_text"):
         s["text"] = s["click_text"]
-    if what in ("type", "fill", "set") and not s.get("text") and s.get("value") is not None:
+    if (
+        what in ("type", "fill", "set")
+        and not s.get("text")
+        and s.get("value") is not None
+    ):
         s["text"] = str(s["value"])
-    if what == "press_button" and s.get("key") and s.get("id") is None and not s.get("field"):
+    if (
+        what == "press_button"
+        and s.get("key")
+        and s.get("id") is None
+        and not s.get("field")
+    ):
         s["do"] = "key"
     return s
 
@@ -210,20 +254,34 @@ def should_abort_type_step(*, exe: str, verdict: str, foc_is_native: bool) -> bo
     stem = (exe or "").strip().lower()
     if stem.endswith(".exe"):
         stem = stem[:-4]
-    if stem in _BROWSER_EXES or stem in ("msedgewebview2", "electron", "code", "discord", "whatsapp"):
+    if stem in _BROWSER_EXES or stem in (
+        "msedgewebview2",
+        "electron",
+        "code",
+        "discord",
+        "whatsapp",
+    ):
         return False
     return bool(foc_is_native)
 
 
-def pick_nearest_after(anchor_rect: list[int], candidates: list[list[int]]) -> int | None:
+def pick_nearest_after(
+    anchor_rect: list[int], candidates: list[list[int]]
+) -> int | None:
     """Return index of candidate rect positioned just at/after `anchor_rect` (for `near` disambiguation)."""
     if not candidates:
         return None
     ax, ay = float(anchor_rect[0]), float(anchor_rect[1])
     below = [i for i, r in enumerate(candidates) if r and r[1] >= ay - 4.0]
     if below:
-        return min(below, key=lambda i: (candidates[i][1] - ay) + abs(candidates[i][0] - ax) * 0.2)
-    return min(range(len(candidates)), key=lambda i: abs(ay - (candidates[i][1] + candidates[i][3])))
+        return min(
+            below,
+            key=lambda i: (candidates[i][1] - ay) + abs(candidates[i][0] - ax) * 0.2,
+        )
+    return min(
+        range(len(candidates)),
+        key=lambda i: abs(ay - (candidates[i][1] + candidates[i][3])),
+    )
 
 
 def role_word(ct: int, *, editable: bool = False, password: bool = False) -> str | None:
@@ -290,10 +348,17 @@ def match_ocr_words_in_lines(
             for w in words:
                 w_raw = str(w.get("text") or "")
                 w_norm = re.sub(r"^[^\w]+|[^\w]+$", "", w_raw.lower())
-                if w_norm == target_tok or (len(target_tok) >= 3 and target_tok in w_raw.lower()):
-                    matched_rects.append([float(w["x"]), float(w["y"]), float(w["w"]), float(w["h"])])
+                if w_norm == target_tok or (
+                    len(target_tok) >= 3 and target_tok in w_raw.lower()
+                ):
+                    matched_rects.append(
+                        [float(w["x"]), float(w["y"]), float(w["w"]), float(w["h"])]
+                    )
         else:
-            norm_words = [re.sub(r"^[^\w]+|[^\w]+$", "", str(w.get("text") or "").lower()) for w in words]
+            norm_words = [
+                re.sub(r"^[^\w]+|[^\w]+$", "", str(w.get("text") or "").lower())
+                for w in words
+            ]
             span = len(q_tokens)
             for idx in range(0, max(0, len(words) - span + 1)):
                 if norm_words[idx : idx + span] == q_tokens:
@@ -327,6 +392,7 @@ def match_ocr_words_in_lines(
 # ---------------------------------------------------------------------------
 # Win32 Window Discovery, Launch, and PrintWindow Capture
 # ---------------------------------------------------------------------------
+
 
 def _get_window_class(hwnd: int) -> str:
     buf = ctypes.create_unicode_buffer(256)
@@ -419,7 +485,9 @@ def _app_matches(app_name: str, exe_stem: str, title: str, want: str) -> bool:
     return any(h and (h == w or w in h or (len(h) >= 3 and h in w)) for h in haystacks)
 
 
-def list_visible_windows_sync(*, include_minimized: bool = False) -> list[dict[str, Any]]:
+def list_visible_windows_sync(
+    *, include_minimized: bool = False
+) -> list[dict[str, Any]]:
     """Enumerate visible top-level desktop windows front-to-back (excluding JARVIS and Windows shell)."""
     ensure_per_monitor_dpi_aware()
     user32 = ctypes.windll.user32
@@ -464,7 +532,11 @@ def list_visible_windows_sync(*, include_minimized: bool = False) -> list[dict[s
             if exe.lower() in ("jarvis", "electron"):
                 if _is_jarvis_title(title) or "j.a.r.v.i.s" in title.lower():
                     return True
-            app_label = title if (exe.lower() == "applicationframehost" and title) else (exe or title or "App")
+            app_label = (
+                title
+                if (exe.lower() == "applicationframehost" and title)
+                else (exe or title or "App")
+            )
             results.append(
                 {
                     "id": int(hwnd),
@@ -474,7 +546,10 @@ def list_visible_windows_sync(*, include_minimized: bool = False) -> list[dict[s
                     "title": title,
                     "bounds": bounds,
                     "minimized": bool(user32.IsIconic(hwnd)),
-                    "front_app": bool(hwnd == fg_hwnd or (fg_pid_val.value and real_pid == int(fg_pid_val.value))),
+                    "front_app": bool(
+                        hwnd == fg_hwnd
+                        or (fg_pid_val.value and real_pid == int(fg_pid_val.value))
+                    ),
                 }
             )
         except Exception:
@@ -488,7 +563,9 @@ def list_visible_windows_sync(*, include_minimized: bool = False) -> list[dict[s
 def _pick_main_window(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not candidates:
         return None
-    max_area = max((max(1, w["bounds"][2] * w["bounds"][3]) for w in candidates), default=1)
+    max_area = max(
+        (max(1, w["bounds"][2] * w["bounds"][3]) for w in candidates), default=1
+    )
     for w in candidates:
         area = w["bounds"][2] * w["bounds"][3]
         if w["title"] or area >= max_area * 0.05:
@@ -502,7 +579,11 @@ def launch_app_by_name_sync(app_name: str) -> bool:
     if not clean or any(ch in clean for ch in ("/", "\\", "..")):
         return False
 
-    from openjarvis.win32_hands.windows_os import _BLOCKED_CLI_TOOLS, _KNOWN_APPS, _find_start_menu_shortcut
+    from openjarvis.win32_hands.windows_os import (
+        _BLOCKED_CLI_TOOLS,
+        _KNOWN_APPS,
+        _find_start_menu_shortcut,
+    )
 
     low = clean.lower()
     if low in _BLOCKED_CLI_TOOLS:
@@ -581,7 +662,10 @@ def resolve_target_window_sync(
                     if w["minimized"]:
                         force_focus_hwnd(wid)
                         time.sleep(0.25)
-                        w = next((x for x in list_visible_windows_sync() if x["id"] == wid), w)
+                        w = next(
+                            (x for x in list_visible_windows_sync() if x["id"] == wid),
+                            w,
+                        )
                     return w
         except Exception:
             return None
@@ -594,7 +678,11 @@ def resolve_target_window_sync(
 
     # Check minimized windows & restore
     all_wins = list_visible_windows_sync(include_minimized=True)
-    min_matched = [w for w in all_wins if w["minimized"] and _app_matches(w["app"], w["exe"], w["title"], app_q)]
+    min_matched = [
+        w
+        for w in all_wins
+        if w["minimized"] and _app_matches(w["app"], w["exe"], w["title"], app_q)
+    ]
     if min_matched:
         chosen = min_matched[0]
         force_focus_hwnd(chosen["id"])
@@ -606,7 +694,11 @@ def resolve_target_window_sync(
         deadline = time.monotonic() + 5.5
         while time.monotonic() < deadline:
             time.sleep(0.25)
-            cur = [w for w in list_visible_windows_sync() if _app_matches(w["app"], w["exe"], w["title"], app_q)]
+            cur = [
+                w
+                for w in list_visible_windows_sync()
+                if _app_matches(w["app"], w["exe"], w["title"], app_q)
+            ]
             if cur:
                 time.sleep(0.25)
                 return _pick_main_window(cur)
@@ -679,15 +771,21 @@ def capture_window_pixels_sync(hwnd: int) -> tuple[Image.Image, list[int]] | Non
             biCompression=0,
         )
         bits = ctypes.c_void_p()
-        bmp = gdi32.CreateDIBSection(mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        bmp = gdi32.CreateDIBSection(
+            mem_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0
+        )
         if bmp:
             old = gdi32.SelectObject(mem_dc, bmp)
             try:
-                ok = bool(user32.PrintWindow(int(hwnd), mem_dc, 2))  # PW_RENDERFULLCONTENT
+                ok = bool(
+                    user32.PrintWindow(int(hwnd), mem_dc, 2)
+                )  # PW_RENDERFULLCONTENT
                 if ok and bits.value:
                     buf_size = full_w * full_h * 4
                     raw = (ctypes.c_ubyte * buf_size).from_address(bits.value)
-                    img = Image.frombuffer("RGBA", (full_w, full_h), bytes(raw), "raw", "BGRA", 0, 1).convert("RGB")
+                    img = Image.frombuffer(
+                        "RGBA", (full_w, full_h), bytes(raw), "raw", "BGRA", 0, 1
+                    ).convert("RGB")
                     cx0 = max(0, bounds[0] - wr.left)
                     cy0 = max(0, bounds[1] - wr.top)
                     cx1 = min(full_w, cx0 + max(1, bounds[2]))
@@ -709,7 +807,14 @@ def capture_window_pixels_sync(hwnd: int) -> tuple[Image.Image, list[int]] | Non
 
     if bounds[2] > 20 and bounds[3] > 20:
         with mss.MSS() as sct:
-            raw = sct.grab({"left": bounds[0], "top": bounds[1], "width": bounds[2], "height": bounds[3]})
+            raw = sct.grab(
+                {
+                    "left": bounds[0],
+                    "top": bounds[1],
+                    "width": bounds[2],
+                    "height": bounds[3],
+                }
+            )
             img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
             return img, bounds
     return None
@@ -728,7 +833,10 @@ async def extract_ocr_lines_with_words(img: Image.Image) -> list[dict[str, Any]]
     if max(work_img.width, work_img.height) > max_dim:
         scale_back = max(work_img.width, work_img.height) / float(max_dim)
         work_img = work_img.resize(
-            (max(1, int(work_img.width / scale_back)), max(1, int(work_img.height / scale_back))),
+            (
+                max(1, int(work_img.width / scale_back)),
+                max(1, int(work_img.height / scale_back)),
+            ),
             Image.Resampling.BILINEAR,
         )
 
@@ -746,7 +854,10 @@ async def extract_ocr_lines_with_words(img: Image.Image) -> list[dict[str, Any]]
 
     decoder = await BitmapDecoder.create_async(stream)
     bitmap = await decoder.get_software_bitmap_async()
-    engine = OcrEngine.try_create_from_user_profile_languages() or OcrEngine.try_create_from_language(Language("en-US"))
+    engine = (
+        OcrEngine.try_create_from_user_profile_languages()
+        or OcrEngine.try_create_from_language(Language("en-US"))
+    )
     if engine is None:
         return []
 
@@ -805,7 +916,9 @@ def _extract_ocr_fallback_for_window_sync(
             continue
         texts.append(txt[:160])
         b = ln.get("bounds")
-        if (not isinstance(b, (list, tuple)) or len(b) != 4 or list(b) == [0, 0, 0, 0]) and ln.get("words"):
+        if (
+            not isinstance(b, (list, tuple)) or len(b) != 4 or list(b) == [0, 0, 0, 0]
+        ) and ln.get("words"):
             words = [w for w in ln["words"] if isinstance(w, dict)]
             if words:
                 x0 = min(int(w.get("x", 0)) for w in words)
@@ -874,6 +987,7 @@ def ocr_find_in_target_sync(
 # Deep Cached UIAutomation Tree & Multi-Step Physical/UIA Operator
 # ---------------------------------------------------------------------------
 
+
 def _rect_intersects(a: list[int], b: list[int]) -> bool:
     x0 = max(a[0], b[0])
     y0 = max(a[1], b[1])
@@ -892,7 +1006,12 @@ def _rect_intersection_area(a: list[int], b: list[int]) -> int:
 
 def _node_rect(raw_rect: Any) -> list[int] | None:
     try:
-        left, top, right, bottom = int(raw_rect.left), int(raw_rect.top), int(raw_rect.right), int(raw_rect.bottom)
+        left, top, right, bottom = (
+            int(raw_rect.left),
+            int(raw_rect.top),
+            int(raw_rect.right),
+            int(raw_rect.bottom),
+        )
         if right <= left or bottom <= top:
             return None
         return [left, top, right - left, bottom - top]
@@ -1016,17 +1135,43 @@ def _read_uia_tree_nodes_sync(
                 focused = bool(el.CurrentHasKeyboardFocus)
                 focusable = bool(el.CurrentIsKeyboardFocusable)
                 password = bool(el.CurrentIsPassword)
-                val_avail = bool(el.GetCurrentPropertyValue(uia_mod.UIA_IsValuePatternAvailablePropertyId))
-                val_ro = bool(el.GetCurrentPropertyValue(uia_mod.UIA_ValueIsReadOnlyPropertyId))
+                val_avail = bool(
+                    el.GetCurrentPropertyValue(
+                        uia_mod.UIA_IsValuePatternAvailablePropertyId
+                    )
+                )
+                val_ro = bool(
+                    el.GetCurrentPropertyValue(uia_mod.UIA_ValueIsReadOnlyPropertyId)
+                )
                 val_str = ""
                 if val_avail and not password:
                     v = el.GetCurrentPropertyValue(uia_mod.UIA_ValueValuePropertyId)
                     val_str = str(v or "")
-                invoke = bool(el.GetCurrentPropertyValue(uia_mod.UIA_IsInvokePatternAvailablePropertyId))
-                toggle = bool(el.GetCurrentPropertyValue(uia_mod.UIA_IsTogglePatternAvailablePropertyId))
-                select = bool(el.GetCurrentPropertyValue(uia_mod.UIA_IsSelectionItemPatternAvailablePropertyId))
-                expand = bool(el.GetCurrentPropertyValue(uia_mod.UIA_IsExpandCollapsePatternAvailablePropertyId))
-                text_pat = bool(el.GetCurrentPropertyValue(uia_mod.UIA_IsTextPatternAvailablePropertyId))
+                invoke = bool(
+                    el.GetCurrentPropertyValue(
+                        uia_mod.UIA_IsInvokePatternAvailablePropertyId
+                    )
+                )
+                toggle = bool(
+                    el.GetCurrentPropertyValue(
+                        uia_mod.UIA_IsTogglePatternAvailablePropertyId
+                    )
+                )
+                select = bool(
+                    el.GetCurrentPropertyValue(
+                        uia_mod.UIA_IsSelectionItemPatternAvailablePropertyId
+                    )
+                )
+                expand = bool(
+                    el.GetCurrentPropertyValue(
+                        uia_mod.UIA_IsExpandCollapsePatternAvailablePropertyId
+                    )
+                )
+                text_pat = bool(
+                    el.GetCurrentPropertyValue(
+                        uia_mod.UIA_IsTextPatternAvailablePropertyId
+                    )
+                )
             except Exception:
                 continue
 
@@ -1080,7 +1225,11 @@ def _read_uia_tree_nodes_sync(
 
     for i, n in enumerate(nodes):
         web_root = n["ct"] == CT_DOCUMENT and has_content[i]
-        text_area = n["ct"] == CT_DOCUMENT and not web_root and (n["editable"] or (n["text_pat"] and n["focusable"]))
+        text_area = (
+            n["ct"] == CT_DOCUMENT
+            and not web_root
+            and (n["editable"] or (n["text_pat"] and n["focusable"]))
+        )
         p = n["parent"]
         web = bool(p is not None and (nodes[p]["web"] or nodes[p]["web_root"]))
         n["web_root"] = web_root
@@ -1091,7 +1240,11 @@ def _read_uia_tree_nodes_sync(
 
 
 def _is_field_node(n: dict[str, Any]) -> bool:
-    return n["ct"] == CT_EDIT or (n["ct"] == CT_COMBOBOX and n["editable"]) or n["text_area"]
+    return (
+        n["ct"] == CT_EDIT
+        or (n["ct"] == CT_COMBOBOX and n["editable"])
+        or n["text_area"]
+    )
 
 
 def _node_role(n: dict[str, Any]) -> str | None:
@@ -1226,7 +1379,12 @@ def _scan_text_from_nodes(
 
 
 def _find_text_nodes(
-    nodes: list[dict[str, Any]], view_rect: list[int], query: str, *, include_hidden: bool = True, limit: int = 8
+    nodes: list[dict[str, Any]],
+    view_rect: list[int],
+    query: str,
+    *,
+    include_hidden: bool = True,
+    limit: int = 8,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     q = (query or "").strip().lower().replace("\u2026", "...")
     if not q:
@@ -1300,16 +1458,26 @@ def read_window_sync(
     comtypes.CoInitialize()
     try:
         uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
-        uia = comtypes.client.CreateObject(uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation)
+        uia = comtypes.client.CreateObject(
+            uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation
+        )
         root, nodes = _safe_uia_nodes_for_hwnd(uia, uia_mod, int(win["id"]))
-        walked = _walk_controls_from_nodes(nodes, win["bounds"], limit=220) if nodes else []
+        walked = (
+            _walk_controls_from_nodes(nodes, win["bounds"], limit=220) if nodes else []
+        )
         controls = [info for _, info in walked]
         if controls_only:
             if not root:
-                return {"ok": False, "window": win, "error": "Could not attach UIAutomation to window."}
+                return {
+                    "ok": False,
+                    "window": win,
+                    "error": "Could not attach UIAutomation to window.",
+                }
             return {"ok": True, "window": win, "controls": controls}
 
-        texts, elsewhere = _scan_text_from_nodes(nodes, win["bounds"]) if nodes else ([], [])
+        texts, elsewhere = (
+            _scan_text_from_nodes(nodes, win["bounds"]) if nodes else ([], [])
+        )
         ocr_controls: list[dict[str, Any]] = []
         note = ""
         is_browser = str(win.get("exe") or "").lower() in _BROWSER_EXES
@@ -1329,7 +1497,11 @@ def read_window_sync(
                 note = "This app exposes no UI controls. Use `capture_screen` or `act_in_app` (`click_text` uses OCR, or `click_at` coordinates)."
 
         if not root and not texts and not ocr_controls:
-            return {"ok": False, "window": win, "error": "Could not attach UIAutomation to window."}
+            return {
+                "ok": False,
+                "window": win,
+                "error": "Could not attach UIAutomation to window.",
+            }
 
         res_payload: dict[str, Any] = {
             "ok": True,
@@ -1351,6 +1523,7 @@ def read_window_sync(
 # ---------------------------------------------------------------------------
 # UIA Element Manipulation Helpers
 # ---------------------------------------------------------------------------
+
 
 def _uia_press(el: Any, uia_mod: Any) -> bool:
     for pid, iface_name in (
@@ -1418,7 +1591,9 @@ def _uia_read_value(el: Any, uia_mod: Any) -> str | None:
     try:
         pat = el.GetCurrentPattern(10002)
         if pat:
-            return str(pat.QueryInterface(uia_mod.IUIAutomationValuePattern).CurrentValue or "")
+            return str(
+                pat.QueryInterface(uia_mod.IUIAutomationValuePattern).CurrentValue or ""
+            )
     except Exception:
         pass
     try:
@@ -1563,9 +1738,13 @@ def _act_in_app_sync(
     comtypes.CoInitialize()
     try:
         uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
-        uia = comtypes.client.CreateObject(uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation)
+        uia = comtypes.client.CreateObject(
+            uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation
+        )
 
-        def _refresh_tree() -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]]:
+        def _refresh_tree() -> tuple[
+            list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]
+        ]:
             _, nlist = _safe_uia_nodes_for_hwnd(uia, uia_mod, int(win["id"]))
             if not nlist:
                 return [], []
@@ -1584,14 +1763,22 @@ def _act_in_app_sync(
             near: str = "",
         ) -> tuple[dict[str, Any], dict[str, Any]] | None:
             if near:
-                anchors = _find_text_nodes(nodes, win["bounds"], near, include_hidden=True, limit=4)
+                anchors = _find_text_nodes(
+                    nodes, win["bounds"], near, include_hidden=True, limit=4
+                )
                 if anchors and anchors[0][0]["bounds"]:
                     anchor_r = anchors[0][0]["bounds"]
                     nq = fold_text(name)
                     cands = [
-                        (nd, inf) for nd, inf in walked
-                        if nd["ct"] in allowed_cts and nd["bounds"]
-                        and (not nq or nq in fold_text(inf["label"]) or nq in fold_text(nd["help"]))
+                        (nd, inf)
+                        for nd, inf in walked
+                        if nd["ct"] in allowed_cts
+                        and nd["bounds"]
+                        and (
+                            not nq
+                            or nq in fold_text(inf["label"])
+                            or nq in fold_text(nd["help"])
+                        )
                     ]
                     idx = pick_nearest_after(anchor_r, [c[0]["bounds"] for c in cands])
                     if idx is not None:
@@ -1621,13 +1808,25 @@ def _act_in_app_sync(
                     fold_text(nd["name"]),
                     fold_text(nd["aid"]),
                 ]
-                if any(nm and (q in nm or nm.startswith(q) or (len(nm) >= 4 and q.startswith(nm))) for nm in names):
+                if any(
+                    nm
+                    and (
+                        q in nm
+                        or nm.startswith(q)
+                        or (len(nm) >= 4 and q.startswith(nm))
+                    )
+                    for nm in names
+                ):
                     return nd, inf
 
             # Nearby visible static text label fallback (row right or stacked below)
-            text_hits = _find_text_nodes(nodes, win["bounds"], name, include_hidden=True, limit=6)
+            text_hits = _find_text_nodes(
+                nodes, win["bounds"], name, include_hidden=True, limit=6
+            )
             for tnd, tinfo in text_hits:
-                if tinfo["match"] == "partial" and len(tinfo["text"]) > max(40, len(name) * 3):
+                if tinfo["match"] == "partial" and len(tinfo["text"]) > max(
+                    40, len(name) * 3
+                ):
                     continue
                 lr = tnd["bounds"]
                 if not lr:
@@ -1636,17 +1835,29 @@ def _act_in_app_sync(
                 l_mid_x = lr[0] + lr[2] / 2.0
                 l_max_x = lr[0] + lr[2]
                 l_max_y = lr[1] + lr[3]
-                best_row: tuple[float, tuple[dict[str, Any], dict[str, Any]]] | None = None
-                best_under: tuple[float, tuple[dict[str, Any], dict[str, Any]]] | None = None
+                best_row: tuple[float, tuple[dict[str, Any], dict[str, Any]]] | None = (
+                    None
+                )
+                best_under: (
+                    tuple[float, tuple[dict[str, Any], dict[str, Any]]] | None
+                ) = None
                 for nd, inf in vis_first:
                     fb = nd["bounds"]
                     if not fb:
                         continue
-                    if fb[0] >= l_mid_x and fb[1] <= l_mid_y <= fb[1] + fb[3] and fb[0] - l_max_x < 520:
+                    if (
+                        fb[0] >= l_mid_x
+                        and fb[1] <= l_mid_y <= fb[1] + fb[3]
+                        and fb[0] - l_max_x < 520
+                    ):
                         d = fb[0] - l_max_x
                         if best_row is None or d < best_row[0]:
                             best_row = (float(d), (nd, inf))
-                    elif fb[1] >= lr[1] + 2 and fb[1] - l_max_y <= 70 and abs(fb[0] - lr[0]) <= 70:
+                    elif (
+                        fb[1] >= lr[1] + 2
+                        and fb[1] - l_max_y <= 70
+                        and abs(fb[0] - lr[0]) <= 70
+                    ):
                         d = fb[1] - l_max_y
                         if best_under is None or d < best_under[0]:
                             best_under = (float(d), (nd, inf))
@@ -1663,7 +1874,9 @@ def _act_in_app_sync(
                 _uia_scroll_into_view(el, uia_mod)
                 time.sleep(0.25)
                 b = _uia_live_rect(el) or b
-            _emit_step_ink_sync(bus, loop, bounds=b, label=f"Typing in {nd['name'] or 'field'}")
+            _emit_step_ink_sync(
+                bus, loop, bounds=b, label=f"Typing in {nd['name'] or 'field'}"
+            )
             try:
                 el.SetFocus()
             except Exception:
@@ -1683,11 +1896,21 @@ def _act_in_app_sync(
             time.sleep(0.08)
             foc = _uia_focused(uia, uia_mod)
             here = bool(nd.get("focused")) or bool(
-                foc and (_uia_same(uia, foc[0], el) or (b and _uia_live_rect(foc[0]) and _rect_intersects(b, _uia_live_rect(foc[0]) or [])))
+                foc
+                and (
+                    _uia_same(uia, foc[0], el)
+                    or (
+                        b
+                        and _uia_live_rect(foc[0])
+                        and _rect_intersects(b, _uia_live_rect(foc[0]) or [])
+                    )
+                )
             )
             if not here and b:
                 # Try one more direct focus click
-                physical_click_at(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0, button="left", smooth=False)
+                physical_click_at(
+                    b[0] + b[2] / 2.0, b[1] + b[3] / 2.0, button="left", smooth=False
+                )
                 time.sleep(0.08)
             send_key_chord("ctrl+a")
             time.sleep(0.03)
@@ -1711,7 +1934,9 @@ def _act_in_app_sync(
                 if b_fast and b_fast[2] > 80 and b_fast[3] > 60:
                     win["bounds"] = b_fast
             else:
-                cur_w = resolve_target_window_sync(f"window:{win['id']}", tracker, allow_launch=False)
+                cur_w = resolve_target_window_sync(
+                    f"window:{win['id']}", tracker, allow_launch=False
+                )
                 if cur_w:
                     win = cur_w
 
@@ -1720,9 +1945,19 @@ def _act_in_app_sync(
             if what != "wait" and fg_now and fg_now == int(win["id"]):
                 b_fg = check_hands_off_hwnd(fg_now)
                 if b_fg:
-                    return {"ok": False, "hands_off_blocked": True, "done": done_log, "error": f"Blocked for safety: '{b_fg}'."}
+                    return {
+                        "ok": False,
+                        "hands_off_blocked": True,
+                        "done": done_log,
+                        "error": f"Blocked for safety: '{b_fg}'.",
+                    }
 
-            if what != "click_at" and what != "key" and what != "type" and what != "wait":
+            if (
+                what != "click_at"
+                and what != "key"
+                and what != "type"
+                and what != "wait"
+            ):
                 clicked_spot = False
 
             if what in ("click", "press_button", "focus", "set"):
@@ -1731,13 +1966,26 @@ def _act_in_app_sync(
                 if isinstance(cid, int) and 1 <= cid <= len(walked):
                     target_pair = walked[cid - 1]
                 elif s.get("field"):
-                    target_pair = _find_field_in_walked(nodes, walked, str(s["field"]), _FIELD_CTS if what == "set" else set(range(50000, 50040)))
+                    target_pair = _find_field_in_walked(
+                        nodes,
+                        walked,
+                        str(s["field"]),
+                        _FIELD_CTS if what == "set" else set(range(50000, 50040)),
+                    )
                 if not target_pair:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: control id {cid or s.get('field')} not found. Call `read_window` again."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: control id {cid or s.get('field')} not found. Call `read_window` again.",
+                    }
                 nd, info = target_pair
                 label = info["label"] or info["role"]
                 b = _uia_live_rect(nd["el"]) or nd["bounds"]
-                if what in ("click", "press_button") and is_risky_action_label(label) and s.get("confirmed") is not True:
+                if (
+                    what in ("click", "press_button")
+                    and is_risky_action_label(label)
+                    and s.get("confirmed") is not True
+                ):
                     return {
                         "ok": False,
                         "requires_confirm": True,
@@ -1750,7 +1998,11 @@ def _act_in_app_sync(
                     txt = str(s.get("text") or "")
                     ok_set, _ = _type_into_element(nd, txt)
                     if not ok_set:
-                        return {"ok": False, "done": done_log, "error": f"Step {n_num}: could not type into '{label}'."}
+                        return {
+                            "ok": False,
+                            "done": done_log,
+                            "error": f"Step {n_num}: could not type into '{label}'.",
+                        }
                     done_log.append(f"set {label}")
                 elif what == "focus" or _is_field_node(nd):
                     _emit_step_ink_sync(bus, loop, bounds=b, label=f"Focusing {label}")
@@ -1760,16 +2012,30 @@ def _act_in_app_sync(
                         pass
                     if b:
                         _bring_target_front()
-                        physical_click_at(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0, button="left", smooth=True)
+                        physical_click_at(
+                            b[0] + b[2] / 2.0,
+                            b[1] + b[3] / 2.0,
+                            button="left",
+                            smooth=True,
+                        )
                     done_log.append(f"focused {label}")
                 else:
                     _emit_step_ink_sync(bus, loop, bounds=b, label=f"Clicking {label}")
                     _uia_scroll_into_view(nd["el"], uia_mod)
                     if not _uia_press(nd["el"], uia_mod):
                         if not b:
-                            return {"ok": False, "done": done_log, "error": f"Step {n_num}: could not click '{label}'."}
+                            return {
+                                "ok": False,
+                                "done": done_log,
+                                "error": f"Step {n_num}: could not click '{label}'.",
+                            }
                         _bring_target_front()
-                        physical_click_at(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0, button="left", smooth=True)
+                        physical_click_at(
+                            b[0] + b[2] / 2.0,
+                            b[1] + b[3] / 2.0,
+                            button="left",
+                            smooth=True,
+                        )
                     done_log.append(f"clicked {label}")
                 time.sleep(0.14)
                 if what in ("click", "press_button"):
@@ -1779,7 +2045,11 @@ def _act_in_app_sync(
                 q_txt = str(s.get("text") or "").strip()
                 near_txt = str(s.get("near") or "").strip()
                 if not q_txt:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: `click_text` needs `text`."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: `click_text` needs `text`.",
+                    }
                 if is_risky_action_label(q_txt) and s.get("confirmed") is not True:
                     return {
                         "ok": False,
@@ -1797,7 +2067,11 @@ def _act_in_app_sync(
                 # 1) Checkbox/radio exact match
                 qf = fold_text(q_txt)
                 for nd, inf in walked:
-                    if nd["ct"] in (CT_CHECKBOX, CT_RADIO) and fold_text(inf["label"]) == qf and not inf.get("offscreen"):
+                    if (
+                        nd["ct"] in (CT_CHECKBOX, CT_RADIO)
+                        and fold_text(inf["label"]) == qf
+                        and not inf.get("offscreen")
+                    ):
                         hit_el = nd["el"]
                         hit_bounds = nd["bounds"]
                         hit_label = inf["label"]
@@ -1805,47 +2079,82 @@ def _act_in_app_sync(
 
                 # 2) UIA find_text (with optional `near` disambiguation)
                 if hit_el is None and near_txt:
-                    anchors = _find_text_nodes(nodes, win["bounds"], near_txt, include_hidden=True, limit=4)
+                    anchors = _find_text_nodes(
+                        nodes, win["bounds"], near_txt, include_hidden=True, limit=4
+                    )
                     if anchors and anchors[0][0]["bounds"]:
-                        cands = _find_text_nodes(nodes, win["bounds"], q_txt, include_hidden=True, limit=60)
+                        cands = _find_text_nodes(
+                            nodes, win["bounds"], q_txt, include_hidden=True, limit=60
+                        )
                         cands = [c for c in cands if c[1]["match"] != "partial"]
                         if cands:
-                            idx = pick_nearest_after(anchors[0][0]["bounds"], [c[0]["bounds"] for c in cands])
+                            idx = pick_nearest_after(
+                                anchors[0][0]["bounds"], [c[0]["bounds"] for c in cands]
+                            )
                             if idx is not None:
                                 hit_el = cands[idx][0]["el"]
                                 hit_bounds = cands[idx][0]["bounds"]
                                 hit_label = cands[idx][1]["text"]
                 elif hit_el is None:
-                    cands = _find_text_nodes(nodes, win["bounds"], q_txt, include_hidden=False, limit=8)
-                    vis_hit = next((c for c in cands if c[1]["match"] != "partial"), None)
+                    cands = _find_text_nodes(
+                        nodes, win["bounds"], q_txt, include_hidden=False, limit=8
+                    )
+                    vis_hit = next(
+                        (c for c in cands if c[1]["match"] != "partial"), None
+                    )
                     if vis_hit is None:
-                        off_hits = _find_text_nodes(nodes, win["bounds"], q_txt, include_hidden=True, limit=8)
-                        off_hit = next((c for c in off_hits if c[1]["match"] != "partial"), None)
+                        off_hits = _find_text_nodes(
+                            nodes, win["bounds"], q_txt, include_hidden=True, limit=8
+                        )
+                        off_hit = next(
+                            (c for c in off_hits if c[1]["match"] != "partial"), None
+                        )
                         if off_hit and _uia_scroll_into_view(off_hit[0]["el"], uia_mod):
                             time.sleep(0.28)
                             nodes, walked = _refresh_tree()
-                            cands = _find_text_nodes(nodes, win["bounds"], q_txt, include_hidden=False, limit=8)
-                            vis_hit = next((c for c in cands if c[1]["match"] != "partial"), None)
+                            cands = _find_text_nodes(
+                                nodes,
+                                win["bounds"],
+                                q_txt,
+                                include_hidden=False,
+                                limit=8,
+                            )
+                            vis_hit = next(
+                                (c for c in cands if c[1]["match"] != "partial"), None
+                            )
                     if vis_hit:
                         hit_el = vis_hit[0]["el"]
                         hit_bounds = vis_hit[0]["bounds"]
                         hit_label = vis_hit[1]["text"]
 
                 if hit_el is not None:
-                    _emit_step_ink_sync(bus, loop, bounds=hit_bounds, label=f"Clicking {hit_label}")
+                    _emit_step_ink_sync(
+                        bus, loop, bounds=hit_bounds, label=f"Clicking {hit_label}"
+                    )
                     pressed = _uia_press(hit_el, uia_mod)
                     if not pressed:
                         b = _uia_live_rect(hit_el) or hit_bounds
                         if not b:
-                            return {"ok": False, "done": done_log, "error": f"Step {n_num}: found '{q_txt}' but has no clickable bounds."}
+                            return {
+                                "ok": False,
+                                "done": done_log,
+                                "error": f"Step {n_num}: found '{q_txt}' but has no clickable bounds.",
+                            }
                         _bring_target_front()
-                        physical_click_at(b[0] + b[2] / 2.0, b[1] + b[3] / 2.0, button="left", smooth=True)
-                    done_log.append(f"clicked \"{hit_label}\"")
+                        physical_click_at(
+                            b[0] + b[2] / 2.0,
+                            b[1] + b[3] / 2.0,
+                            button="left",
+                            smooth=True,
+                        )
+                    done_log.append(f'clicked "{hit_label}"')
                     time.sleep(0.16)
                     nodes, walked = _refresh_tree()
                 else:
                     # 3) Fallback to Windows.Media.Ocr pixel match + physical click
-                    ocr_hits = ocr_find_in_target_sync(q_txt, hwnd=int(win["id"]), find_all=False)
+                    ocr_hits = ocr_find_in_target_sync(
+                        q_txt, hwnd=int(win["id"]), find_all=False
+                    )
                     if not ocr_hits:
                         return {
                             "ok": False,
@@ -1853,11 +2162,18 @@ def _act_in_app_sync(
                             "error": f"Step {n_num}: no visible text '{q_txt}' found in {win['app']}. Take a screenshot or call `read_window`.",
                         }
                     hb = ocr_hits[0]["bounds"]
-                    _emit_step_ink_sync(bus, loop, bounds=hb, label=f"Clicking {q_txt} (OCR)")
+                    _emit_step_ink_sync(
+                        bus, loop, bounds=hb, label=f"Clicking {q_txt} (OCR)"
+                    )
                     _bring_target_front()
-                    physical_click_at(hb[0] + hb[2] / 2.0, hb[1] + hb[3] / 2.0, button="left", smooth=True)
+                    physical_click_at(
+                        hb[0] + hb[2] / 2.0,
+                        hb[1] + hb[3] / 2.0,
+                        button="left",
+                        smooth=True,
+                    )
                     clicked_spot = True
-                    done_log.append(f"clicked \"{q_txt}\" (via OCR)")
+                    done_log.append(f'clicked "{q_txt}" (via OCR)')
                     time.sleep(0.16)
                     nodes, walked = _refresh_tree()
 
@@ -1873,10 +2189,16 @@ def _act_in_app_sync(
                     if 1 <= fid <= len(walked):
                         pair = walked[fid - 1]
                 if pair is None and field_name:
-                    pair = _find_field_in_walked(nodes, walked, field_name, _FIELD_CTS, near=near_txt)
+                    pair = _find_field_in_walked(
+                        nodes, walked, field_name, _FIELD_CTS, near=near_txt
+                    )
                 if pair is None and not field_name:
                     # If the window has exactly one visible editable field (e.g. Notepad), use it!
-                    fields = [(nd, inf) for nd, inf in walked if _is_field_node(nd) and not inf.get("offscreen")]
+                    fields = [
+                        (nd, inf)
+                        for nd, inf in walked
+                        if _is_field_node(nd) and not inf.get("offscreen")
+                    ]
                     if len(fields) == 1:
                         pair = fields[0]
                 if pair is None:
@@ -1889,8 +2211,17 @@ def _act_in_app_sync(
                 label = inf["label"] or field_name or "field"
                 ok_fill, shows = _type_into_element(nd, txt)
                 if not ok_fill:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: could not focus '{label}' to type."}
-                if txt and shows and fold_text(txt)[:30] not in fold_text(shows) and not nd["password"]:
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: could not focus '{label}' to type.",
+                    }
+                if (
+                    txt
+                    and shows
+                    and fold_text(txt)[:30] not in fold_text(shows)
+                    and not nd["password"]
+                ):
                     return {
                         "ok": False,
                         "done": done_log,
@@ -1905,9 +2236,17 @@ def _act_in_app_sync(
                 foc = _uia_focused(uia, uia_mod)
                 exe_low = str(win.get("exe") or "").strip().lower()
                 is_browser_or_web = exe_low in _BROWSER_EXES or exe_low in (
-                    "msedgewebview2", "electron", "code", "discord", "whatsapp"
+                    "msedgewebview2",
+                    "electron",
+                    "code",
+                    "discord",
+                    "whatsapp",
                 )
-                foc_el = foc[0] if foc and (foc[1] == int(win["pid"]) or is_browser_or_web) else None
+                foc_el = (
+                    foc[0]
+                    if foc and (foc[1] == int(win["pid"]) or is_browser_or_web)
+                    else None
+                )
                 foc_ct = foc[2] if foc else None
                 editable = bool(foc_el and foc_ct in (CT_EDIT, CT_DOCUMENT))
                 if not editable and not clicked_spot and not is_browser_or_web:
@@ -1919,25 +2258,44 @@ def _act_in_app_sync(
                         }
                 before_val = _uia_read_value(foc_el, uia_mod) if foc_el else None
                 b_rect = _uia_live_rect(foc_el) if foc_el else win["bounds"]
-                _emit_step_ink_sync(bus, loop, bounds=b_rect, label=f"Typing in {win['app']}")
+                _emit_step_ink_sync(
+                    bus, loop, bounds=b_rect, label=f"Typing in {win['app']}"
+                )
                 type_text_unicode(txt)
                 time.sleep(0.12)
                 after_val = _uia_read_value(foc_el, uia_mod) if foc_el else None
                 verdict = evaluate_type_verdict(before_val, after_val, txt)
-                foc_is_native = bool(foc_el and foc_ct in (CT_EDIT, CT_DOCUMENT) and not is_browser_or_web)
-                if should_abort_type_step(exe=exe_low, verdict=verdict, foc_is_native=foc_is_native):
+                foc_is_native = bool(
+                    foc_el
+                    and foc_ct in (CT_EDIT, CT_DOCUMENT)
+                    and not is_browser_or_web
+                )
+                if should_abort_type_step(
+                    exe=exe_low, verdict=verdict, foc_is_native=foc_is_native
+                ):
                     return {
                         "ok": False,
                         "done": done_log,
                         "error": f"Step {n_num}: typed text was ignored by the field. Use `fill` or `click_at` directly.",
                     }
-                done_log.append(f"typed {len(txt)} chars" + (" (sent)" if is_browser_or_web and verdict != "took" else (" (unconfirmed)" if verdict == "unconfirmed" else "")))
+                done_log.append(
+                    f"typed {len(txt)} chars"
+                    + (
+                        " (sent)"
+                        if is_browser_or_web and verdict != "took"
+                        else (" (unconfirmed)" if verdict == "unconfirmed" else "")
+                    )
+                )
 
             elif what == "choose":
                 option = str(s.get("option") or s.get("text") or "").strip()
                 fname = str(s.get("field") or "").strip()
                 if not option:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: `choose` requires `option`."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: `choose` requires `option`.",
+                    }
                 if is_risky_action_label(option) and s.get("confirmed") is not True:
                     return {
                         "ok": False,
@@ -1953,21 +2311,36 @@ def _act_in_app_sync(
                 elif fname:
                     pair = _find_field_in_walked(nodes, walked, fname, _DROP_CTS)
                 if not pair:
-                    drops = [(nd, inf) for nd, inf in walked if nd["ct"] == CT_COMBOBOX and not inf.get("offscreen")]
+                    drops = [
+                        (nd, inf)
+                        for nd, inf in walked
+                        if nd["ct"] == CT_COMBOBOX and not inf.get("offscreen")
+                    ]
                     if len(drops) == 1:
                         pair = drops[0]
                 if not pair:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: dropdown '{fname}' not found."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: dropdown '{fname}' not found.",
+                    }
                 nd, inf = pair
-                _emit_step_ink_sync(bus, loop, bounds=nd["bounds"], label=f"Choosing {option}")
+                _emit_step_ink_sync(
+                    bus, loop, bounds=nd["bounds"], label=f"Choosing {option}"
+                )
                 if not _uia_expand_or_collapse(nd["el"], uia_mod, expand=True):
                     _bring_target_front()
                     if nd["bounds"]:
-                        physical_click_at(nd["bounds"][0] + nd["bounds"][2] / 2.0, nd["bounds"][1] + nd["bounds"][3] / 2.0)
+                        physical_click_at(
+                            nd["bounds"][0] + nd["bounds"][2] / 2.0,
+                            nd["bounds"][1] + nd["bounds"][3] / 2.0,
+                        )
                 time.sleep(0.32)
                 # Search refreshed tree for matching option
                 nodes, walked = _refresh_tree()
-                opt_hits = _find_text_nodes(nodes, win["bounds"], option, include_hidden=True, limit=12)
+                opt_hits = _find_text_nodes(
+                    nodes, win["bounds"], option, include_hidden=True, limit=12
+                )
                 picked = False
                 for ond, _oinf in opt_hits:
                     if _uia_same(uia, ond["el"], nd["el"]):
@@ -1988,7 +2361,7 @@ def _act_in_app_sync(
                     time.sleep(0.3)
                     send_key_chord("return")
                 _uia_expand_or_collapse(nd["el"], uia_mod, expand=False)
-                done_log.append(f"chose \"{option}\"")
+                done_log.append(f'chose "{option}"')
                 nodes, walked = _refresh_tree()
 
             elif what == "scroll":
@@ -2002,12 +2375,24 @@ def _act_in_app_sync(
                     if cb:
                         px, py = cb[0] + cb[2] / 2.0, cb[1] + cb[3] / 2.0
                 elif s.get("text"):
-                    th = _find_text_nodes(nodes, wb, str(s["text"]), include_hidden=False, limit=1)
+                    th = _find_text_nodes(
+                        nodes, wb, str(s["text"]), include_hidden=False, limit=1
+                    )
                     if th and th[0][0]["bounds"]:
                         tb = th[0][0]["bounds"]
                         px, py = tb[0] + tb[2] / 2.0, tb[1] + tb[3] / 2.0
-                dy, dx = {"up": (1, 0), "down": (-1, 0), "left": (0, -1), "right": (0, 1)}.get(direction, (-1, 0))
-                _emit_step_ink_sync(bus, loop, bounds=[int(px - 40), int(py - 20), 80, 40], label=f"Scrolling {direction}")
+                dy, dx = {
+                    "up": (1, 0),
+                    "down": (-1, 0),
+                    "left": (0, -1),
+                    "right": (0, 1),
+                }.get(direction, (-1, 0))
+                _emit_step_ink_sync(
+                    bus,
+                    loop,
+                    bounds=[int(px - 40), int(py - 20), 80, 40],
+                    label=f"Scrolling {direction}",
+                )
                 _bring_target_front()
                 if to_end and direction in ("up", "down"):
                     last_sig = ""
@@ -2038,10 +2423,16 @@ def _act_in_app_sync(
 
             elif what == "click_at":
                 if s.get("x") is None or s.get("y") is None:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: `click_at` requires `x` and `y`."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: `click_at` requires `x` and `y`.",
+                    }
                 rx, ry = float(s["x"]), float(s["y"])
                 is_global = bool(s.get("global"))
-                gx, gy = resolve_click_coordinates(rx, ry, win["bounds"], int(win["id"]), is_global=is_global)
+                gx, gy = resolve_click_coordinates(
+                    rx, ry, win["bounds"], int(win["id"]), is_global=is_global
+                )
                 spot_hwnd = window_at_point_hwnd(gx, gy)
                 spot_blocked = check_hands_off_hwnd(spot_hwnd) if spot_hwnd else None
                 if spot_blocked:
@@ -2051,9 +2442,16 @@ def _act_in_app_sync(
                         "done": done_log,
                         "error": f"Blocked for safety: spot ({int(gx)}, {int(gy)}) is on '{spot_blocked}'.",
                     }
-                _emit_step_ink_sync(bus, loop, bounds=[int(gx - 22), int(gy - 16), 44, 32], label="Clicking target")
+                _emit_step_ink_sync(
+                    bus,
+                    loop,
+                    bounds=[int(gx - 22), int(gy - 16), 44, 32],
+                    label="Clicking target",
+                )
                 _bring_target_front()
-                physical_click_at(gx, gy, button=str(s.get("button") or "left"), smooth=True)
+                physical_click_at(
+                    gx, gy, button=str(s.get("button") or "left"), smooth=True
+                )
                 clicked_spot = True
                 done_log.append(f"clicked_at ({int(gx)}, {int(gy)})")
                 time.sleep(0.15)
@@ -2062,10 +2460,18 @@ def _act_in_app_sync(
             elif what == "key":
                 combo = str(s.get("key") or "").strip()
                 if not combo:
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: `key` requires `key` name."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: `key` requires `key` name.",
+                    }
                 _bring_target_front()
                 if not send_key_chord(combo):
-                    return {"ok": False, "done": done_log, "error": f"Step {n_num}: unknown key '{combo}'."}
+                    return {
+                        "ok": False,
+                        "done": done_log,
+                        "error": f"Step {n_num}: unknown key '{combo}'.",
+                    }
                 done_log.append(f"pressed {combo}")
                 time.sleep(0.14)
                 nodes, walked = _refresh_tree()
@@ -2077,7 +2483,11 @@ def _act_in_app_sync(
                 done_log.append(f"waited {secs:.1f}s")
 
             else:
-                return {"ok": False, "done": done_log, "error": f"Step {n_num}: unknown action '{what}'."}
+                return {
+                    "ok": False,
+                    "done": done_log,
+                    "error": f"Step {n_num}: unknown action '{what}'.",
+                }
 
         # Return fresh window state after changes so LLM does not need an extra read_window call
         time.sleep(0.16)
@@ -2088,7 +2498,11 @@ def _act_in_app_sync(
         if return_cursor and used_real:
             if has_orig_pt:
                 user32.SetCursorPos(orig_pt.x, orig_pt.y)
-            if orig_fg_hwnd and orig_fg_hwnd != int(win["id"]) and not _is_jarvis_title(_get_hwnd_title(orig_fg_hwnd)):
+            if (
+                orig_fg_hwnd
+                and orig_fg_hwnd != int(win["id"])
+                and not _is_jarvis_title(_get_hwnd_title(orig_fg_hwnd))
+            ):
                 force_focus_hwnd(orig_fg_hwnd)
 
         return {
@@ -2106,6 +2520,7 @@ def _act_in_app_sync(
 # ---------------------------------------------------------------------------
 # Tool Registration
 # ---------------------------------------------------------------------------
+
 
 def register_app_hands_tools(
     registry: ToolRegistry,
@@ -2188,21 +2603,66 @@ def register_app_hands_tools(
                                     "wait",
                                 ],
                             },
-                            "id": {"type": "integer", "description": "Control `id` from `read_window`."},
-                            "field": {"type": "string", "description": "Field or dropdown label/placeholder/name."},
-                            "text": {"type": "string", "description": "Text to click (`click_text`), fill (`fill`), or type (`type`)."},
-                            "option": {"type": "string", "description": "Option label to select (`choose`)."},
-                            "near": {"type": "string", "description": "Nearby post/row text to disambiguate repeated buttons/fields."},
-                            "key": {"type": "string", "description": "Key or shortcut chord (e.g. 'return', 'tab', 'ctrl+s', 'escape')."},
-                            "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-                            "amount": {"type": "integer", "description": "Scroll notches (1-30)."},
-                            "to_end": {"type": "boolean", "description": "Scroll continuously until page stops loading."},
-                            "x": {"type": "number", "description": "X coordinate for `click_at`."},
-                            "y": {"type": "number", "description": "Y coordinate for `click_at`."},
-                            "global": {"type": "boolean", "description": "True if x/y are global screen pixels rather than window-relative."},
-                            "button": {"type": "string", "enum": ["left", "right", "double"]},
-                            "seconds": {"type": "number", "description": "Wait duration (0.1-5.0s)."},
-                            "confirmed": {"type": "boolean", "description": "Set true only after user confirms a risky click."},
+                            "id": {
+                                "type": "integer",
+                                "description": "Control `id` from `read_window`.",
+                            },
+                            "field": {
+                                "type": "string",
+                                "description": "Field or dropdown label/placeholder/name.",
+                            },
+                            "text": {
+                                "type": "string",
+                                "description": "Text to click (`click_text`), fill (`fill`), or type (`type`).",
+                            },
+                            "option": {
+                                "type": "string",
+                                "description": "Option label to select (`choose`).",
+                            },
+                            "near": {
+                                "type": "string",
+                                "description": "Nearby post/row text to disambiguate repeated buttons/fields.",
+                            },
+                            "key": {
+                                "type": "string",
+                                "description": "Key or shortcut chord (e.g. 'return', 'tab', 'ctrl+s', 'escape').",
+                            },
+                            "direction": {
+                                "type": "string",
+                                "enum": ["up", "down", "left", "right"],
+                            },
+                            "amount": {
+                                "type": "integer",
+                                "description": "Scroll notches (1-30).",
+                            },
+                            "to_end": {
+                                "type": "boolean",
+                                "description": "Scroll continuously until page stops loading.",
+                            },
+                            "x": {
+                                "type": "number",
+                                "description": "X coordinate for `click_at`.",
+                            },
+                            "y": {
+                                "type": "number",
+                                "description": "Y coordinate for `click_at`.",
+                            },
+                            "global": {
+                                "type": "boolean",
+                                "description": "True if x/y are global screen pixels rather than window-relative.",
+                            },
+                            "button": {
+                                "type": "string",
+                                "enum": ["left", "right", "double"],
+                            },
+                            "seconds": {
+                                "type": "number",
+                                "description": "Wait duration (0.1-5.0s).",
+                            },
+                            "confirmed": {
+                                "type": "boolean",
+                                "description": "Set true only after user confirms a risky click.",
+                            },
                         },
                         "required": ["do"],
                     },
@@ -2250,9 +2710,16 @@ def register_app_hands_tools(
                 tier=PermissionTier.CONFIRM,
                 summary_fn=lambda _a: f"Click '{risky_label}' inside {target}",
             )
-            verdict = await gate.execute(confirm_stub, {"target": target, "label": risky_label})
+            verdict = await gate.execute(
+                confirm_stub, {"target": target, "label": risky_label}
+            )
             if not verdict.approved:
-                return {"ok": False, "denied": True, "done": res.get("done", []), "error": f"User declined clicking '{risky_label}'."}
+                return {
+                    "ok": False,
+                    "denied": True,
+                    "done": res.get("done", []),
+                    "error": f"User declined clicking '{risky_label}'.",
+                }
             resume_at = int(res.get("stopped_index") or 0)
             remaining = [
                 {**st, "confirmed": True} if idx == 0 else dict(st)

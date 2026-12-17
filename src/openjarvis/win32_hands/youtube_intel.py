@@ -7,20 +7,18 @@ import html
 import json
 import logging
 import re
-from typing import Any
 import xml.etree.ElementTree as ET
+from typing import Any
 
 import httpx
 
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.browser import resolve_top_youtube_video
 from openjarvis.win32_hands.chrome_bridge import ChromeBridgeHub
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.youtube_intel")
 
-_YT_ID_RE = re.compile(
-    r"(?:v=|youtu\.be/|/embed/|/shorts/)([A-Za-z0-9_-]{11})"
-)
+_YT_ID_RE = re.compile(r"(?:v=|youtu\.be/|/embed/|/shorts/)([A-Za-z0-9_-]{11})")
 _PLAYER_RESP_RE = re.compile(
     r"ytInitialPlayerResponse\s*=\s*(\{.+?\})\s*;\s*(?:var\s|</script>)",
     re.S,
@@ -92,9 +90,15 @@ def _ytdlp_fallback_meta(watch_url: str) -> dict[str, Any]:
             tracks = info.get(bucket_key) or {}
             if not isinstance(tracks, dict) or not tracks:
                 continue
-            lang = next((k for k in tracks if str(k).startswith("en")), next(iter(tracks)))
+            lang = next(
+                (k for k in tracks if str(k).startswith("en")), next(iter(tracks))
+            )
             for fmt in tracks.get(lang) or []:
-                if isinstance(fmt, dict) and fmt.get("ext") in ("srv1", "ttml", "xml") and fmt.get("url"):
+                if (
+                    isinstance(fmt, dict)
+                    and fmt.get("ext") in ("srv1", "ttml", "xml")
+                    and fmt.get("url")
+                ):
                     cap_url = str(fmt["url"])
                     break
             if cap_url:
@@ -140,21 +144,26 @@ async def fetch_youtube_transcript_and_meta(
         short_desc = (details.get("shortDescription") or "")[:2500]
 
         tracks = (
-            ((player_data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {})
-            .get("captionTracks")
-            or []
-        )
+            (player_data.get("captions") or {}).get("playerCaptionsTracklistRenderer")
+            or {}
+        ).get("captionTracks") or []
         transcript_text = ""
         if tracks:
             # Prefer English track if available, else first available caption track
-            en_tracks = [t for t in tracks if str(t.get("languageCode", "")).startswith("en")]
+            en_tracks = [
+                t for t in tracks if str(t.get("languageCode", "")).startswith("en")
+            ]
             chosen = en_tracks[0] if en_tracks else tracks[0]
             base_url = chosen.get("baseUrl", "")
             if base_url:
                 cap_resp = await client.get(base_url)
-                if cap_resp.status_code == 200 and cap_resp.text.strip().startswith("<"):
+                if cap_resp.status_code == 200 and cap_resp.text.strip().startswith(
+                    "<"
+                ):
                     try:
-                        transcript_text = parse_caption_xml(cap_resp.text, max_chars=max_chars)
+                        transcript_text = parse_caption_xml(
+                            cap_resp.text, max_chars=max_chars
+                        )
                     except Exception as exc:
                         logger.debug("Caption XML parse fallback: %s", exc)
 
@@ -167,10 +176,17 @@ async def fetch_youtube_transcript_and_meta(
                 short_desc = short_desc or fb.get("description", "")
                 if fb.get("cap_url"):
                     try:
-                        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as fb_client:
+                        async with httpx.AsyncClient(
+                            timeout=12.0, follow_redirects=True
+                        ) as fb_client:
                             cap_resp = await fb_client.get(fb["cap_url"])
-                        if cap_resp.status_code == 200 and cap_resp.text.strip().startswith("<"):
-                            transcript_text = parse_caption_xml(cap_resp.text, max_chars=max_chars)
+                        if (
+                            cap_resp.status_code == 200
+                            and cap_resp.text.strip().startswith("<")
+                        ):
+                            transcript_text = parse_caption_xml(
+                                cap_resp.text, max_chars=max_chars
+                            )
                     except Exception:
                         pass
 
@@ -182,7 +198,8 @@ async def fetch_youtube_transcript_and_meta(
             "channel": author,
             "duration": _fmt_mmss(length_sec) if length_sec else "unknown",
             "has_transcript": bool(transcript_text),
-            "transcript": transcript_text or "(No closed captions available; using video description below)",
+            "transcript": transcript_text
+            or "(No closed captions available; using video description below)",
             "description": short_desc if not transcript_text else short_desc[:600],
         }
 
@@ -236,6 +253,9 @@ def register_youtube_intel_tools(
                 vid, _ = resolved
 
         if not vid:
-            return {"ok": False, "error": f"Could not resolve a YouTube video for '{target}'."}
+            return {
+                "ok": False,
+                "error": f"Could not resolve a YouTube video for '{target}'.",
+            }
 
         return await fetch_youtube_transcript_and_meta(vid)

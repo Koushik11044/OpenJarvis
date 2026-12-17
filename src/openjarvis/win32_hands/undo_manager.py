@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-import threading
 from typing import Any, Callable
 
+from openjarvis.win32_hands.desktop_agent import (
+    ExternalWindowTracker,
+    force_focus_hwnd,
+    send_key_chord,
+)
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
-from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker, force_focus_hwnd, send_key_chord
 
 
 @dataclass
@@ -33,7 +37,9 @@ class UndoManager:
         rollback_fn: Callable[[], dict[str, Any]],
     ) -> None:
         with self._lock:
-            self._stack.append(UndoEntry(kind=kind, description=description, rollback_fn=rollback_fn))
+            self._stack.append(
+                UndoEntry(kind=kind, description=description, rollback_fn=rollback_fn)
+            )
 
     def push_window_paste_undo(
         self,
@@ -65,7 +71,9 @@ class UndoManager:
                 "note": "Original text copied back to clipboard.",
             }
 
-        self.push("text_edit", f"Text edit in '{window_title or 'active app'}'", _revert)
+        self.push(
+            "text_edit", f"Text edit in '{window_title or 'active app'}'", _revert
+        )
 
     def push_file_snapshot(self, path: Path) -> None:
         existed = path.exists()
@@ -74,10 +82,18 @@ class UndoManager:
         def _revert_file() -> dict[str, Any]:
             if existed and prior_bytes is not None:
                 path.write_bytes(prior_bytes)
-                return {"ok": True, "reverted_file": str(path), "action": "restored_bytes"}
+                return {
+                    "ok": True,
+                    "reverted_file": str(path),
+                    "action": "restored_bytes",
+                }
             if not existed and path.exists():
                 path.unlink(missing_ok=True)
-                return {"ok": True, "reverted_file": str(path), "action": "removed_created_file"}
+                return {
+                    "ok": True,
+                    "reverted_file": str(path),
+                    "action": "removed_created_file",
+                }
             return {"ok": False, "error": "Nothing to revert for file."}
 
         self.push("file_edit", f"File change '{path.name}'", _revert_file)
@@ -85,7 +101,10 @@ class UndoManager:
     def undo_last(self) -> dict[str, Any]:
         with self._lock:
             if not self._stack:
-                return {"ok": False, "error": "Undo stack is empty — no recent reversible action."}
+                return {
+                    "ok": False,
+                    "error": "Undo stack is empty — no recent reversible action.",
+                }
             entry = self._stack.pop()
         res = entry.rollback_fn()
         return {
@@ -97,7 +116,10 @@ class UndoManager:
 
     def peek_list(self) -> list[dict[str, str]]:
         with self._lock:
-            return [{"kind": e.kind, "description": e.description} for e in reversed(self._stack)]
+            return [
+                {"kind": e.kind, "description": e.description}
+                for e in reversed(self._stack)
+            ]
 
 
 def register_undo_tools(registry: ToolRegistry, undo_mgr: UndoManager) -> None:

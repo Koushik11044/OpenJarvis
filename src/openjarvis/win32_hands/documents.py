@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import time
-from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
+from pathlib import Path
+from typing import Any
 
 from pypdf import PdfReader
 
@@ -58,7 +58,9 @@ def _get_local_index(extra_roots: list[Path] | None = None) -> list[Path]:
                 dirnames[:] = []
             else:
                 dirnames[:] = [
-                    d for d in dirnames if d not in _SKIP_SCAN_DIRS and not d.startswith(".")
+                    d
+                    for d in dirnames
+                    if d not in _SKIP_SCAN_DIRS and not d.startswith(".")
                 ]
             for d in dirnames:
                 dp = cur / d
@@ -159,7 +161,9 @@ def resolve_user_file(raw_path: str) -> Path | None:
             return direct.resolve()
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [
-                d for d in dirnames if d not in {".git", ".venv", "node_modules", "__pycache__"}
+                d
+                for d in dirnames
+                if d not in {".git", ".venv", "node_modules", "__pycache__"}
             ]
             for fn in filenames:
                 if fn.lower() == needle:
@@ -167,7 +171,9 @@ def resolve_user_file(raw_path: str) -> Path | None:
     return None
 
 
-_RICH_MARKITDOWN_EXTS = frozenset({".pptx", ".xlsx", ".xls", ".html", ".htm", ".epub", ".rtf"})
+_RICH_MARKITDOWN_EXTS = frozenset(
+    {".pptx", ".xlsx", ".xls", ".html", ".htm", ".epub", ".rtf"}
+)
 
 
 def _extract_with_markitdown(file_path: Path) -> str:
@@ -217,10 +223,14 @@ def extract_document_text(
         with zipfile.ZipFile(file_path, "r") as zf:
             xml_bytes = zf.read("word/document.xml")
         root = ET.fromstring(xml_bytes)
-        for p in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"):
+        for p in root.iter(
+            "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"
+        ):
             texts = [
                 t.text
-                for t in p.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t")
+                for t in p.iter(
+                    "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"
+                )
                 if t.text
             ]
             if texts:
@@ -345,7 +355,12 @@ def register_document_tools(registry: ToolRegistry) -> None:
         if action == "read":
             if best.is_dir():
                 children = [c.name for c in list(best.iterdir())[:30]]
-                return {"ok": True, "path": str(best), "type": "folder", "items": children}
+                return {
+                    "ok": True,
+                    "path": str(best),
+                    "type": "folder",
+                    "items": children,
+                }
             extracted = extract_document_text(best)
             extracted["alternatives"] = alts
             return extracted
@@ -354,11 +369,21 @@ def register_document_tools(registry: ToolRegistry) -> None:
             code_exe = shutil.which("code") or shutil.which("code.cmd")
             if code_exe:
                 subprocess.Popen([code_exe, str(best)], shell=False)  # noqa: S603
-                return {"ok": True, "opened": str(best), "app": "code", "alternatives": alts}
+                return {
+                    "ok": True,
+                    "opened": str(best),
+                    "app": "code",
+                    "alternatives": alts,
+                }
 
         if open_with == "explorer" or best.is_dir():
             subprocess.Popen(["explorer.exe", str(best)], shell=False)  # noqa: S603
-            return {"ok": True, "opened": str(best), "app": "explorer", "alternatives": alts}
+            return {
+                "ok": True,
+                "opened": str(best),
+                "app": "explorer",
+                "alternatives": alts,
+            }
 
         os.startfile(str(best))  # noqa: S606
         return {"ok": True, "opened": str(best), "app": "default", "alternatives": alts}

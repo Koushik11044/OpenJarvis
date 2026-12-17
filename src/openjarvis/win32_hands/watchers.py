@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import logging
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-import uuid
 
 import httpx
 import psutil
 
 from openjarvis.agents.guarded_desktop import JarvisOrchestrator
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.chrome_bridge import ChromeBridgeHub
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.watchers")
 
@@ -109,12 +109,16 @@ class BackgroundWatchManager:
                     partials = list(p.glob("*.crdownload")) + list(p.glob("*.part"))
                     if w.keyword:
                         matches = [
-                            f for f in p.iterdir()
+                            f
+                            for f in p.iterdir()
                             if w.keyword.lower() in f.name.lower()
                             and f.suffix.lower() not in {".crdownload", ".part", ".tmp"}
                         ]
                         if matches and not partials:
-                            return True, f"File '{matches[0].name}' is ready in {p.name}."
+                            return (
+                                True,
+                                f"File '{matches[0].name}' is ready in {p.name}.",
+                            )
                     elif not partials:
                         return True, f"All active downloads in {p.name} have finished."
                 elif p.exists():
@@ -124,10 +128,15 @@ class BackgroundWatchManager:
                 info = await self.chrome_hub.call("inspect_tab", {"query": w.target})
                 haystack = f"{info.get('title', '')} {info.get('excerpt', '')}".lower()
                 if w.keyword and w.keyword.lower() in haystack:
-                    return True, f"'{w.keyword}' appeared on Chrome tab '{info.get('title', w.target)}'."
+                    return (
+                        True,
+                        f"'{w.keyword}' appeared on Chrome tab '{info.get('title', w.target)}'.",
+                    )
 
             elif w.watch_type == "url_text":
-                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                async with httpx.AsyncClient(
+                    timeout=8.0, follow_redirects=True
+                ) as client:
                     r = await client.get(w.target)
                     if w.keyword and w.keyword.lower() in r.text.lower():
                         return True, f"'{w.keyword}' was detected on {w.target}."
@@ -173,10 +182,18 @@ def register_watcher_tools(
         parameters={
             "type": "object",
             "properties": {
-                "label": {"type": "string", "description": "Short human label for this watch."},
+                "label": {
+                    "type": "string",
+                    "description": "Short human label for this watch.",
+                },
                 "watch_type": {
                     "type": "string",
-                    "enum": ["file_ready", "chrome_tab_text", "url_text", "process_exit"],
+                    "enum": [
+                        "file_ready",
+                        "chrome_tab_text",
+                        "url_text",
+                        "process_exit",
+                    ],
                     "description": "Condition type to monitor.",
                 },
                 "target": {

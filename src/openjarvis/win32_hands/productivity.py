@@ -7,9 +7,13 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from typing import Any
 
-from openjarvis.win32_hands.config import GOOGLE_CREDS_PATH, GOOGLE_TOKEN_PATH, JarvisConfig
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
+from openjarvis.win32_hands.config import (
+    GOOGLE_CREDS_PATH,
+    GOOGLE_TOKEN_PATH,
+    JarvisConfig,
+)
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.v7_workflows import mirror_markdown_to_obsidian
 
 GOOGLE_SCOPES = [
@@ -30,12 +34,16 @@ def get_google_credentials(*, interactive: bool = True) -> Any | None:
 
     creds = None
     if GOOGLE_TOKEN_PATH.exists():
-        creds = Credentials.from_authorized_user_file(str(GOOGLE_TOKEN_PATH), GOOGLE_SCOPES)
+        creds = Credentials.from_authorized_user_file(
+            str(GOOGLE_TOKEN_PATH), GOOGLE_SCOPES
+        )
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
         elif interactive and GOOGLE_CREDS_PATH.exists():
-            flow = InstalledAppFlow.from_client_secrets_file(str(GOOGLE_CREDS_PATH), GOOGLE_SCOPES)
+            flow = InstalledAppFlow.from_client_secrets_file(
+                str(GOOGLE_CREDS_PATH), GOOGLE_SCOPES
+            )
             creds = flow.run_local_server(port=0)
         else:
             return None
@@ -77,8 +85,10 @@ def fetch_upcoming_calendar_events_sync(
             {
                 "id": ev.get("id"),
                 "summary": ev.get("summary", "(No title)"),
-                "start": ev.get("start", {}).get("dateTime") or ev.get("start", {}).get("date"),
-                "end": ev.get("end", {}).get("dateTime") or ev.get("end", {}).get("date"),
+                "start": ev.get("start", {}).get("dateTime")
+                or ev.get("start", {}).get("date"),
+                "end": ev.get("end", {}).get("dateTime")
+                or ev.get("end", {}).get("date"),
                 "location": ev.get("location", ""),
             }
             for ev in events_result.get("items", [])
@@ -112,7 +122,10 @@ def register_productivity_tools(
             "properties": {
                 "title": {"type": "string", "description": "Short note title."},
                 "body": {"type": "string", "description": "Full note content."},
-                "tags": {"type": "string", "description": "Optional comma-separated tags."},
+                "tags": {
+                    "type": "string",
+                    "description": "Optional comma-separated tags.",
+                },
             },
             "required": ["title", "body"],
         },
@@ -128,7 +141,12 @@ def register_productivity_tools(
                 title,
                 f"# {title}\n\nTags: {tags or 'jarvis'}\n\n{body}\n",
             )
-        return {"ok": True, "note_id": note_id, "title": title, "obsidian_path": mirrored}
+        return {
+            "ok": True,
+            "note_id": note_id,
+            "title": title,
+            "obsidian_path": mirrored,
+        }
 
     @registry.register(
         name="search_notes",
@@ -160,7 +178,10 @@ def register_productivity_tools(
                     "enum": ["add", "list", "complete"],
                     "description": "To-do operation.",
                 },
-                "task": {"type": "string", "description": "Task description when action='add'."},
+                "task": {
+                    "type": "string",
+                    "description": "Task description when action='add'.",
+                },
                 "priority": {
                     "type": "string",
                     "enum": ["low", "normal", "high"],
@@ -253,7 +274,10 @@ def register_productivity_tools(
         parameters={
             "type": "object",
             "properties": {
-                "timer_id": {"type": "integer", "description": "Active timer ID to cancel."},
+                "timer_id": {
+                    "type": "integer",
+                    "description": "Active timer ID to cancel.",
+                },
             },
             "required": ["timer_id"],
         },
@@ -282,7 +306,9 @@ def register_productivity_tools(
         },
         tier=PermissionTier.AUTO_READ,
     )
-    def list_calendar_events(hours_ahead: int = 24, max_results: int = 10) -> dict[str, Any]:
+    def list_calendar_events(
+        hours_ahead: int = 24, max_results: int = 10
+    ) -> dict[str, Any]:
         if not GOOGLE_CREDS_PATH.exists() and not GOOGLE_TOKEN_PATH.exists():
             return {
                 "configured": False,
@@ -291,7 +317,9 @@ def register_productivity_tools(
                     f"at {GOOGLE_CREDS_PATH} to enable live Calendar & Gmail sync."
                 ),
             }
-        events = fetch_upcoming_calendar_events(max_results=max_results, hours_ahead=hours_ahead)
+        events = fetch_upcoming_calendar_events(
+            max_results=max_results, hours_ahead=hours_ahead
+        )
         return {"configured": True, "count": len(events), "events": events}
 
     @registry.register(
@@ -309,7 +337,10 @@ def register_productivity_tools(
                     "type": "string",
                     "description": "ISO 8601 end datetime with timezone.",
                 },
-                "description": {"type": "string", "description": "Optional event notes."},
+                "description": {
+                    "type": "string",
+                    "description": "Optional event notes.",
+                },
             },
             "required": ["summary", "start_iso", "end_iso"],
         },
@@ -321,7 +352,10 @@ def register_productivity_tools(
     ) -> dict[str, Any]:
         creds = get_google_credentials(interactive=True)
         if not creds:
-            return {"ok": False, "error": f"Missing {GOOGLE_CREDS_PATH} for Google OAuth."}
+            return {
+                "ok": False,
+                "error": f"Missing {GOOGLE_CREDS_PATH} for Google OAuth.",
+            }
         from googleapiclient.discovery import build
 
         service = build("calendar", "v3", credentials=creds, cache_discovery=False)
@@ -338,7 +372,11 @@ def register_productivity_tools(
             )
             .execute()
         )
-        return {"ok": True, "event_id": created.get("id"), "html_link": created.get("htmlLink")}
+        return {
+            "ok": True,
+            "event_id": created.get("id"),
+            "html_link": created.get("htmlLink"),
+        }
 
     @registry.register(
         name="read_recent_emails",
@@ -358,7 +396,9 @@ def register_productivity_tools(
         },
         tier=PermissionTier.AUTO_READ,
     )
-    def read_recent_emails(query: str = "is:unread", max_results: int = 5) -> dict[str, Any]:
+    def read_recent_emails(
+        query: str = "is:unread", max_results: int = 5
+    ) -> dict[str, Any]:
         creds = get_google_credentials(interactive=True)
         if not creds:
             return {
@@ -420,7 +460,10 @@ def register_productivity_tools(
     def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
         creds = get_google_credentials(interactive=True)
         if not creds:
-            return {"ok": False, "error": f"Missing {GOOGLE_CREDS_PATH} for Gmail OAuth."}
+            return {
+                "ok": False,
+                "error": f"Missing {GOOGLE_CREDS_PATH} for Gmail OAuth.",
+            }
         from googleapiclient.discovery import build
 
         email = EmailMessage()

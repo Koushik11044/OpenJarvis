@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionGate, PermissionTier, ToolRegistry
+from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import (
+    PermissionGate,
+    PermissionTier,
+    ToolRegistry,
+)
 
 
 def register_routine_tools(
@@ -79,7 +83,9 @@ def register_routine_tools(
         description="Delete a saved custom routine by name.",
         parameters={
             "type": "object",
-            "properties": {"name": {"type": "string", "description": "Routine name to remove."}},
+            "properties": {
+                "name": {"type": "string", "description": "Routine name to remove."}
+            },
             "required": ["name"],
         },
         tier=PermissionTier.AUTO_SAFE,
@@ -93,7 +99,9 @@ def register_routine_tools(
         description="Execute all steps of a saved routine by name (respecting the 3-Tier Safety Gate on every step).",
         parameters={
             "type": "object",
-            "properties": {"name": {"type": "string", "description": "Name of the saved routine."}},
+            "properties": {
+                "name": {"type": "string", "description": "Name of the saved routine."}
+            },
             "required": ["name"],
         },
         tier=PermissionTier.AUTO_SAFE,
@@ -161,8 +169,14 @@ def register_routine_tools(
             "type": "object",
             "properties": {
                 "label": {"type": "string", "description": "Short automation label."},
-                "time_hhmm": {"type": "string", "description": "24-hour local time 'HH:MM' (e.g. '08:30')."},
-                "command_text": {"type": "string", "description": "JARVIS instruction to run automatically (e.g. 'start Study Mode')."},
+                "time_hhmm": {
+                    "type": "string",
+                    "description": "24-hour local time 'HH:MM' (e.g. '08:30').",
+                },
+                "command_text": {
+                    "type": "string",
+                    "description": "JARVIS instruction to run automatically (e.g. 'start Study Mode').",
+                },
                 "days": {
                     "type": "string",
                     "enum": ["daily", "weekdays", "weekends"],
@@ -179,7 +193,13 @@ def register_routine_tools(
         jid = store.add_scheduled_job(
             label=label, time_hhmm=time_hhmm, command_text=command_text, days=days
         )
-        return {"ok": True, "job_id": jid, "label": label, "time_hhmm": time_hhmm, "days": days}
+        return {
+            "ok": True,
+            "job_id": jid,
+            "label": label,
+            "time_hhmm": time_hhmm,
+            "days": days,
+        }
 
     @registry.register(
         name="list_scheduled_automations",

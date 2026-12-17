@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 _STACK_RTK_PATH = Path(r"E:\jarvis-stack\bin\rtk.exe")

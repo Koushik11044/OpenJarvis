@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,7 +36,11 @@ def find_agent_browser_binary() -> str | None:
         fpath = Path(found)
         if fpath.suffix.lower() in (".cmd", ".bat", ".ps1"):
             sibling_native = (
-                fpath.parent / "node_modules" / "agent-browser" / "bin" / "agent-browser-win32-x64.exe"
+                fpath.parent
+                / "node_modules"
+                / "agent-browser"
+                / "bin"
+                / "agent-browser-win32-x64.exe"
             )
             if sibling_native.exists():
                 return str(sibling_native)
@@ -172,7 +176,10 @@ def register_agent_browser_tools(registry: ToolRegistry, config: JarvisConfig) -
         elif action == "click":
             sel = (target or "").strip()
             if not sel:
-                return {"ok": False, "error": "target (@eN or selector) is required for click."}
+                return {
+                    "ok": False,
+                    "error": "target (@eN or selector) is required for click.",
+                }
             if _RISKY_CLICK_RE.search(sel):
                 return {
                     "ok": False,
@@ -183,12 +190,18 @@ def register_agent_browser_tools(registry: ToolRegistry, config: JarvisConfig) -
         elif action == "fill":
             sel = (target or "").strip()
             if not sel:
-                return {"ok": False, "error": "target (@eN or selector) is required for fill."}
+                return {
+                    "ok": False,
+                    "error": "target (@eN or selector) is required for fill.",
+                }
             cmd.extend(["fill", sel, "--", value])
         elif action == "type":
             sel = (target or "").strip()
             if not sel:
-                return {"ok": False, "error": "target (@eN or selector) is required for type."}
+                return {
+                    "ok": False,
+                    "error": "target (@eN or selector) is required for type.",
+                }
             cmd.extend(["type", sel, "--", value])
         elif action == "press":
             key_name = (target or "Enter").strip() or "Enter"

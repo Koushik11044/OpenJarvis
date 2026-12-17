@@ -4,28 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from ctypes import wintypes
 import io
 import logging
-from pathlib import Path
 import queue
 import socket
 import subprocess
 import threading
-from typing import Any
 import winreg
+from ctypes import wintypes
+from pathlib import Path
+from typing import Any
 
 import mss
-from PIL import Image
 import psutil
+from PIL import Image
 
-from openjarvis.win32_hands.config import JarvisConfig
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.app_hands import (
     extract_ocr_lines_with_words,
     get_window_frame_bounds,
     match_ocr_words_in_lines,
 )
+from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     _find_window_by_query,
@@ -33,6 +32,7 @@ from openjarvis.win32_hands.desktop_agent import (
     force_focus_hwnd,
     send_key_chord,
 )
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.powertoys_os")
 
@@ -178,7 +178,9 @@ def _get_work_area_for_hwnd(hwnd: int = 0) -> tuple[int, int, int, int]:
     user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
     user32.GetMonitorInfoW.restype = wintypes.BOOL
     if hwnd:
-        hmon = user32.MonitorFromWindow(wintypes.HWND(int(hwnd)), 2)  # MONITOR_DEFAULTTONEAREST
+        hmon = user32.MonitorFromWindow(
+            wintypes.HWND(int(hwnd)), 2
+        )  # MONITOR_DEFAULTTONEAREST
         if hmon:
             mi = _MONITORINFO()
             mi.cbSize = ctypes.sizeof(_MONITORINFO)
@@ -201,7 +203,12 @@ def find_processes_on_port(port: int) -> list[dict[str, Any]]:
     seen_pids: set[int] = set()
     matches: list[dict[str, Any]] = []
     for conn in psutil.net_connections(kind="inet"):
-        if conn.laddr and conn.laddr.port == target_port and conn.pid and conn.pid not in seen_pids:
+        if (
+            conn.laddr
+            and conn.laddr.port == target_port
+            and conn.pid
+            and conn.pid not in seen_pids
+        ):
             seen_pids.add(conn.pid)
             try:
                 p = psutil.Process(conn.pid)
@@ -214,7 +221,9 @@ def find_processes_on_port(port: int) -> list[dict[str, Any]]:
                     }
                 )
             except Exception:
-                matches.append({"pid": conn.pid, "name": "unknown", "status": conn.status})
+                matches.append(
+                    {"pid": conn.pid, "name": "unknown", "status": conn.status}
+                )
     return matches
 
 
@@ -276,7 +285,10 @@ def register_powertoys_os_tools(
         parameters={
             "type": "object",
             "properties": {
-                "enabled": {"type": "boolean", "description": "True to keep PC awake; False to restore normal sleep."},
+                "enabled": {
+                    "type": "boolean",
+                    "description": "True to keep PC awake; False to restore normal sleep.",
+                },
                 "duration_minutes": {
                     "type": "integer",
                     "description": "Optional auto-shutoff minutes (0 = stay awake until turned off).",
@@ -292,6 +304,7 @@ def register_powertoys_os_tools(
         ok = await asyncio.to_thread(set_keep_awake_state, bool(enabled))
         config.runtime.keep_awake_enabled = bool(enabled) and ok
         if enabled and duration_minutes > 0:
+
             async def _auto_off() -> None:
                 await asyncio.sleep(max(1, int(duration_minutes)) * 60)
                 await asyncio.to_thread(set_keep_awake_state, False)
@@ -326,8 +339,14 @@ def register_powertoys_os_tools(
                         "prev_desktop",
                     ],
                 },
-                "window_a": {"type": "string", "description": "Primary window name (e.g. 'Chrome', 'Code')."},
-                "window_b": {"type": "string", "description": "Right-side window name when action='side_by_side'."},
+                "window_a": {
+                    "type": "string",
+                    "description": "Primary window name (e.g. 'Chrome', 'Code').",
+                },
+                "window_b": {
+                    "type": "string",
+                    "description": "Right-side window name when action='side_by_side'.",
+                },
             },
             "required": ["action"],
         },
@@ -352,7 +371,10 @@ def register_powertoys_os_tools(
             else (tracker.last_hwnd, tracker.last_title)
         )
         if not hwnd_a:
-            return {"ok": False, "error": f"Could not find window '{window_a or 'active'}'."}
+            return {
+                "ok": False,
+                "error": f"Could not find window '{window_a or 'active'}'.",
+            }
 
         if action == "move_to_other_screen":
             force_focus_hwnd(hwnd_a)
@@ -373,7 +395,9 @@ def register_powertoys_os_tools(
             return {"ok": True, "action": "snapped_right", "window": title_a}
 
         # side_by_side
-        hwnd_b, title_b = _find_window_by_query(window_b) if window_b.strip() else (0, "")
+        hwnd_b, title_b = (
+            _find_window_by_query(window_b) if window_b.strip() else (0, "")
+        )
         _tile_hwnd(hwnd_a, wx, wy, ww // 2, wh)
         if hwnd_b:
             _tile_hwnd(hwnd_b, wx + ww // 2, wy, ww - ww // 2, wh)
@@ -384,7 +408,9 @@ def register_powertoys_os_tools(
         description="Inspect which local process/PID is listening on or using a TCP port (e.g. port 3000, 5173, 8000).",
         parameters={
             "type": "object",
-            "properties": {"port": {"type": "integer", "description": "TCP port number."}},
+            "properties": {
+                "port": {"type": "integer", "description": "TCP port number."}
+            },
             "required": ["port"],
         },
         tier=PermissionTier.AUTO_READ,
@@ -398,7 +424,9 @@ def register_powertoys_os_tools(
         description="Terminate the process bound to a local TCP dev port (e.g. 3000 or 8080). Requires user confirmation.",
         parameters={
             "type": "object",
-            "properties": {"port": {"type": "integer", "description": "TCP port to free."}},
+            "properties": {
+                "port": {"type": "integer", "description": "TCP port to free."}
+            },
             "required": ["port"],
         },
         tier=PermissionTier.CONFIRM,
@@ -407,7 +435,12 @@ def register_powertoys_os_tools(
     def kill_dev_port(port: int) -> dict[str, Any]:
         procs = find_processes_on_port(port)
         if not procs:
-            return {"ok": True, "port": port, "killed": [], "note": "Port was already free."}
+            return {
+                "ok": True,
+                "port": port,
+                "killed": [],
+                "note": "Port was already free.",
+            }
         killed: list[dict[str, Any]] = []
         for item in procs:
             try:
@@ -436,9 +469,15 @@ def register_powertoys_os_tools(
         if action in ("dark_mode", "light_mode"):
             light_val = 1 if action == "light_mode" else 0
             key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, "AppsUseLightTheme", 0, winreg.REG_DWORD, light_val)
-                winreg.SetValueEx(key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, light_val)
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(
+                    key, "AppsUseLightTheme", 0, winreg.REG_DWORD, light_val
+                )
+                winreg.SetValueEx(
+                    key, "SystemUsesLightTheme", 0, winreg.REG_DWORD, light_val
+                )
             return {"ok": True, "windows_theme": action}
 
         # network_info
@@ -466,4 +505,8 @@ def register_powertoys_os_tools(
         except Exception:
             pass
 
-        return {"ok": True, "local_ip": local_ip, "wifi_ssid": wifi_ssid or "Ethernet/Offline"}
+        return {
+            "ok": True,
+            "local_ip": local_ip,
+            "wifi_ssid": wifi_ssid or "Ethernet/Offline",
+        }

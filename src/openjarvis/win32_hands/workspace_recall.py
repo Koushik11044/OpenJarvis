@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import ctypes
-from datetime import datetime, timedelta, timezone
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
-from openjarvis.win32_hands.config import JarvisConfig
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
-from openjarvis.win32_hands.memory_store import MemoryStore
 from openjarvis.win32_hands.browser import launch_in_browser
 from openjarvis.win32_hands.chrome_bridge import ChromeBridgeHub
-from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker, _get_hwnd_title, _is_jarvis_title
+from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.desktop_agent import (
+    ExternalWindowTracker,
+    _get_hwnd_title,
+    _is_jarvis_title,
+)
+from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 _PRIVATE_TITLE_RE = re.compile(
     r"\b(?:inprivate|incognito|private\s+browsing|1password|bitwarden|keepass|password\s+manager|bank\s+login)\b",
@@ -41,7 +45,11 @@ def _list_visible_windows() -> list[str]:
     def _cb(hwnd: int, _lp: int) -> bool:
         if user32.IsWindowVisible(hwnd):
             t = _get_hwnd_title(int(hwnd))
-            if t and not is_private_window_title(t) and t not in ("Program Manager", "Settings"):
+            if (
+                t
+                and not is_private_window_title(t)
+                and t not in ("Program Manager", "Settings")
+            ):
                 titles.append(t)
         return True
 
@@ -114,15 +122,22 @@ def register_workspace_recall_tools(
         parameters={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Optional keyword (e.g. 'GitHub', 'pdf', 'Dijkstra')."},
-                "hours_back": {"type": "integer", "description": "Lookback window in hours (default 12)."},
+                "query": {
+                    "type": "string",
+                    "description": "Optional keyword (e.g. 'GitHub', 'pdf', 'Dijkstra').",
+                },
+                "hours_back": {
+                    "type": "integer",
+                    "description": "Lookback window in hours (default 12).",
+                },
             },
         },
         tier=PermissionTier.AUTO_READ,
     )
     def search_activity_recall(query: str = "", hours_back: int = 12) -> dict[str, Any]:
         since = (
-            datetime.now(timezone.utc) - timedelta(hours=max(1, min(720, int(hours_back))))
+            datetime.now(timezone.utc)
+            - timedelta(hours=max(1, min(720, int(hours_back))))
         ).isoformat()
         events = store.search_activity_events(query=query, since_iso=since, limit=25)
         return {"count": len(events), "hours_back": hours_back, "events": events}
@@ -136,7 +151,10 @@ def register_workspace_recall_tools(
         parameters={
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Snapshot name (e.g. 'OS Exam Prep', 'Web Dev')."},
+                "name": {
+                    "type": "string",
+                    "description": "Snapshot name (e.g. 'OS Exam Prep', 'Web Dev').",
+                },
                 "folders": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -165,7 +183,9 @@ def register_workspace_recall_tools(
                 for t in raw_tabs[:20]:
                     u = str(t.get("url") or "")
                     if u.startswith(("http://", "https://")):
-                        chrome_tabs.append({"title": str(t.get("title") or ""), "url": u})
+                        chrome_tabs.append(
+                            {"title": str(t.get("title") or ""), "url": u}
+                        )
             except Exception:
                 pass
         for u in extra_urls or []:
@@ -208,7 +228,9 @@ def register_workspace_recall_tools(
         description="Restore a previously saved workspace snapshot (reopens saved Chrome tabs, folders, and apps).",
         parameters={
             "type": "object",
-            "properties": {"name": {"type": "string", "description": "Snapshot name to restore."}},
+            "properties": {
+                "name": {"type": "string", "description": "Snapshot name to restore."}
+            },
             "required": ["name"],
         },
         tier=PermissionTier.AUTO_SAFE,
@@ -236,7 +258,11 @@ def register_workspace_recall_tools(
                 opened_folders += 1
 
         opened_apps = 0
-        allowed_app_bins = {"code": "code", "spotify": "spotify", "notepad": "notepad.exe"}
+        allowed_app_bins = {
+            "code": "code",
+            "spotify": "spotify",
+            "notepad": "notepad.exe",
+        }
         for app_name in p.get("apps", [])[:4]:
             bin_name = allowed_app_bins.get(str(app_name).lower())
             if not bin_name:

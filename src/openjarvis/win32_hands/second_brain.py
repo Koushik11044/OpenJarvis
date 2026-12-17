@@ -7,14 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
-from openjarvis.win32_hands.memory_store import MemoryStore
 from openjarvis.win32_hands.documents import extract_document_text, resolve_user_file
+from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 _INDEXABLE_EXTS = {".pdf", ".docx", ".md", ".txt", ".py", ".js", ".ts", ".csv", ".json"}
 
 
-def _split_sliding_chunks(text: str, prefix: str, chunk_chars: int = 900, overlap: int = 120) -> list[tuple[str, str]]:
+def _split_sliding_chunks(
+    text: str, prefix: str, chunk_chars: int = 900, overlap: int = 120
+) -> list[tuple[str, str]]:
     clean = text.strip()
     if not clean:
         return []
@@ -69,7 +71,10 @@ def index_target_sync(raw_target: str, store: MemoryStore) -> dict[str, Any]:
     else:
         for fp in cand.rglob("*"):
             if fp.is_file() and fp.suffix.lower() in _INDEXABLE_EXTS:
-                if not any(p in fp.parts for p in (".git", ".venv", "node_modules", "__pycache__")):
+                if not any(
+                    p in fp.parts
+                    for p in (".git", ".venv", "node_modules", "__pycache__")
+                ):
                     files_to_index.append(fp)
             if len(files_to_index) >= 60:
                 break
@@ -80,7 +85,9 @@ def index_target_sync(raw_target: str, store: MemoryStore) -> dict[str, Any]:
         try:
             chunks = chunk_file_for_second_brain(fp)
             if chunks:
-                total_chunks += store.replace_kb_chunks_for_source(str(fp), fp.name, chunks)
+                total_chunks += store.replace_kb_chunks_for_source(
+                    str(fp), fp.name, chunks
+                )
                 indexed_files += 1
         except Exception:
             continue
@@ -128,8 +135,14 @@ def register_second_brain_tools(
         parameters={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Concept, question, or keywords to retrieve."},
-                "limit": {"type": "integer", "description": "Max cited passages to return (default 5)."},
+                "query": {
+                    "type": "string",
+                    "description": "Concept, question, or keywords to retrieve.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max cited passages to return (default 5).",
+                },
             },
             "required": ["query"],
         },

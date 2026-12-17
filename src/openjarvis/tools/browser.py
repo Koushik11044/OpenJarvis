@@ -12,7 +12,6 @@ from openjarvis.core.types import ToolResult
 from openjarvis.tools._paths import resolve_allowed_dirs
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
-
 _T = TypeVar("_T")
 
 
@@ -63,9 +62,9 @@ class _BrowserSession:
 
     def run(self, fn: Callable[[Any], _T], *args: Any, **kwargs: Any) -> _T:
         """Run any sync Playwright operation on the single dedicated browser thread."""
-        return self._get_executor().submit(
-            lambda: fn(self.page, *args, **kwargs)
-        ).result()
+        return (
+            self._get_executor().submit(lambda: fn(self.page, *args, **kwargs)).result()
+        )
 
     def _close_sync(self) -> None:
         if self._browser:
@@ -163,6 +162,7 @@ class BrowserNavigateTool(BaseTool):
             )
 
         try:
+
             def _nav(page: Any) -> tuple[str, str, int | None]:
                 response = page.goto(url, wait_until=wait_for)
                 title = page.title()
@@ -496,6 +496,7 @@ class BrowserTypeTool(BaseTool):
         clear = params.get("clear", True)
 
         try:
+
             def _do_type(page: Any) -> None:
                 if clear:
                     page.fill(selector, text)

@@ -12,8 +12,8 @@ from typing import Any
 import pyperclip
 
 from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.memory_store import MemoryStore
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 _LIKELY_SECRET_RE = re.compile(
     r"(?:"
@@ -48,7 +48,9 @@ def detect_clipboard_suggestions(text: str) -> list[dict[str, str]]:
                 "prompt": "Analyze and fix the error/stacktrace I just copied to my clipboard.",
             }
         ]
-    if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
+    if (s.startswith("{") and s.endswith("}")) or (
+        s.startswith("[") and s.endswith("]")
+    ):
         if len(s) >= 35:
             return [
                 {
@@ -77,7 +79,10 @@ def classify_clipboard_text(text: str) -> str:
     s = text.strip()
     if s.startswith(("http://", "https://")) and "\n" not in s:
         return "url"
-    if any(tok in s for tok in ("def ", "function ", "const ", "import ", "SELECT ", "{", "=>")):
+    if any(
+        tok in s
+        for tok in ("def ", "function ", "const ", "import ", "SELECT ", "{", "=>")
+    ):
         return "code"
     return "text"
 
@@ -140,12 +145,16 @@ class ClipboardVaultWatcher:
                 if cur and cur != self._last_seen:
                     self._last_seen = cur
                     if is_safe_to_vault(cur):
-                        self.store.add_clipboard_entry(cur, kind=classify_clipboard_text(cur))
+                        self.store.add_clipboard_entry(
+                            cur, kind=classify_clipboard_text(cur)
+                        )
                         if self.bus is not None and self._loop is not None:
                             suggestions = detect_clipboard_suggestions(cur)
                             if suggestions:
                                 asyncio.run_coroutine_threadsafe(
-                                    self.bus.emit("context_suggestion", items=suggestions),
+                                    self.bus.emit(
+                                        "context_suggestion", items=suggestions
+                                    ),
                                     self._loop,
                                 )
             except Exception:
@@ -166,13 +175,18 @@ def register_clipboard_vault_tools(registry: ToolRegistry, store: MemoryStore) -
                     "type": "string",
                     "description": "Optional keyword filter (leave empty to list most recent copied items).",
                 },
-                "limit": {"type": "integer", "description": "Max items to return (default 8)."},
+                "limit": {
+                    "type": "integer",
+                    "description": "Max items to return (default 8).",
+                },
             },
         },
         tier=PermissionTier.AUTO_READ,
     )
     def search_clipboard_vault(query: str = "", limit: int = 8) -> dict[str, Any]:
-        items = store.search_clipboard_entries(query=query, limit=max(1, min(25, int(limit))))
+        items = store.search_clipboard_entries(
+            query=query, limit=max(1, min(25, int(limit)))
+        )
         return {"count": len(items), "items": items}
 
     @registry.register(
@@ -180,7 +194,12 @@ def register_clipboard_vault_tools(registry: ToolRegistry, store: MemoryStore) -
         description="Copy a saved clipboard history item back onto the active Windows clipboard by its ID.",
         parameters={
             "type": "object",
-            "properties": {"entry_id": {"type": "integer", "description": "Clipboard vault entry ID."}},
+            "properties": {
+                "entry_id": {
+                    "type": "integer",
+                    "description": "Clipboard vault entry ID.",
+                }
+            },
             "required": ["entry_id"],
         },
         tier=PermissionTier.AUTO_SAFE,

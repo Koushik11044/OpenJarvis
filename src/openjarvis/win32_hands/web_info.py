@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import html
 import re
+import xml.etree.ElementTree as ET
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
-import xml.etree.ElementTree as ET
 
-from bs4 import BeautifulSoup
 import httpx
+from bs4 import BeautifulSoup
 
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
@@ -67,21 +67,34 @@ def _clean_snippet(raw_text: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()[:400]
 
 
-def _search_rss_sync(query: str, limit: int, *, news_preferred: bool) -> list[dict[str, str]]:
+def _search_rss_sync(
+    query: str, limit: int, *, news_preferred: bool
+) -> list[dict[str, str]]:
     """Query open Google News / Bing Search RSS feeds as a resilient non-bot-gated fallback."""
     endpoints: list[tuple[str, dict[str, str]]] = [
         ("https://www.bing.com/search", {"q": query, "format": "rss"}),
-        ("https://news.google.com/rss/search", {"q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en"}),
+        (
+            "https://news.google.com/rss/search",
+            {"q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en"},
+        ),
     ]
     if news_preferred:
         endpoints.reverse()
 
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
     results: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     for endpoint, params in endpoints:
         try:
-            r = httpx.get(endpoint, params=params, headers=headers, timeout=8.0, follow_redirects=True)
+            r = httpx.get(
+                endpoint,
+                params=params,
+                headers=headers,
+                timeout=8.0,
+                follow_redirects=True,
+            )
             if r.status_code != 200 or "<item" not in r.text:
                 continue
             root = ET.fromstring(r.text)
@@ -111,7 +124,9 @@ def _search_ddg_sync(query: str, limit: int = 5) -> list[dict[str, str]]:
         ddgs_cls = _DDGS
     except ImportError:
         try:
-            from duckduckgo_search import DDGS as _LegacyDDGS  # type: ignore[import-not-found]
+            from duckduckgo_search import (
+                DDGS as _LegacyDDGS,  # type: ignore[import-not-found]
+            )
 
             ddgs_cls = _LegacyDDGS
         except ImportError:
@@ -132,7 +147,9 @@ def _search_ddg_sync(query: str, limit: int = 5) -> list[dict[str, str]]:
                         else list(ddgs.text(query, max_results=capped))
                     )
                 for it in items:
-                    clean_url = _unwrap_search_url(str(it.get("href") or it.get("url") or ""))
+                    clean_url = _unwrap_search_url(
+                        str(it.get("href") or it.get("url") or "")
+                    )
                     if not clean_url or clean_url in seen_urls:
                         continue
                     seen_urls.add(clean_url)
@@ -140,7 +157,9 @@ def _search_ddg_sync(query: str, limit: int = 5) -> list[dict[str, str]]:
                         {
                             "title": _clean_snippet(str(it.get("title", ""))),
                             "url": clean_url,
-                            "snippet": _clean_snippet(str(it.get("body") or it.get("snippet") or "")),
+                            "snippet": _clean_snippet(
+                                str(it.get("body") or it.get("snippet") or "")
+                            ),
                         }
                     )
                     if len(collected) >= capped:
@@ -181,7 +200,9 @@ def _search_ddg_sync(query: str, limit: int = 5) -> list[dict[str, str]]:
                     {
                         "title": _clean_snippet(a_tag.get_text(" ", strip=True)),
                         "url": clean_url,
-                        "snippet": _clean_snippet(snip.get_text(" ", strip=True) if snip else ""),
+                        "snippet": _clean_snippet(
+                            snip.get_text(" ", strip=True) if snip else ""
+                        ),
                     }
                 )
     except Exception:
@@ -207,20 +228,32 @@ def _extract_readable_html(html_text: str, max_chars: int = 8000) -> str:
         except Exception:
             pass
     soup = BeautifulSoup(raw_html, "html.parser")
-    for tag in soup(["script", "style", "noscript", "nav", "footer", "header", "aside"]):
+    for tag in soup(
+        ["script", "style", "noscript", "nav", "footer", "header", "aside"]
+    ):
         tag.decompose()
     return re.sub(r"\s+", " ", soup.get_text(" ", strip=True))[:max_chars]
 
 
-async def _fetch_clean_excerpt(client: httpx.AsyncClient, hit: dict[str, str], max_chars: int = 2000) -> dict[str, str]:
+async def _fetch_clean_excerpt(
+    client: httpx.AsyncClient, hit: dict[str, str], max_chars: int = 2000
+) -> dict[str, str]:
     url = hit.get("url", "")
     try:
         resp = await client.get(url, timeout=7.5)
         resp.raise_for_status()
         prose = _extract_readable_html(resp.text, max_chars=max_chars)
-        return {"title": hit.get("title", ""), "url": url, "excerpt": prose or hit.get("snippet", "")}
+        return {
+            "title": hit.get("title", ""),
+            "url": url,
+            "excerpt": prose or hit.get("snippet", ""),
+        }
     except Exception:
-        return {"title": hit.get("title", ""), "url": url, "excerpt": hit.get("snippet", "")}
+        return {
+            "title": hit.get("title", ""),
+            "url": url,
+            "excerpt": hit.get("snippet", ""),
+        }
 
 
 def register_web_tools(registry: ToolRegistry) -> None:
@@ -253,7 +286,10 @@ def register_web_tools(registry: ToolRegistry) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Research or technical question to investigate."},
+                "query": {
+                    "type": "string",
+                    "description": "Research or technical question to investigate.",
+                },
                 "max_sources": {
                     "type": "integer",
                     "description": "Number of top pages to read concurrently (default 3, max 4).",
@@ -272,7 +308,9 @@ def register_web_tools(registry: ToolRegistry) -> None:
             follow_redirects=True,
             headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
         ) as client:
-            sources = await asyncio.gather(*(_fetch_clean_excerpt(client, h) for h in hits))
+            sources = await asyncio.gather(
+                *(_fetch_clean_excerpt(client, h) for h in hits)
+            )
         return {"query": query, "sources": list(sources)}
 
     @registry.register(
@@ -281,7 +319,10 @@ def register_web_tools(registry: ToolRegistry) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Full HTTP/HTTPS URL to read."},
+                "url": {
+                    "type": "string",
+                    "description": "Full HTTP/HTTPS URL to read.",
+                },
             },
             "required": ["url"],
         },
@@ -295,7 +336,10 @@ def register_web_tools(registry: ToolRegistry) -> None:
             target_url = f"https://{target_url}"
         scheme = target_url.split("://", 1)[0].lower()
         if scheme not in ("http", "https"):
-            return {"ok": False, "error": f"Unsupported URL scheme '{scheme}'; only http/https allowed."}
+            return {
+                "ok": False,
+                "error": f"Unsupported URL scheme '{scheme}'; only http/https allowed.",
+            }
 
         async with httpx.AsyncClient(
             timeout=20.0,
@@ -337,22 +381,34 @@ def register_web_tools(registry: ToolRegistry) -> None:
                     ip_data = ip_resp.json()
                     lat = ip_data.get("latitude")
                     lon = ip_data.get("longitude")
-                    resolved_name = f"{ip_data.get('city', '')}, {ip_data.get('country_name', '')}".strip(", ")
+                    resolved_name = f"{ip_data.get('city', '')}, {ip_data.get('country_name', '')}".strip(
+                        ", "
+                    )
 
             if lat is None or lon is None:
                 search_name = target_city or "New Delhi"
                 geo_resp = await client.get(
                     "https://geocoding-api.open-meteo.com/v1/search",
-                    params={"name": search_name, "count": 1, "language": "en", "format": "json"},
+                    params={
+                        "name": search_name,
+                        "count": 1,
+                        "language": "en",
+                        "format": "json",
+                    },
                 )
                 geo_resp.raise_for_status()
                 results = geo_resp.json().get("results") or []
                 if not results:
-                    return {"ok": False, "error": f"Could not find coordinates for '{search_name}'."}
+                    return {
+                        "ok": False,
+                        "error": f"Could not find coordinates for '{search_name}'.",
+                    }
                 top = results[0]
                 lat = top["latitude"]
                 lon = top["longitude"]
-                resolved_name = f"{top.get('name')}, {top.get('country', '')}".strip(", ")
+                resolved_name = f"{top.get('name')}, {top.get('country', '')}".strip(
+                    ", "
+                )
 
             wx_resp = await client.get(
                 "https://api.open-meteo.com/v1/forecast",
@@ -380,5 +436,7 @@ def register_web_tools(registry: ToolRegistry) -> None:
             "wind_kmh": cur.get("wind_speed_10m"),
             "today_high_c": (daily.get("temperature_2m_max") or [None])[0],
             "today_low_c": (daily.get("temperature_2m_min") or [None])[0],
-            "rain_chance_percent": (daily.get("precipitation_probability_max") or [None])[0],
+            "rain_chance_percent": (
+                daily.get("precipitation_probability_max") or [None]
+            )[0],
         }

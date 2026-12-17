@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import fnmatch
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from openjarvis.win32_hands.cli_compressor import run_compressed_cli
@@ -68,7 +68,9 @@ def register_dev_tools(registry: ToolRegistry) -> None:
         },
         tier=PermissionTier.AUTO_READ,
     )
-    def git_repo_inspect(action: str = "status", repo_path: str = ".") -> dict[str, Any]:
+    def git_repo_inspect(
+        action: str = "status", repo_path: str = "."
+    ) -> dict[str, Any]:
         target = Path(repo_path).expanduser().resolve()
         if not target.exists():
             return {"ok": False, "error": f"Path does not exist: {target}"}
@@ -85,7 +87,8 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             return {
                 "ok": False,
                 "repo": str(target),
-                "error": res["stderr"].strip() or "Not a Git repository or Git not installed.",
+                "error": res["stderr"].strip()
+                or "Not a Git repository or Git not installed.",
             }
         return {
             "ok": True,
@@ -101,7 +104,10 @@ def register_dev_tools(registry: ToolRegistry) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Substring or symbol to search for."},
+                "query": {
+                    "type": "string",
+                    "description": "Substring or symbol to search for.",
+                },
                 "folder": {
                     "type": "string",
                     "description": "Root project directory to search (default '.').",
@@ -190,11 +196,20 @@ def register_dev_tools(registry: ToolRegistry) -> None:
                         except ValueError:
                             continue
                         rg_hits.append(
-                            {"file": f_str, "line": lnum, "snippet": txt_str.strip()[:180]}
+                            {
+                                "file": f_str,
+                                "line": lnum,
+                                "snippet": txt_str.strip()[:180],
+                            }
                         )
                         if len(rg_hits) >= 30:
                             break
-                    return {"ok": True, "count": len(rg_hits), "matches": rg_hits, "engine": "ripgrep"}
+                    return {
+                        "ok": True,
+                        "count": len(rg_hits),
+                        "matches": rg_hits,
+                        "engine": "ripgrep",
+                    }
             except Exception:
                 pass
 
@@ -203,7 +218,9 @@ def register_dev_tools(registry: ToolRegistry) -> None:
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in _SKIP_CODE_DIRS]
             for fn in filenames:
-                if file_pattern and not fnmatch.fnmatch(fn.lower(), file_pattern.lower()):
+                if file_pattern and not fnmatch.fnmatch(
+                    fn.lower(), file_pattern.lower()
+                ):
                     continue
                 fpath = Path(dirpath) / fn
                 if fpath.suffix.lower() in _BINARY_EXTS:
@@ -211,7 +228,9 @@ def register_dev_tools(registry: ToolRegistry) -> None:
                 try:
                     if fpath.stat().st_size > 1_500_000:
                         continue
-                    lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    lines = fpath.read_text(
+                        encoding="utf-8", errors="ignore"
+                    ).splitlines()
                 except OSError:
                     continue
                 for idx, line in enumerate(lines, start=1):
@@ -233,7 +252,10 @@ def register_dev_tools(registry: ToolRegistry) -> None:
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Folder or file path to open."},
+                "path": {
+                    "type": "string",
+                    "description": "Folder or file path to open.",
+                },
                 "editor": {
                     "type": "string",
                     "enum": ["code", "wt", "explorer"],
@@ -254,7 +276,10 @@ def register_dev_tools(registry: ToolRegistry) -> None:
             return {"ok": True, "opened": str(target), "editor": "explorer"}
         if editor == "wt":
             exe = shutil.which("wt") or "wt.exe"
-            subprocess.Popen([exe, "-d", str(target if target.is_dir() else target.parent)], shell=False)  # noqa: S603
+            subprocess.Popen(
+                [exe, "-d", str(target if target.is_dir() else target.parent)],
+                shell=False,
+            )  # noqa: S603
             return {"ok": True, "opened": str(target), "editor": "wt"}
 
         code_exe = shutil.which("code") or shutil.which("code.cmd")

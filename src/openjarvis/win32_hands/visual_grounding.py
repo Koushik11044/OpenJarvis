@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
-from ctypes import wintypes
 import io
+from ctypes import wintypes
 from typing import Any
 
 import mss
 from PIL import Image, ImageDraw, ImageFont
 
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry, ToolResult
 from openjarvis.win32_hands.app_hands import get_window_frame_bounds
-from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker, ensure_per_monitor_dpi_aware
+from openjarvis.win32_hands.desktop_agent import (
+    ExternalWindowTracker,
+    ensure_per_monitor_dpi_aware,
+)
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry, ToolResult
 from openjarvis.win32_hands.uia_bridge import (
     _CONTROL_TYPES,
     _SENSITIVE_LABEL_RE,
@@ -46,7 +49,9 @@ def annotate_image_with_marks(
         pill_w = 8 + len(tag_txt) * 7
         pill_h = 16
         py = max(0, y1 - pill_h if y1 >= pill_h else y1)
-        draw.rectangle([x1, py, x1 + pill_w, py + pill_h], fill=(4, 12, 24), outline=(0, 240, 255))
+        draw.rectangle(
+            [x1, py, x1 + pill_w, py + pill_h], fill=(4, 12, 24), outline=(0, 240, 255)
+        )
         draw.text((x1 + 4, py + 1), tag_txt, fill=(16, 239, 176), font=font)
 
     return annotated
@@ -73,15 +78,24 @@ def _capture_set_of_marks_sync(
     ensure_per_monitor_dpi_aware()
     hwnd, title = _resolve_target_hwnd(window_query, tracker)
     if not hwnd:
-        return ToolResult(output={"ok": False, "error": f"No open window matching '{window_query}'."})
+        return ToolResult(
+            output={"ok": False, "error": f"No open window matching '{window_query}'."}
+        )
 
     fb = get_window_frame_bounds(hwnd)
     if fb[2] > 20 and fb[3] > 20:
-        wx, wy, ww, wh = int(fb[0]), int(fb[1]), max(80, int(fb[2])), max(80, int(fb[3]))
+        wx, wy, ww, wh = (
+            int(fb[0]),
+            int(fb[1]),
+            max(80, int(fb[2])),
+            max(80, int(fb[3])),
+        )
     else:
         win_rect = wintypes.RECT()
         if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(win_rect)):
-            return ToolResult(output={"ok": False, "error": "Could not read window bounds."})
+            return ToolResult(
+                output={"ok": False, "error": "Could not read window bounds."}
+            )
         wx, wy = int(win_rect.left), int(win_rect.top)
         ww = max(80, int(win_rect.right - win_rect.left))
         wh = max(80, int(win_rect.bottom - win_rect.top))
@@ -207,8 +221,14 @@ def register_visual_grounding_tools(
         parameters={
             "type": "object",
             "properties": {
-                "mark_id": {"type": "integer", "description": "Numbered `[mark_id]` tag from Set-of-Marks."},
-                "value": {"type": "string", "description": "Optional text to enter if the marked control is an Edit input."},
+                "mark_id": {
+                    "type": "integer",
+                    "description": "Numbered `[mark_id]` tag from Set-of-Marks.",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Optional text to enter if the marked control is an Edit input.",
+                },
             },
             "required": ["mark_id"],
         },
@@ -217,7 +237,10 @@ def register_visual_grounding_tools(
     async def invoke_marked_element(mark_id: int, value: str = "") -> dict[str, Any]:
         target = som_cache.marks.get(int(mark_id))
         if not target or not som_cache.hwnd:
-            return {"ok": False, "error": f"Mark [{mark_id}] not found. Call `inspect_screen_set_of_marks` first."}
+            return {
+                "ok": False,
+                "error": f"Mark [{mark_id}] not found. Call `inspect_screen_set_of_marks` first.",
+            }
         ctrl_name = str(target["name"])
         if _SENSITIVE_LABEL_RE.search(ctrl_name):
             return {
