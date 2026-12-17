@@ -3884,3 +3884,228 @@ def test_mark_xi_perf_and_bugfix_regressions(
         trace_store2.close()
         store1.close()
         store2.close()
+
+
+def test_mark_xii_router_cooldown_freefall_chrome_and_hud_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify LiteLLM 429 cooldown & free-first order, unlinked Chrome Fallbacks, Freefall redact, and HUD health."""
+    import asyncio
+    import json
+    import shutil
+    import subprocess
+    import time as py_time
+    from types import SimpleNamespace
+
+    import openjarvis.win32_hands.chrome_bridge as chrome_mod
+    import openjarvis.win32_hands.smtc_media as smtc_mod
+    import openjarvis.win32_hands.uia_bridge as uia_mod
+    from openjarvis.engine.litellm_router import LiteLLMRouterBridge
+    from openjarvis.win32_hands.chrome_bridge import (
+        ChromeBridgeHub,
+        register_chrome_bridge_tools,
+    )
+    from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker
+    from openjarvis.win32_hands.permissions import ToolRegistry
+
+    # 1. LiteLLMRouterBridge free-first ordering, <5ms 429 cooldown skip, and all-in-cooldown fallback
+    monkeypatch.setenv("LLM_PROVIDER", "litellm")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_fake_1")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi_fake_1")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyFake_1")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-fake_1")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-paid-fake_1")
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    monkeypatch.delenv("FREE_LLM_BASE_URL", raising=False)
+
+    bridge = LiteLLMRouterBridge()
+    groups = bridge.configured_groups()
+    assert groups[-1] == "openai-tier"
+    assert groups.index("groq-primary") < groups.index("nvidia-nim-tier")
+    assert groups.index("nvidia-nim-tier") < groups.index("gemini-tier")
+    assert groups.index("openrouter-tier") < groups.index("local-mx330")
+    assert groups.index("local-mx330") < groups.index("openai-tier")
+
+    # DualGearEngine text & multimodal order also keep paid openai last
+    dg = DualGearEngine()
+    assert dg._provider_order(multimodal=False)[-1] == "openai"
+    assert dg._provider_order(multimodal=True)[-1] == "openai"
+
+    router_obj = bridge._ensure_router()
+    called_groups: list[str] = []
+
+    def _fake_completion(**kw: Any) -> Any:
+        grp = str(kw["model"])
+        called_groups.append(grp)
+        if grp == "groq-primary":
+            exc = RuntimeError("HTTP 429 rate_limit exceeded")
+            exc.status_code = 429  # type: ignore[attr-defined]
+            raise exc
+        return SimpleNamespace(
+            model="groq/openai/gpt-oss-20b",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="Free backup ok", tool_calls=[]),
+                    finish_reason="stop",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(router_obj, "completion", _fake_completion)
+    first_res = bridge.generate([Message(role=Role.USER, content="ping")], tools=None)
+    assert first_res["content"] == "Free backup ok"
+    assert called_groups == ["groq-primary", "groq-backup"]
+    assert "groq-primary" in bridge._group_cooldown_until
+
+    called_groups.clear()
+    t0 = py_time.perf_counter()
+    second_res = bridge.generate(
+        [Message(role=Role.USER, content="ping 2")], tools=None
+    )
+    skip_ms = (py_time.perf_counter() - t0) * 1000.0
+    assert second_res["content"] == "Free backup ok"
+    assert called_groups == ["groq-backup"]
+    assert skip_ms < 5.0
+
+    # All-in-cooldown fallback still returns ordered candidates instead of empty
+    future = py_time.monotonic() + 60.0
+    for g in groups:
+        bridge._group_cooldown_until[g] = future
+    assert bridge._candidate_groups(multimodal=False) == list(dict.fromkeys(groups))
+    bridge.clear_cooldowns()
+    assert bridge._group_cooldown_until == {}
+
+    # 2. chrome_tabs_and_page works gracefully when hub.is_connected == False
+    reg = ToolRegistry()
+    hub = ChromeBridgeHub()
+    tracker = ExternalWindowTracker()
+    cfg = JarvisConfig(default_browser="chrome")
+    register_chrome_bridge_tools(reg, hub, tracker, cfg)
+    assert hub.is_connected is False
+    chrome_tool = reg.get("chrome_tabs_and_page")
+    assert chrome_tool is not None
+
+    monkeypatch.setattr(
+        chrome_mod,
+        "launch_in_browser",
+        lambda url, browser, _cfg: {
+            "ok": True,
+            "url": url,
+            "browser": browser,
+            "via": "browser_launch",
+        },
+    )
+    nav_res = asyncio.run(
+        chrome_tool.handler(action="navigate_tab", tab_query="youtube")
+    )
+    assert nav_res["ok"] is True and "youtube.com" in nav_res["url"]
+
+    monkeypatch.setattr(
+        chrome_mod,
+        "_find_chrome_window",
+        lambda _tr: (4242, "Google Gemini - Google Chrome"),
+    )
+    monkeypatch.setattr(
+        uia_mod,
+        "inspect_window_controls_sync",
+        lambda _q, _tr, _lim=40: {
+            "controls": [
+                {"type": "TabItem", "name": "Google Gemini"},
+                {"type": "Edit", "name": "Ask Gemini"},
+            ]
+        },
+    )
+    read_res = asyncio.run(chrome_tool.handler(action="read_tab"))
+    assert read_res["ok"] is True
+    assert read_res["extension_connected"] is False
+    assert read_res["via"] == "freefall_win32_uia"
+    assert "Google Gemini" in read_res["text_snippet"]
+
+    async def _fake_smtc() -> dict[str, Any]:
+        return {"status": "playing", "title": "Cornfield Chase"}
+
+    monkeypatch.setattr(smtc_mod, "query_active_smtc_media", _fake_smtc)
+    play_res = asyncio.run(
+        chrome_tool.handler(action="media_control", text_or_target="play")
+    )
+    assert play_res["ok"] is True and play_res["already_playing"] is True
+    assert play_res["via"] == "smtc_media"
+
+    monkeypatch.setattr(chrome_mod, "_tap_media_vk", lambda _vk: True)
+    next_res = asyncio.run(
+        chrome_tool.handler(action="media_control", text_or_target="next")
+    )
+    assert next_res["ok"] is True and next_res["key_dispatched"] is True
+    assert next_res["via"] == "win32_media_key"
+
+    # type_in_tab with mocked Win32 focus_and_paste_text (bypassing PYTEST_CURRENT_TEST guard)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(
+        chrome_mod, "switch_chrome_tab_via_shortcut", lambda _q, _tr: {"ok": True}
+    )
+    monkeypatch.setattr(
+        chrome_mod,
+        "focus_and_paste_text",
+        lambda text, **_kw: {"ok": True, "typed": text},
+    )
+    type_res = asyncio.run(
+        chrome_tool.handler(
+            action="type_in_tab", tab_query="active", text_or_target="hello world"
+        )
+    )
+    assert type_res["ok"] is True
+    assert type_res["extension_connected"] is False
+    assert type_res["via"] == "freefall_win32_focus_paste"
+
+    # 3. DesktopSecurityGuard.scrub_outbound_text integrates freefall.redact
+    guard = DesktopSecurityGuard()
+    assert guard._ff_redact_mod is not None
+    scrubbed = guard.scrub_outbound_text(
+        "Bearer ghp_1234567890abcdef1234567890abcdef "
+        "https://alice:s3cr3tp4ss@proxy.local:8080/api?api_key=my_secret_token_99 "
+        "plain_status=ok"
+    )
+    assert "ghp_1234567890" not in scrubbed
+    assert "s3cr3tp4ss" not in scrubbed
+    assert "my_secret_token_99" not in scrubbed
+    assert "plain_status=ok" in scrubbed
+
+    # 4. hud/renderer.js updateHealthDotStatus treats unlinked Chrome as "ready" unless chromeAuthError
+    root = Path(__file__).resolve().parents[2]
+    renderer_js = (root / "hud" / "renderer.js").read_text(encoding="utf-8")
+    index_html = (root / "hud" / "index.html").read_text(encoding="utf-8")
+    assert "FREEFALL WIN32" in index_html
+    assert 'telChrome.textContent = "FREEFALL WIN32"' in renderer_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    probe_js = (
+        "const fs = require('fs');\n"
+        "const vm = require('vm');\n"
+        "const src = fs.readFileSync(process.argv[1], 'utf8');\n"
+        "const s = src.indexOf('function setHealthDotState');\n"
+        "const e = src.indexOf('async function refreshHealthStatus');\n"
+        "if (s < 0 || e <= s) throw new Error('Health dot functions missing');\n"
+        "const hudHealthDot = { className: '', title: '' };\n"
+        "const ctx = { hudHealthDot };\n"
+        "vm.runInNewContext(src.slice(s, e), ctx);\n"
+        "ctx.updateHealthDotStatus({ backendOk: true, llmOk: true, chromeOk: false, chromeAuthError: false });\n"
+        "const unlinked = { className: hudHealthDot.className, title: hudHealthDot.title };\n"
+        "ctx.updateHealthDotStatus({ backendOk: true, llmOk: true, chromeOk: false, chromeAuthError: true });\n"
+        "const authErr = { className: hudHealthDot.className, title: hudHealthDot.title };\n"
+        "console.log(JSON.stringify({ unlinked, authErr }));\n"
+    )
+    proc = subprocess.run(
+        [node_bin, "-e", probe_js, str(root / "hud" / "renderer.js")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    health_out = json.loads(proc.stdout.strip())
+    assert health_out["unlinked"]["className"] == "health-dot state-ready"
+    assert "Chrome extension optional" in health_out["unlinked"]["title"]
+    assert health_out["authErr"]["className"] == "health-dot state-degraded"
+    assert "Chrome Bridge token mismatch" in health_out["authErr"]["title"]

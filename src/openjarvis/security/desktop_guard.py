@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Any
 
 from openjarvis.security.injection_scanner import InjectionScanner
 from openjarvis.security.scanner import PIIScanner, SecretScanner
@@ -17,15 +18,22 @@ _HANDS_OFF_APPS: dict[str, str] = {
     "powershell_ise": "PowerShell ISE",
     "pwsh": "PowerShell 7",
     "windowsterminal": "Windows Terminal",
+    "wt": "Windows Terminal",
     "openconsole": "Windows Console",
     "conhost": "Console Host",
+    "conemu": "ConEmu",
+    "conemu64": "ConEmu",
+    "cmder": "Cmder",
     "wsl": "WSL",
     "wslhost": "WSL Host",
     "wslg": "WSL GUI",
     "mintty": "Git Bash (mintty)",
+    "git-bash": "Git Bash",
     "alacritty": "Alacritty",
     "wezterm-gui": "WezTerm",
     "wezterm": "WezTerm",
+    "kitty": "KiTTY",
+    "ghostty": "Ghostty",
     "hyper": "Hyper",
     "tabby": "Tabby",
     "warp": "Warp Terminal",
@@ -44,7 +52,7 @@ _HANDS_OFF_APPS: dict[str, str] = {
 }
 
 _HANDS_OFF_TITLES_RE = re.compile(
-    r"\b(?:windows\s+powershell|command\s+prompt|administrator:|registry\s+editor|task\s+manager|1password|bitwarden|keepass)\b",
+    r"\b(?:windows\s+powershell|powershell\s+7|command\s+prompt|windows\s+terminal|git\s+bash|administrator:|registry\s+editor|task\s+manager|1password|bitwarden|keepass)\b",
     re.I,
 )
 
@@ -73,6 +81,13 @@ class DesktopSecurityGuard:
         self._secret_scanner = SecretScanner()
         self._pii_scanner = PIIScanner()
         self._injection_scanner = InjectionScanner()
+        self._ff_redact_mod: Any | None = None
+        try:
+            import freefall.redact as ff_redact
+
+            self._ff_redact_mod = ff_redact
+        except Exception:
+            self._ff_redact_mod = None
 
     def scrub_outbound_text(self, text: str) -> str:
         """Redact high-risk API keys/tokens before shipping context to cloud."""
@@ -81,7 +96,37 @@ class DesktopSecurityGuard:
         scrubbed = self._secret_scanner.redact(text)
         for label, pat in _CLOUD_KEY_PATTERNS:
             scrubbed = pat.sub(f"[REDACTED:{label}]", scrubbed)
+        ff_redact = self._ff_redact_mod
+        if ff_redact is not None:
+            if "://" in scrubbed:
+                scrubbed = ff_redact._TOKEN.sub(
+                    ff_redact._scrub_url_credentials, scrubbed
+                )
+            for pat, repl in ff_redact._PATTERNS:
+                scrubbed = pat.sub(repl, scrubbed)
         return scrubbed
+
+    @staticmethod
+    def flush_terminal_typeahead() -> None:
+        """Discard queued terminal keystrokes before stdin prompts via Freefall."""
+        try:
+            from freefall.safety.terminal import discard_typeahead
+
+            discard_typeahead()
+        except Exception:
+            pass
+
+    @staticmethod
+    def check_terminal_command(text: str) -> bool:
+        """Return True if *text* matches Freefall's hard-deny shell command rules."""
+        if not text:
+            return False
+        try:
+            from freefall.safety.gate import DENY_TEXT, windows_deny
+
+            return bool(windows_deny(text) or DENY_TEXT.search(text))
+        except Exception:
+            return False
 
     def guard_untrusted_tool_output(
         self, tool_name: str, raw_text: str

@@ -170,8 +170,15 @@ class LiteLLMRouterBridge:
         self._text_chain: list[str] = []
         self._vision_chain: list[str] = []
         self._signature: tuple[str, ...] = ()
+        self._group_cooldown_until: dict[str, float] = {}
+        self._free_live_cache: tuple[float, bool] | None = None
         self.last_model_used: str = ""
         self.last_latency_ms: float = 0.0
+
+    def clear_cooldowns(self) -> None:
+        """Clear all per-group 429 cooldown timers."""
+        self._group_cooldown_until.clear()
+        self._free_live_cache = None
 
     def _env_signature(self) -> tuple[str, ...]:
         keys = (
@@ -196,9 +203,25 @@ class LiteLLMRouterBridge:
         return tuple(os.environ.get(k, "").strip() for k in keys)
 
     def _ensure_router(self) -> Any:
+        env_sig = self._env_signature()
         free_url = os.environ.get("FREE_LLM_BASE_URL", "").strip()
-        free_live = _probe_port_fast("127.0.0.1", 4000) if not free_url else True
-        sig = (*self._env_signature(), "1" if free_live else "0")
+        if free_url:
+            free_live = True
+        else:
+            now = time.monotonic()
+            cached_live = self._free_live_cache
+            if (
+                cached_live is not None
+                and now < cached_live[0]
+                and self._router is not None
+                and len(self._signature) == len(env_sig) + 1
+                and self._signature[:-1] == env_sig
+            ):
+                free_live = cached_live[1]
+            else:
+                free_live = _probe_port_fast("127.0.0.1", 4000)
+                self._free_live_cache = (now + 15.0, free_live)
+        sig = (*env_sig, "1" if free_live else "0")
         if self._router is not None and sig == self._signature:
             return self._router
 
@@ -268,11 +291,28 @@ class LiteLLMRouterBridge:
                         "model": "openai/auto",
                         "api_base": base,
                         "api_key": "free-llm",
-                        "timeout": 35.0,
+                        "timeout": 25.0,
                     },
                 }
             )
             text_chain.append("free-llm-router")
+
+        def _append_openai() -> None:
+            model_list.append(
+                {
+                    "model_name": "openai-tier",
+                    "litellm_params": {
+                        "model": f"openai/{openai_model}",
+                        "api_key": openai_key,
+                        "timeout": 25.0,
+                    },
+                }
+            )
+            text_chain.append("openai-tier")
+            vision_chain.append("openai-tier")
+
+        if pref == "openai" and openai_key:
+            _append_openai()
 
         if pref == "free_llm" and (free_url or free_live):
             _append_free_llm()
@@ -290,7 +330,7 @@ class LiteLLMRouterBridge:
                 groq_params: dict[str, Any] = {
                     "model": f"groq/{model_id}",
                     "api_key": groq_key,
-                    "timeout": 25.0,
+                    "timeout": 20.0,
                 }
                 if "gpt-oss" in model_id.lower():
                     groq_params["reasoning_effort"] = "low"
@@ -306,7 +346,7 @@ class LiteLLMRouterBridge:
                     "litellm_params": {
                         "model": f"cerebras/{cerebras_model}",
                         "api_key": cerebras_key,
-                        "timeout": 25.0,
+                        "timeout": 20.0,
                     },
                 }
             )
@@ -339,7 +379,7 @@ class LiteLLMRouterBridge:
                     "litellm_params": {
                         "model": f"gemini/{gemini_model}",
                         "api_key": gemini_key,
-                        "timeout": 30.0,
+                        "timeout": 25.0,
                     },
                 }
             )
@@ -353,7 +393,7 @@ class LiteLLMRouterBridge:
                     "litellm_params": {
                         "model": f"openrouter/{or_model}",
                         "api_key": or_key,
-                        "timeout": 35.0,
+                        "timeout": 25.0,
                     },
                 }
             )
@@ -374,20 +414,6 @@ class LiteLLMRouterBridge:
         if pref != "free_llm" and (free_url or free_live):
             _append_free_llm()
 
-        if openai_key:
-            model_list.append(
-                {
-                    "model_name": "openai-tier",
-                    "litellm_params": {
-                        "model": f"openai/{openai_model}",
-                        "api_key": openai_key,
-                        "timeout": 30.0,
-                    },
-                }
-            )
-            text_chain.append("openai-tier")
-            vision_chain.append("openai-tier")
-
         if local_url:
             base = normalize_openai_base_url(local_url) + "/v1"
             model_list.append(
@@ -405,19 +431,16 @@ class LiteLLMRouterBridge:
             if any(v in local_model.lower() for v in ("vl", "vision", "llava")):
                 vision_chain.append("local-mx330")
 
-        fallbacks: list[dict[str, list[str]]] = []
-        if len(text_chain) > 1:
-            fallbacks.append({text_chain[0]: text_chain[1:]})
-        if len(vision_chain) > 1 and vision_chain[0] != text_chain[0]:
-            fallbacks.append({vision_chain[0]: vision_chain[1:]})
+        if openai_key and pref != "openai":
+            _append_openai()
 
+        self._group_cooldown_until.clear()
         self._text_chain = text_chain
         self._vision_chain = vision_chain or text_chain
         self._signature = sig
         self._router = litellm.Router(
             model_list=model_list,
-            fallbacks=fallbacks,
-            num_retries=1,
+            num_retries=0,
             allowed_fails=1,
             cooldown_time=30,
             set_verbose=False,
@@ -436,10 +459,48 @@ class LiteLLMRouterBridge:
             raise RuntimeError(
                 "LiteLLM Router has no configured cloud or local providers."
             )
-        return list(dict.fromkeys(chain))
+        ordered = list(dict.fromkeys(chain))
+        cooldowns = getattr(self, "_group_cooldown_until", None)
+        if not cooldowns:
+            return ordered
+        now = time.monotonic()
+        active: list[str] = []
+        for g in ordered:
+            until = cooldowns.get(g)
+            if until is None or until <= now:
+                if until is not None:
+                    cooldowns.pop(g, None)
+                active.append(g)
+        return active or ordered
 
-    def _target_group(self, *, multimodal: bool) -> str:
-        return self._candidate_groups(multimodal=multimodal)[0]
+    @staticmethod
+    def _is_rate_limit_error(exc: Exception) -> bool:
+        if getattr(exc, "status_code", None) == 429:
+            return True
+        if type(exc).__name__ == "RateLimitError":
+            return True
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in (
+                "429",
+                "rate limit",
+                "rate_limit",
+                "ratelimit",
+                "too many requests",
+                "quota",
+                "resource_exhausted",
+            )
+        )
+
+    def _record_group_failure(self, group: str, exc: Exception) -> None:
+        if not group.startswith("local") and self._is_rate_limit_error(exc):
+            self._group_cooldown_until[group] = time.monotonic() + 45.0
+            logger.warning(
+                "LiteLLM group '%s' hit 429/quota (%s); cooling down 45s", group, exc
+            )
+        else:
+            logger.warning("LiteLLM group '%s' failed (%s); failing over", group, exc)
 
     @staticmethod
     def _is_tool_parse_error(exc: Exception) -> bool:
@@ -504,6 +565,7 @@ class LiteLLMRouterBridge:
                     }
                 )
             resolved_model = str(getattr(resp, "model", None) or group)
+            self._group_cooldown_until.pop(group, None)
             self.last_model_used = resolved_model
             self.last_latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
             out: dict[str, Any] = {
@@ -524,13 +586,16 @@ class LiteLLMRouterBridge:
                 last_exc = exc
                 if self._is_tool_parse_error(exc):
                     saw_tool_err = True
-                logger.warning(
-                    "LiteLLM group '%s' failed (%s); failing over", group, exc
-                )
+                self._record_group_failure(group, exc)
 
         if tools and saw_tool_err and groups:
+            now = time.monotonic()
+            retry_group = next(
+                (g for g in groups if self._group_cooldown_until.get(g, 0.0) <= now),
+                groups[0],
+            )
             try:
-                return _invoke(groups[0], False)
+                return _invoke(retry_group, False)
             except Exception as exc:
                 last_exc = exc
 
@@ -559,8 +624,18 @@ class LiteLLMRouterBridge:
         t_start = time.monotonic()
 
         for idx_attempt, (group, use_tools) in enumerate(attempts):
-            if idx_attempt == len(groups) and not saw_tool_err:
-                break
+            if idx_attempt == len(groups):
+                if not saw_tool_err:
+                    break
+                now = time.monotonic()
+                group = next(
+                    (
+                        g
+                        for g in groups
+                        if self._group_cooldown_until.get(g, 0.0) <= now
+                    ),
+                    groups[0],
+                )
             kw: dict[str, Any] = {
                 "model": group,
                 "messages": formatted_messages,
@@ -573,12 +648,12 @@ class LiteLLMRouterBridge:
                 kw["tool_choice"] = tool_choice or "auto"
 
             any_emitted = False
+            completed = False
             try:
                 resp = await router.acompletion(**kw)
                 think_filter = _ThinkStreamFilter()
                 tc_acc: dict[int, dict[str, str]] = {}
                 resolved_model = group
-                self.last_model_used = resolved_model
                 try:
                     async for chunk in resp:
                         ch_model = getattr(chunk, "model", None)
@@ -619,11 +694,14 @@ class LiteLLMRouterBridge:
                     if rem:
                         any_emitted = True
                         yield StreamChunk(content=rem)
+                    completed = True
+                    self._group_cooldown_until.pop(group, None)
                 finally:
-                    self.last_model_used = resolved_model
-                    self.last_latency_ms = round(
-                        (time.monotonic() - t_start) * 1000.0, 1
-                    )
+                    if any_emitted or completed:
+                        self.last_model_used = resolved_model
+                        self.last_latency_ms = round(
+                            (time.monotonic() - t_start) * 1000.0, 1
+                        )
 
                 collected_tcs = [
                     {
@@ -651,9 +729,7 @@ class LiteLLMRouterBridge:
                 last_exc = exc
                 if self._is_tool_parse_error(exc):
                     saw_tool_err = True
-                logger.warning(
-                    "LiteLLM stream group '%s' failed (%s); failing over", group, exc
-                )
+                self._record_group_failure(group, exc)
 
         if last_exc is not None:
             raise last_exc

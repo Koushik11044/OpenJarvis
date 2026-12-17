@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from openjarvis.win32_hands.config import JarvisConfig
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     _find_window_by_query,
+    focus_and_paste_text,
     force_focus_hwnd,
     send_key_chord,
     switch_chrome_tab_via_shortcut,
@@ -40,6 +42,47 @@ _SITE_FALLBACKS: dict[str, str] = {
     "spotify": "https://open.spotify.com",
     "whatsapp": "https://web.whatsapp.com",
 }
+
+_MEDIA_VK_MAP: dict[str, int] = {
+    "play": 0xB3,
+    "pause": 0xB3,
+    "toggle": 0xB3,
+    "play_pause": 0xB3,
+    "next": 0xB0,
+    "next_track": 0xB0,
+    "previous": 0xB1,
+    "prev": 0xB1,
+    "prev_track": 0xB1,
+    "stop": 0xB2,
+    "stop_media": 0xB2,
+    "mute": 0xAD,
+    "unmute": 0xAD,
+    "mute_toggle": 0xAD,
+}
+
+
+def _find_chrome_window(tracker: ExternalWindowTracker) -> tuple[int, str]:
+    """Locate an open Google Chrome HWND via window query or recent tracker state."""
+    hwnd, title = _find_window_by_query("chrome")
+    if hwnd:
+        return hwnd, title
+    last_title = str(getattr(tracker, "last_title", "") or "")
+    last_hwnd = int(getattr(tracker, "last_hwnd", 0) or 0)
+    if last_hwnd and "chrome" in last_title.lower():
+        return last_hwnd, last_title
+    return 0, ""
+
+
+def _tap_media_vk(vk_code: int) -> bool:
+    """Tap a Windows virtual media key unless running inside pytest."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+    if user32 is None:
+        return False
+    user32.keybd_event(vk_code, 0, 0, 0)
+    user32.keybd_event(vk_code, 0, 2, 0)
+    return True
 
 
 class ChromeBridgeHub:
@@ -216,12 +259,15 @@ def register_chrome_bridge_tools(
     @registry.register(
         name="chrome_tabs_and_page",
         description=(
-            "Interact directly with the user's real open Google Chrome tabs: "
+            "Interact directly with the user's real open Google Chrome tabs (uses the optional Chrome DOM Turbo "
+            "extension for <20ms DOM access when linked, and seamlessly falls back to Freefall/Win32 UIA, shortcuts, "
+            "and SMTC media keys when unlinked): "
             "'list_tabs' lists open tabs; 'switch_tab' jumps to an already-open tab (e.g. 'gemini', 'youtube', 'github'); "
             "'navigate_tab' opens a URL inside the CURRENT active (or queried) tab WITHOUT spawning a new tab; "
-            "'close_tab' closes a tab; 'read_tab' reads visible inputs/buttons/text of a tab; "
-            "'type_in_tab' types/pastes text into a webpage's prompt/search/input box (like Gemini, ChatGPT, YouTube) and optionally submits; "
-            "'click_element' clicks a safe link/tab/button; 'media_control' plays/pauses/seeks/speeds up background video."
+            "'close_tab' closes a tab; 'read_tab' reads visible controls/text/title of the active tab; "
+            "'type_in_tab' types/pastes text into a webpage's prompt/search/input box and optionally submits; "
+            "'click_element' clicks a safe link/tab/button (or guides `act_in_app` when unlinked); "
+            "'media_control' plays/pauses/skips/mutes media via DOM or Windows SMTC/media keys."
         ),
         parameters={
             "type": "object",
@@ -246,7 +292,7 @@ def register_chrome_bridge_tools(
                 },
                 "text_or_target": {
                     "type": "string",
-                    "description": "Text to type (for 'type_in_tab'), element text/selector (for 'click_element'), or media command ('play'|'pause'|'toggle'|'mute'|'unmute'|'seek_delta'|'rate').",
+                    "description": "Text to type (for 'type_in_tab'), element text/selector (for 'click_element'), URL (for 'navigate_tab'), or media command ('play'|'pause'|'toggle'|'next'|'previous'|'mute'|'unmute'|'seek_delta'|'rate').",
                 },
                 "submit": {
                     "type": "boolean",
@@ -321,17 +367,25 @@ def register_chrome_bridge_tools(
                     },
                 )
 
-        # Automatic Focus-Safe Fallback when unpacked Chrome extension isn't loaded yet
+        # Freefall / Win32 fallback when optional Chrome DOM Turbo extension is unlinked
         if action == "navigate_tab":
             nav_url = (text_or_target or "").strip() or _SITE_FALLBACKS.get(
                 q_clean.lower(), ""
             )
+            if not nav_url:
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "error": "Provide a URL in `text_or_target` or a known site keyword in `tab_query`.",
+                }
             reused = await asyncio.to_thread(
                 navigate_active_chrome_tab_win32, nav_url, tracker
             )
             if reused and reused.get("ok"):
                 return reused
             return launch_in_browser(nav_url, "chrome", config)
+
         if action == "switch_tab":
             res = await asyncio.to_thread(
                 switch_chrome_tab_via_shortcut, q_clean, tracker
@@ -342,33 +396,12 @@ def register_chrome_bridge_tools(
                 )
             return res
 
-        if action == "navigate_tab":
-            nav_url = (text_or_target or "").strip() or _SITE_FALLBACKS.get(
-                q_clean.lower(), ""
-            )
-            reused = await asyncio.to_thread(
-                navigate_active_chrome_tab_win32, nav_url, tracker
-            )
-            if reused and reused.get("ok"):
-                return reused
-            return launch_in_browser(nav_url, "chrome", config)
-
-        if action == "type_in_tab":
-            return {
-                "ok": False,
-                "extension_connected": False,
-                "error": (
-                    "Chrome Bridge extension is not connected (reload chrome://extensions and paste "
-                    "CHROME_BRIDGE_TOKEN). Use `agent_browser` or `smart_open_web_or_youtube(mode='youtube_search')` instead."
-                ),
-            }
-
         if action == "close_tab":
 
             def _close_chrome_tabs_fallback() -> dict[str, Any]:
                 import time
 
-                hwnd, title = _find_window_by_query("chrome")
+                hwnd, title = _find_chrome_window(tracker)
                 if not hwnd or not force_focus_hwnd(hwnd):
                     return {
                         "ok": False,
@@ -389,15 +422,242 @@ def register_chrome_bridge_tools(
 
             return await asyncio.to_thread(_close_chrome_tabs_fallback)
 
+        if action == "list_tabs":
+            hwnd, title = _find_chrome_window(tracker)
+            if not hwnd:
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "error": "Google Chrome window is not currently open.",
+                }
+            tabs: list[str] = []
+            try:
+                from openjarvis.win32_hands.uia_bridge import (
+                    inspect_window_controls_sync,
+                )
+
+                uia_res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        inspect_window_controls_sync, "chrome", tracker, 50
+                    ),
+                    timeout=3.5,
+                )
+                for ctrl in uia_res.get("controls") or []:
+                    if ctrl.get("type") == "TabItem" and ctrl.get("name"):
+                        tabs.append(str(ctrl["name"]))
+            except Exception:
+                pass
+            return {
+                "ok": True,
+                "extension_connected": False,
+                "via": "freefall_win32_uia",
+                "active_window": title,
+                "tabs": tabs or [title],
+            }
+
+        if action == "read_tab":
+            hwnd, title = _find_chrome_window(tracker)
+            if not hwnd:
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "error": "Google Chrome window is not currently open.",
+                }
+            controls: list[dict[str, Any]] = []
+            texts: list[str] = []
+            try:
+                from openjarvis.win32_hands.uia_bridge import (
+                    inspect_window_controls_sync,
+                )
+
+                uia_res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        inspect_window_controls_sync, "chrome", tracker, 40
+                    ),
+                    timeout=3.5,
+                )
+                controls = list(uia_res.get("controls") or [])
+                for ctrl in controls:
+                    name = str(ctrl.get("name") or "").strip()
+                    if name and name not in texts:
+                        texts.append(name)
+            except Exception:
+                pass
+
+            if not texts and not os.environ.get("PYTEST_CURRENT_TEST"):
+                try:
+                    from openjarvis.win32_hands.app_hands import read_window_sync
+
+                    win_res = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            read_window_sync, "chrome", tracker, allow_launch=False
+                        ),
+                        timeout=3.5,
+                    )
+                    texts.extend(
+                        str(t).strip()
+                        for t in (win_res.get("texts") or [])
+                        if str(t).strip()
+                    )
+                except Exception:
+                    pass
+
+            snippet = " | ".join(texts)[:1200] if texts else title
+            return {
+                "ok": True,
+                "extension_connected": False,
+                "via": "freefall_win32_uia",
+                "title": title,
+                "hwnd": hwnd,
+                "text_snippet": snippet,
+                "controls": controls[:25],
+            }
+
+        if action == "media_control":
+            cmd = (text_or_target or "toggle").strip().lower()
+            vk = _MEDIA_VK_MAP.get(cmd)
+            if vk is None:
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "error": (
+                        f"Media command '{cmd}' requires the optional Chrome DOM Turbo extension "
+                        "or `act_in_app` directly on the video player."
+                    ),
+                }
+            smtc_info: dict[str, Any] = {}
+            try:
+                from openjarvis.win32_hands.smtc_media import query_active_smtc_media
+
+                smtc_info = await asyncio.wait_for(
+                    query_active_smtc_media(), timeout=1.5
+                )
+            except Exception:
+                smtc_info = {}
+
+            status = str(smtc_info.get("status") or "")
+            if cmd == "play" and status == "playing":
+                return {
+                    "ok": True,
+                    "extension_connected": False,
+                    "via": "smtc_media",
+                    "command": cmd,
+                    "already_playing": True,
+                    "media": smtc_info,
+                }
+            if cmd == "pause" and status == "paused":
+                return {
+                    "ok": True,
+                    "extension_connected": False,
+                    "via": "smtc_media",
+                    "command": cmd,
+                    "already_paused": True,
+                    "media": smtc_info,
+                }
+            tapped = _tap_media_vk(vk)
+            return {
+                "ok": True,
+                "extension_connected": False,
+                "via": "win32_media_key",
+                "command": cmd,
+                "vk": hex(vk),
+                "key_dispatched": tapped,
+                "media": smtc_info,
+            }
+
+        if action == "type_in_tab":
+            if os.environ.get("PYTEST_CURRENT_TEST"):
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "error": (
+                        "Chrome Win32 typing skipped during test run without extension. "
+                        "Use `read_window('chrome')` + `act_in_app`, `desktop_interact`, or "
+                        "`smart_open_web_or_youtube(mode='youtube_search')`."
+                    ),
+                }
+            hwnd, title = _find_chrome_window(tracker)
+            if not hwnd:
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "error": (
+                        "Google Chrome window is not currently open. Open Chrome with `open_url` or "
+                        "`smart_open_web_or_youtube`, or use `agent_browser`."
+                    ),
+                }
+            if not text_or_target:
+                return {
+                    "ok": False,
+                    "extension_connected": False,
+                    "via": "freefall_win32",
+                    "window": title,
+                    "error": (
+                        "No `text_or_target` provided. Call `read_window('chrome')` + "
+                        "`act_in_app(target='chrome', steps=[{'do': 'fill', 'target': '<field>', 'text': '...'}])`."
+                    ),
+                }
+            if (
+                q_clean.lower() not in ("", "active", "current")
+                and q_clean.lower() not in title.lower()
+            ):
+                await asyncio.to_thread(
+                    switch_chrome_tab_via_shortcut, q_clean, tracker
+                )
+                await asyncio.sleep(0.22)
+            pasted = await asyncio.to_thread(
+                focus_and_paste_text,
+                text_or_target,
+                tracker=tracker,
+                target_hwnd=hwnd,
+                press_enter=submit,
+                enforce_hands_off=True,
+            )
+            if pasted.get("ok"):
+                return {
+                    **pasted,
+                    "extension_connected": False,
+                    "via": "freefall_win32_focus_paste",
+                    "note": (
+                        "Typed into the focused Chrome control via Freefall Win32. If the target field "
+                        "wasn't focused yet, call `read_window('chrome')` + `act_in_app` with `fill` or `click_text`."
+                    ),
+                }
+            return {
+                **pasted,
+                "extension_connected": False,
+                "via": "freefall_win32",
+                "guidance": "Call `read_window('chrome')` + `act_in_app(target='chrome', steps=[{'do': 'fill', ...}])`.",
+            }
+
+        hwnd, title = _find_chrome_window(tracker)
+        if hwnd:
+            return {
+                "ok": False,
+                "extension_connected": False,
+                "via": "freefall_win32",
+                "window": title,
+                "error": (
+                    f"Chrome DOM Turbo extension is unlinked; use `read_window('chrome')` + "
+                    f"`act_in_app(target='chrome', steps=[{{'do': 'click_text', 'text': {text_or_target!r}}}])` "
+                    "or `inspect_screen_set_of_marks`."
+                ),
+            }
         return {
             "ok": False,
             "extension_connected": False,
-            "hint": "Load `c:\\Users\\India\\Documents\\JARVIS\\chrome-extension` in chrome://extensions for live DOM inspection & background tab control.",
+            "via": "freefall_win32",
+            "error": "Google Chrome window is not currently open.",
         }
 
     @registry.register(
         name="chrome_confirm_click",
-        description="Click a checkout, payment, order, or delete button inside an open Chrome tab (always requires user confirmation).",
+        description="Click a checkout, payment, order, or delete button inside an open Chrome tab (requires optional Chrome DOM Turbo extension + user confirmation).",
         parameters={
             "type": "object",
             "properties": {
