@@ -221,6 +221,25 @@ class JarvisConfig(BaseModel):
             os.getenv("SMART_TRIGGER_KEY", "right_alt").strip().lower()
         )
     )
+    cursor_pacing: str = Field(
+        default_factory=lambda: (
+            v
+            if (v := os.getenv("CURSOR_PACING", "balanced").strip().lower())
+            in ("deliberate", "balanced", "fast")
+            else "balanced"
+        )
+    )
+    early_stt_mode: str = Field(
+        default_factory=lambda: (
+            v
+            if (v := os.getenv("EARLY_STT_MODE", "auto").strip().lower())
+            in ("auto", "on", "off")
+            else "auto"
+        )
+    )
+    gemini_live_model: str = Field(
+        default_factory=lambda: os.getenv("GEMINI_LIVE_MODEL", "").strip()
+    )
     mic_device_index: int | None = Field(
         default_factory=lambda: (
             int(v)
@@ -310,6 +329,13 @@ class JarvisConfig(BaseModel):
         self.tts_provider = os.getenv("TTS_PROVIDER", "winrt").strip().lower()
         self.tts_voice = os.getenv("TTS_VOICE", "en-GB-RyanNeural").strip()
         self.tts_rate = os.getenv("TTS_RATE", "+15%").strip()
+        cp = os.getenv("CURSOR_PACING", "balanced").strip().lower()
+        self.cursor_pacing = (
+            cp if cp in ("deliberate", "balanced", "fast") else "balanced"
+        )
+        esm = os.getenv("EARLY_STT_MODE", "auto").strip().lower()
+        self.early_stt_mode = esm if esm in ("auto", "on", "off") else "auto"
+        self.gemini_live_model = os.getenv("GEMINI_LIVE_MODEL", "").strip()
         self.followup_window_seconds = _safe_float(
             os.getenv("FOLLOWUP_WINDOW_SECONDS"), 4.5
         )
@@ -396,6 +422,9 @@ class JarvisConfig(BaseModel):
             "TTS_RATE",
             "WAKE_WORD_THRESHOLD",
             "SMART_TRIGGER_KEY",
+            "CURSOR_PACING",
+            "EARLY_STT_MODE",
+            "GEMINI_LIVE_MODEL",
             "MIC_DEVICE_INDEX",
             "HUD_OPACITY",
             "AUTO_DUCK_AUDIO",

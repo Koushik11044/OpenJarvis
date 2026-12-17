@@ -159,6 +159,11 @@ class SettingsUpdate(BaseModel):
     windows_startup_enabled: bool | None = None
 
 
+class AppNoteAddPayload(BaseModel):
+    app_name: str
+    note: str
+
+
 class TimerCancelPayload(BaseModel):
     timer_id: int
 
@@ -770,6 +775,9 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "smart_trigger_key": cfg.smart_trigger_key,
+            "cursor_pacing": getattr(cfg, "cursor_pacing", "balanced"),
+            "early_stt_mode": getattr(cfg, "early_stt_mode", "auto"),
+            "gemini_live_model": getattr(cfg, "gemini_live_model", ""),
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
@@ -926,6 +934,9 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "smart_trigger_key": cfg.smart_trigger_key,
+            "cursor_pacing": getattr(cfg, "cursor_pacing", "balanced"),
+            "early_stt_mode": getattr(cfg, "early_stt_mode", "auto"),
+            "gemini_live_model": getattr(cfg, "gemini_live_model", ""),
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
@@ -991,6 +1002,18 @@ def create_hud_bridge_router() -> APIRouter:
                 sk_val = str(payload.updates["SMART_TRIGGER_KEY"]).strip().lower()
                 if sk_val in ("right_alt", "right_ctrl", "f8", "caps_lock"):
                     cfg.smart_trigger_key = sk_val
+            if "CURSOR_PACING" in payload.updates:
+                cp_val = str(payload.updates["CURSOR_PACING"]).strip().lower()
+                if cp_val in ("deliberate", "balanced", "fast"):
+                    cfg.cursor_pacing = cp_val
+            if "EARLY_STT_MODE" in payload.updates:
+                esm_val = str(payload.updates["EARLY_STT_MODE"]).strip().lower()
+                if esm_val in ("auto", "on", "off"):
+                    cfg.early_stt_mode = esm_val
+            if "GEMINI_LIVE_MODEL" in payload.updates:
+                cfg.gemini_live_model = str(
+                    payload.updates["GEMINI_LIVE_MODEL"]
+                ).strip()
             if "AMBIENT_AUTOHIDE" in payload.updates:
                 cfg.runtime.ambient_autohide = (
                     str(payload.updates["AMBIENT_AUTOHIDE"]).lower() == "true"
@@ -1033,6 +1056,9 @@ def create_hud_bridge_router() -> APIRouter:
             "hud_theme": cfg.runtime.hud_theme,
             "hold_key_enabled": cfg.runtime.hold_key_enabled,
             "smart_trigger_key": cfg.smart_trigger_key,
+            "cursor_pacing": getattr(cfg, "cursor_pacing", "balanced"),
+            "early_stt_mode": getattr(cfg, "early_stt_mode", "auto"),
+            "gemini_live_model": getattr(cfg, "gemini_live_model", ""),
             "ambient_autohide": cfg.runtime.ambient_autohide,
             "ambient_sleep_seconds": cfg.runtime.ambient_sleep_seconds,
             "obsidian_vault_path": cfg.runtime.obsidian_vault_path,
@@ -1041,6 +1067,39 @@ def create_hud_bridge_router() -> APIRouter:
             "tts_provider": cfg.tts_provider,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
         }
+
+    @router.get("/api/app-notes")
+    async def list_app_notes(request: Request) -> dict[str, Any]:
+        notes_store = getattr(request.app.state, "app_notes", None)
+        if notes_store is None:
+            return {"ok": True, "apps": {}}
+        return {"ok": True, "apps": notes_store.all()}
+
+    @router.post("/api/app-notes")
+    async def add_app_note(
+        payload: AppNoteAddPayload, request: Request
+    ) -> dict[str, Any]:
+        from openjarvis.win32_hands.app_notes_bridge import AppNotesError
+
+        notes_store = getattr(request.app.state, "app_notes", None)
+        if notes_store is None:
+            return {"ok": False, "error": "App notes store is unavailable."}
+        try:
+            stored, lines = notes_store.add(payload.app_name, payload.note)
+            return {"ok": True, "app": stored, "notes": lines}
+        except AppNotesError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    @router.delete("/api/app-notes")
+    async def remove_app_note(request: Request, app_name: str = "") -> dict[str, Any]:
+        notes_store = getattr(request.app.state, "app_notes", None)
+        if notes_store is None:
+            return {"ok": False, "error": "App notes store is unavailable."}
+        if app_name.strip():
+            removed = notes_store.remove(app_name.strip())
+            return {"ok": True, "removed": removed}
+        notes_store.clear()
+        return {"ok": True, "cleared": True}
 
     @router.post("/api/briefing")
     async def run_briefing(request: Request) -> dict[str, str]:

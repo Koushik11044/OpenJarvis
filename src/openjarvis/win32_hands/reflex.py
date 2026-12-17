@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import difflib
+import math
 import re
+import time
 from typing import Any
 from urllib.parse import quote_plus
 
+from freefall.instant import match as freefall_instant_match
+
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.memory_store import MemoryStore
-from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
+from openjarvis.win32_hands.permissions import (
+    PermissionGate,
+    PermissionTier,
+    ToolDef,
+    ToolRegistry,
+)
 
 _OPEN_APP_RE = re.compile(
     r"^(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([A-Za-z0-9 .+_-]{2,32}?)(?:\s+app|\s+application)?[.!?]*$",
@@ -217,12 +227,32 @@ class LocalReflexEngine:
         gate: PermissionGate,
         store: MemoryStore,
         bus: EventBus | None = None,
+        tracker: Any = None,
+        numbered_session: Any = None,
     ) -> None:
         self.registry = registry
         self.gate = gate
         self.store = store
         self.bus = bus
+        self.tracker = tracker
+        self.numbered_session = numbered_session
         self.last_tool_name: str | None = None
+        self._last_scroll: tuple[float, int, int] | None = None
+
+    def _active_app_name(self) -> str:
+        try:
+            from openjarvis.win32_hands.desktop_agent import get_hwnd_process_exe
+            from openjarvis.win32_hands.ui_resolver import resolve_window_hwnd
+
+            if self.tracker is not None and getattr(self.tracker, "last_hwnd", 0):
+                exe = get_hwnd_process_exe(int(self.tracker.last_hwnd))
+                if exe:
+                    return exe
+            hwnd, title = resolve_window_hwnd("active", self.tracker)
+            exe = get_hwnd_process_exe(hwnd) if hwnd else ""
+            return exe or title or ""
+        except Exception:
+            return ""
 
     async def _call(
         self, name: str, args: dict[str, Any]
@@ -501,6 +531,128 @@ class LocalReflexEngine:
                     )
                     if approved and out.get("ok"):
                         return f"Opened {site_url}, Sir."
+
+        # 11.5) Zero-LLM Numbered UIA Badges ("show numbers" / "hide numbers" / "click N")
+        if self.numbered_session is not None:
+            m_show_num = re.match(
+                r"^(?:please\s+)?show(?:\s+the)?\s+numbers?[.!?]*$", q_low
+            )
+            if m_show_num:
+                count = await self.numbered_session.show_numbers()
+                self.last_tool_name = "show_numbers"
+                if count <= 0:
+                    return "No supported controls found in the active window, Sir."
+                return (
+                    f"Labeled {count} controls — say 'click 1' or 'hide numbers', Sir."
+                )
+            m_hide_num = re.match(
+                r"^(?:please\s+)?hide(?:\s+the)?\s+numbers?[.!?]*$", q_low
+            )
+            if m_hide_num:
+                await self.numbered_session.hide_numbers()
+                self.last_tool_name = "hide_numbers"
+                return "Numbers hidden, Sir."
+            m_pick_num = re.match(
+                r"^(?:please\s+)?click(?:\s+number)?\s+(\d{1,2})[.!?]*$", q_low
+            )
+            if m_pick_num:
+                num = int(m_pick_num.group(1))
+                chosen = await self.numbered_session.resolve_number(num)
+                if not chosen:
+                    return "Number expired or not found. Say 'show numbers' again, Sir."
+                cx, cy = int(chosen["cx"]), int(chosen["cy"])
+                label = str(chosen.get("label") or f"control #{num}")
+                from openjarvis.win32_hands.desktop_agent import physical_click_at
+                from openjarvis.win32_hands.input_guard import PixelPatchGuard
+
+                def _num_preview(_a: dict[str, Any]) -> dict[str, Any] | None:
+                    try:
+                        b64, marker, rgb = PixelPatchGuard.capture_preview_b64(
+                            cx, cy, 240, 108
+                        )
+                        return {
+                            "preview_image_b64": b64,
+                            "marker": marker,
+                            "patch_rgb": rgb,
+                            "x": cx,
+                            "y": cy,
+                        }
+                    except Exception:
+                        return None
+
+                async def _do_num_click(**_kw: Any) -> dict[str, Any]:
+                    await asyncio.to_thread(physical_click_at, cx, cy)
+                    return {"ok": True, "clicked": label}
+
+                confirm_tool = ToolDef(
+                    name="numbered_ui_click",
+                    description="Confirm clicking numbered UI control",
+                    parameters={"type": "object", "properties": {}},
+                    handler=_do_num_click,
+                    tier=PermissionTier.CONFIRM,
+                    summary_fn=lambda _a: f"Click #{num} ({label}) at ({cx}, {cy})",
+                    preview_fn=_num_preview,
+                    confirm_timeout_s=24.0,
+                )
+                res = await self.gate.execute(
+                    confirm_tool, {"number": num, "label": label}
+                )
+                self.last_tool_name = "numbered_ui_click"
+                if not res.approved:
+                    return "Cancelled clicking numbered control, Sir."
+                return f"Clicked #{num} ({label}), Sir."
+
+        # 11.6) Freefall Zero-LLM Instant Commands (scroll/repeat + browser-gated shortcuts)
+        active_app = self._active_app_name()
+        inst = freefall_instant_match(
+            q,
+            last_scroll=self._last_scroll,
+            now=time.monotonic(),
+            platform="windows",
+            app=active_app,
+        )
+        if inst is not None and inst.kind in ("scroll", "repeat", "press"):
+            from openjarvis.win32_hands.desktop_agent import (
+                physical_wheel_at,
+                send_key_chord,
+            )
+
+            if inst.kind in ("scroll", "repeat"):
+                px_dy = inst.dy if inst.dy else int(round((inst.pages or 1.0) * 760))
+                if inst.kind == "repeat":
+                    px_dy = int(
+                        math.copysign(
+                            max(120, round(abs(px_dy) * (inst.scale or 1.0))),
+                            px_dy,
+                        )
+                    )
+                notches = max(1, min(20, round(abs(px_dy) / 120)))
+                wheel_dir = -notches if px_dy > 0 else notches
+                import ctypes
+                from ctypes import wintypes
+
+                pt = wintypes.POINT()
+                if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+                    await asyncio.to_thread(
+                        physical_wheel_at, int(pt.x), int(pt.y), dy=wheel_dir
+                    )
+                    self._last_scroll = (time.monotonic(), 0, px_dy)
+                    self.last_tool_name = "instant_scroll"
+                    return (
+                        f"Scrolled {'down' if px_dy > 0 else 'up'} {notches} "
+                        f"notch{'es' if notches != 1 else ''}, Sir."
+                    )
+            elif inst.kind == "press" and inst.keys:
+                mapped = [
+                    "ctrl" if k == "control" else "win" if k == "cmd" else k
+                    for k in inst.keys
+                ]
+                chord = "+".join(mapped)
+                if chord != "ctrl+z":
+                    ok = await asyncio.to_thread(send_key_chord, chord)
+                    if ok:
+                        self.last_tool_name = "instant_press"
+                        return f"Pressed {chord}, Sir."
 
         # 12) Direct Desktop App Launch (single-clause, non-URL/file/web-site only)
         m_app = _OPEN_APP_RE.match(q)

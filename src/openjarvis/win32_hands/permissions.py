@@ -116,6 +116,8 @@ class ToolDef:
     handler: Callable[..., Any]
     tier: PermissionTier = PermissionTier.AUTO_READ
     summary_fn: Callable[[dict[str, Any]], str] | None = None
+    preview_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
+    confirm_timeout_s: float | None = None
 
     def describe_action(self, args: dict[str, Any]) -> str:
         if self.summary_fn is not None:
@@ -166,6 +168,8 @@ class ToolRegistry:
         parameters: dict[str, Any],
         tier: PermissionTier = PermissionTier.AUTO_READ,
         summary_fn: Callable[[dict[str, Any]], str] | None = None,
+        preview_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        confirm_timeout_s: float | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             self.add(
@@ -176,6 +180,8 @@ class ToolRegistry:
                     handler=fn,
                     tier=tier,
                     summary_fn=summary_fn,
+                    preview_fn=preview_fn,
+                    confirm_timeout_s=confirm_timeout_s,
                 )
             )
             return fn
@@ -338,6 +344,27 @@ class PermissionGate:
                     summary=summary,
                     future=fut,
                 )
+                preview_info: dict[str, Any] | None = None
+                if tool.preview_fn is not None:
+                    try:
+                        preview_info = tool.preview_fn(call_args)
+                    except Exception:
+                        preview_info = None
+                wait_timeout = float(
+                    tool.confirm_timeout_s
+                    if tool.confirm_timeout_s is not None
+                    else self.approval_timeout
+                )
+                emit_extra: dict[str, Any] = {}
+                if isinstance(preview_info, dict):
+                    if preview_info.get("preview_image_b64"):
+                        emit_extra["preview_image_b64"] = preview_info[
+                            "preview_image_b64"
+                        ]
+                    if preview_info.get("marker"):
+                        emit_extra["marker"] = preview_info["marker"]
+                if tool.confirm_timeout_s is not None:
+                    emit_extra["timeout_seconds"] = wait_timeout
 
                 await self.bus.emit(
                     "approval_request",
@@ -346,6 +373,7 @@ class PermissionGate:
                     tier=tool.tier.value,
                     args=call_args,
                     summary=summary,
+                    **emit_extra,
                 )
 
                 if self.on_prompt_voice:
@@ -359,9 +387,7 @@ class PermissionGate:
                         logger.debug("Approval voice prompt skipped: %s", exc)
 
                 try:
-                    approved = await asyncio.wait_for(
-                        fut, timeout=self.approval_timeout
-                    )
+                    approved = await asyncio.wait_for(fut, timeout=wait_timeout)
                 except asyncio.TimeoutError:
                     self._pending.pop(approval_id, None)
                     approved = False
@@ -390,6 +416,44 @@ class PermissionGate:
                         output={"ok": False, "denied": True, "message": msg},
                         approved=False,
                     )
+
+                if (
+                    isinstance(preview_info, dict)
+                    and preview_info.get("patch_rgb")
+                    and preview_info.get("x") is not None
+                    and preview_info.get("y") is not None
+                ):
+                    try:
+                        from openjarvis.win32_hands.input_guard import PixelPatchGuard
+
+                        after_rgb, _, _, _ = await asyncio.to_thread(
+                            PixelPatchGuard.capture_patch_png_and_rgb,
+                            int(preview_info["x"]),
+                            int(preview_info["y"]),
+                            240,
+                            108,
+                        )
+                        if not PixelPatchGuard.patch_matches(
+                            preview_info["patch_rgb"], after_rgb
+                        ):
+                            msg = "Paused — target changed during confirmation."
+                            self._record_audit(
+                                tool.name,
+                                tool.tier.value,
+                                call_args,
+                                "stale_target",
+                                msg,
+                            )
+                            return ToolExecutionResult(
+                                output={
+                                    "ok": False,
+                                    "stale_target": True,
+                                    "error": msg,
+                                },
+                                approved=False,
+                            )
+                    except Exception:
+                        pass
 
         await self.bus.emit(
             "tool_call",

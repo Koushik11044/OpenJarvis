@@ -8,7 +8,6 @@ import logging
 import re
 from typing import Any
 
-from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 from openjarvis.win32_hands.desktop_agent import (
     ExternalWindowTracker,
     _find_window_by_query,
@@ -16,6 +15,7 @@ from openjarvis.win32_hands.desktop_agent import (
     check_hands_off_hwnd,
     focus_and_paste_text,
 )
+from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 logger = logging.getLogger("jarvis.uia_bridge")
 
@@ -40,8 +40,13 @@ _UIA_SELECTION_ITEM_PATTERN_ID = 10010
 _UIA_TOGGLE_PATTERN_ID = 10015
 
 
-def _resolve_target_hwnd(window_query: str, tracker: ExternalWindowTracker) -> tuple[int, str]:
-    if window_query.strip() and window_query.strip().lower() not in ("active", "current"):
+def _resolve_target_hwnd(
+    window_query: str, tracker: ExternalWindowTracker
+) -> tuple[int, str]:
+    if window_query.strip() and window_query.strip().lower() not in (
+        "active",
+        "current",
+    ):
         hwnd, title = _find_window_by_query(window_query)
         if hwnd:
             return hwnd, title
@@ -116,7 +121,10 @@ def inspect_window_controls_sync(
 ) -> dict[str, Any]:
     hwnd, title = _resolve_target_hwnd(window_query, tracker)
     if not hwnd:
-        return {"ok": False, "error": f"No open window found matching '{window_query}'."}
+        return {
+            "ok": False,
+            "error": f"No open window found matching '{window_query}'.",
+        }
     items, _ = _walk_uia_elements_sync(hwnd, max_items=max_items, include_raw=False)
     return {
         "ok": True,
@@ -193,7 +201,11 @@ def _invoke_or_set_uia_sync(
                 "window": title,
                 "error": f"No UI control matching '{control_query}' found in '{title}'. Call action='inspect' first.",
             }
-        if not allow_sensitive and mode != "set_value" and _SENSITIVE_LABEL_RE.search(matched_name):
+        if (
+            not allow_sensitive
+            and mode != "set_value"
+            and _SENSITIVE_LABEL_RE.search(matched_name)
+        ):
             return {
                 "ok": False,
                 "requires_confirm_tool": True,
@@ -223,20 +235,40 @@ def _invoke_or_set_uia_sync(
         inv_pat = matched_el.GetCurrentPattern(_UIA_INVOKE_PATTERN_ID)
         if inv_pat:
             inv_pat.QueryInterface(uia_mod.IUIAutomationInvokePattern).Invoke()
-            return {"ok": True, "window": title, "invoked": matched_name, "cursor_moved": False}
+            return {
+                "ok": True,
+                "window": title,
+                "invoked": matched_name,
+                "cursor_moved": False,
+            }
 
         sel_pat = matched_el.GetCurrentPattern(_UIA_SELECTION_ITEM_PATTERN_ID)
         if sel_pat:
             sel_pat.QueryInterface(uia_mod.IUIAutomationSelectionItemPattern).Select()
-            return {"ok": True, "window": title, "selected": matched_name, "cursor_moved": False}
+            return {
+                "ok": True,
+                "window": title,
+                "selected": matched_name,
+                "cursor_moved": False,
+            }
 
         tog_pat = matched_el.GetCurrentPattern(_UIA_TOGGLE_PATTERN_ID)
         if tog_pat:
             tog_pat.QueryInterface(uia_mod.IUIAutomationTogglePattern).Toggle()
-            return {"ok": True, "window": title, "toggled": matched_name, "cursor_moved": False}
+            return {
+                "ok": True,
+                "window": title,
+                "toggled": matched_name,
+                "cursor_moved": False,
+            }
 
         matched_el.SetFocus()
-        return {"ok": True, "window": title, "focused_only": matched_name, "cursor_moved": False}
+        return {
+            "ok": True,
+            "window": title,
+            "focused_only": matched_name,
+            "cursor_moved": False,
+        }
     except Exception as exc:
         return {"ok": False, "window": title, "error": f"UIAutomation error: {exc}"}
     finally:
@@ -323,6 +355,31 @@ def register_uia_bridge_tools(
             )
         return res
 
+    def _confirm_click_preview(args: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            from openjarvis.win32_hands.input_guard import PixelPatchGuard
+            from openjarvis.win32_hands.ui_resolver import resolve_ui_target
+
+            hit = resolve_ui_target(
+                str(args.get("control_name") or ""),
+                window_query=str(args.get("window_query") or "active"),
+                tracker=tracker,
+                ocr_fallback=True,
+            )
+            if not hit:
+                return None
+            px, py = int(hit["x"]), int(hit["y"])
+            b64, marker, rgb = PixelPatchGuard.capture_preview_b64(px, py, 240, 108)
+            return {
+                "preview_image_b64": b64,
+                "marker": marker,
+                "patch_rgb": rgb,
+                "x": px,
+                "y": py,
+            }
+        except Exception:
+            return None
+
     @registry.register(
         name="windows_ui_confirm_click",
         description="Click a delete, uninstall, format, payment, or send button in a native Windows app (requires user confirmation).",
@@ -331,12 +388,19 @@ def register_uia_bridge_tools(
             "properties": {
                 "window_query": {"type": "string"},
                 "control_name": {"type": "string"},
-                "summary": {"type": "string", "description": "Clear description of what clicking this control will do."},
+                "summary": {
+                    "type": "string",
+                    "description": "Clear description of what clicking this control will do.",
+                },
             },
             "required": ["window_query", "control_name", "summary"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"Windows App Click ({a.get('window_query')}): {a.get('summary')}",
+        summary_fn=lambda a: (
+            f"Windows App Click ({a.get('window_query')}): {a.get('summary')}"
+        ),
+        preview_fn=_confirm_click_preview,
+        confirm_timeout_s=24.0,
     )
     async def windows_ui_confirm_click(
         window_query: str, control_name: str, summary: str

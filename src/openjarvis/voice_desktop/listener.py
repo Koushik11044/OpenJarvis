@@ -12,6 +12,8 @@ from typing import Any, Callable, Coroutine
 
 import numpy as np
 import sounddevice as sd
+from freefall.audio.early import EarlyTranscriber
+from freefall.audio.vad import EnergyVAD
 
 from openjarvis.voice_desktop.audio_utils import (
     adaptive_speech_threshold,
@@ -82,6 +84,20 @@ def _play_wake_earcon() -> None:
             out.write(pcm)
     except Exception:
         pass
+
+
+class _LoopSTTBridge:
+    """Adapt async `STTProvider.transcribe_wav` onto Freefall's `EarlyTranscriber` interface."""
+
+    def __init__(self, stt: STTProvider) -> None:
+        self._stt = stt
+
+    async def transcribe(self, pcm: bytes, rate: int) -> str:
+        arr = np.frombuffer(pcm[: (len(pcm) // 2) * 2], dtype=np.int16)
+        if not arr.size:
+            return ""
+        wav_bytes = pcm16_to_wav([arr], sample_rate=rate)
+        return (await self._stt.transcribe_wav(wav_bytes)) or ""
 
 
 class VoiceListener:
@@ -490,6 +506,27 @@ class VoiceListener:
         )
         max_total_duration = 22.0
 
+        fan_vad = EnergyVAD(
+            rate=SAMPLE_RATE,
+            start_ms=80,
+            hangover_ms=max(850, int(max_silence_after_speech * 80)),
+            noise_escape_ms=750,
+            noise_escape_db=10.0,
+            noise_steady_db=6.0,
+        )
+        early_mode = getattr(self.config, "early_stt_mode", "auto")
+        is_local_stt = not bool(getattr(self.config, "groq_api_key", ""))
+        use_early = early_mode == "on" or (early_mode == "auto" and is_local_stt)
+        early_tx = (
+            EarlyTranscriber(
+                stt=_LoopSTTBridge(self.stt),
+                rate=SAMPLE_RATE,
+                pause_ms=250,
+            )
+            if use_early
+            else None
+        )
+
         try:
             while self._running and not self._stop_capture.is_set():
                 elapsed = time.monotonic() - start_ts
@@ -503,6 +540,7 @@ class VoiceListener:
                 except queue.Empty:
                     continue
 
+                raw_pcm = chunk.astype(np.int16).tobytes()
                 rms = frame_rms(chunk)
                 speech_rms_threshold = adaptive_speech_threshold(noise_floor)
                 level = mic_meter_level(rms)
@@ -529,6 +567,12 @@ class VoiceListener:
                 else:
                     is_voiced = rms >= speech_rms_threshold
 
+                vad_events = fan_vad.feed(raw_pcm, emit_speech=False)
+                fan_escaped = any(ev.kind == "end" for ev in vad_events) and (
+                    fan_vad._steady_samples * 1000
+                    >= fan_vad.noise_escape_ms * SAMPLE_RATE
+                )
+
                 if is_voiced:
                     if not speech_detected:
                         voiced_frames += 1
@@ -543,6 +587,11 @@ class VoiceListener:
                 elif speech_detected:
                     frames.append(chunk)
                     silence_frames += 1
+                    if fan_escaped:
+                        noise_floor = max(
+                            noise_floor, min(95.0, speech_rms_threshold * 0.92)
+                        )
+                        break
                     if silence_frames >= max_silence_after_speech:
                         break
                 else:
@@ -550,6 +599,23 @@ class VoiceListener:
                         noise_floor = noise_floor * 0.92 + min(rms, 90.0) * 0.08
                     rolling_lead.append(chunk)
                     voiced_frames = 0
+
+                if (
+                    early_tx is not None
+                    and speech_detected
+                    and frames
+                    and self._loop
+                    and not self._loop.is_closed()
+                ):
+                    snapshot_bytes = b"".join(
+                        f.astype(np.int16).tobytes() for f in frames
+                    )
+                    try:
+                        self._loop.call_soon_threadsafe(
+                            early_tx.feed, raw_pcm, snapshot_bytes
+                        )
+                    except RuntimeError:
+                        pass
         finally:
             self._noise_floor = noise_floor
             self._capturing = False
@@ -563,6 +629,11 @@ class VoiceListener:
             self._emit_async(self.bus.emit("audio_level", source="mic", level=0.0))
 
         if not frames or not speech_detected:
+            if early_tx is not None and self._loop and not self._loop.is_closed():
+                try:
+                    self._loop.call_soon_threadsafe(early_tx.cancel)
+                except RuntimeError:
+                    pass
             self._emit_async(
                 self.bus.set_status(
                     "idle",
@@ -575,10 +646,18 @@ class VoiceListener:
             return
 
         wav_bytes = pcm16_to_wav(frames)
-        self._emit_async(self._transcribe_and_run(wav_bytes, is_followup=is_followup))
+        self._emit_async(
+            self._transcribe_and_run(
+                wav_bytes, is_followup=is_followup, early_tx=early_tx
+            )
+        )
 
     async def _transcribe_and_run(
-        self, wav_bytes: bytes, *, is_followup: bool = False
+        self,
+        wav_bytes: bytes,
+        *,
+        is_followup: bool = False,
+        early_tx: EarlyTranscriber | None = None,
     ) -> None:
         try:
             await self.bus.set_status(
@@ -588,9 +667,16 @@ class VoiceListener:
                 tts=self.config.runtime.tts_enabled,
                 wake_word=self.config.runtime.wake_word_enabled,
             )
-            transcript = await self.stt.transcribe_wav(
-                wav_bytes, is_followup=is_followup
-            )
+            transcript = ""
+            if early_tx is not None:
+                try:
+                    transcript = (await early_tx.take()) or ""
+                except Exception:
+                    transcript = ""
+            if not transcript:
+                transcript = await self.stt.transcribe_wav(
+                    wav_bytes, is_followup=is_followup
+                )
             if not transcript:
                 await self.bus.set_status(
                     "idle",

@@ -213,6 +213,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         core_bus: CoreEventBus | None = None,
         approval_store: Any | None = None,
         trace_store: Any | None = None,
+        tracker: Any | None = None,
+        numbered_session: Any | None = None,
+        app_notes: Any | None = None,
         **kwargs: Any,
     ) -> None:
         self.config = config or JarvisConfig()
@@ -230,6 +233,8 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         self._guard = DesktopSecurityGuard()
         self._before_tool_call = before_tool_call
         self._trace_store = trace_store
+        self._tracker = tracker
+        self._app_notes = app_notes
         self.agent_mode: str = self.config.agent_mode
 
         if engine is not None or isinstance(bus, CoreEventBus):
@@ -267,7 +272,12 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             approval_store=approval_store,
         )
         self.reflex = LocalReflexEngine(
-            registry=self.registry, gate=self.gate, store=self.store, bus=self.bus
+            registry=self.registry,
+            gate=self.gate,
+            store=self.store,
+            bus=self.bus,
+            tracker=tracker,
+            numbered_session=numbered_session,
         )
         self._turn_lock = asyncio.Lock()
         self._main_loop: asyncio.AbstractEventLoop | None = None
@@ -473,13 +483,31 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             if chrome_pref
             else ""
         )
+        notes_block = ""
+        if self._app_notes is not None:
+            try:
+                from openjarvis.win32_hands.app_notes_bridge import (
+                    format_foreground_notes,
+                )
+                from openjarvis.win32_hands.desktop_agent import get_hwnd_process_exe
+                from openjarvis.win32_hands.ui_resolver import resolve_window_hwnd
+
+                hwnd, title = resolve_window_hwnd("active", self._tracker)
+                exe = get_hwnd_process_exe(hwnd) if hwnd else ""
+                for cand in (exe, title, fg_win):
+                    formatted = format_foreground_notes(self._app_notes, cand)
+                    if formatted:
+                        notes_block = f"\n\n=== APP NOTES ===\n{formatted}"
+                        break
+            except Exception:
+                notes_block = ""
         return (
             f"{persona}\n"
             f"Time: {now_local} | Default Browser: {self.config.default_browser} | DND: {self.config.runtime.dnd_enabled} | AgentMode: {self.agent_mode}{chrome_rule}\n"
             f"{fg_line}"
             f"Active Timers: {timers_block}{voice_rule}\n\n"
             f"=== USER PROFILE ===\n{profile_md}\n\n"
-            f"=== RECALLED MEMORIES ===\n{recalled_block}{kb_block}\n"
+            f"=== RECALLED MEMORIES ===\n{recalled_block}{kb_block}{notes_block}\n"
         )
 
     async def interrupt(self, *, cancel_approvals: bool = True) -> None:

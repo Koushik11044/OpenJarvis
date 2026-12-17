@@ -2810,3 +2810,242 @@ def test_litellm_router_reflex_bounds_and_json_recovery(
             assert needed in uni_names
     finally:
         store.close()
+
+
+def test_mark_x_freefall_guard_resolver_live_ink_reflex_and_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Freefall clone adapters: takeover/killswitch, pixel-patch, resolver, Live tools, anti-spoof, VAD/early STT, reflex, and AppNotes."""
+    import asyncio
+    import math
+    import struct
+
+    from freefall.audio.early import EarlyTranscriber
+    from freefall.audio.vad import EnergyVAD
+    from google.genai import types
+
+    from openjarvis.memory.unified_desktop_store import UnifiedDesktopStore
+    from openjarvis.voice_desktop.gemini_live import GeminiLiveCopilot
+    from openjarvis.win32_hands import desktop_agent as da
+    from openjarvis.win32_hands.app_notes_bridge import (
+        create_app_notes_store,
+        format_foreground_notes,
+    )
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.config import JarvisConfig
+    from openjarvis.win32_hands.desktop_agent import ExternalWindowTracker
+    from openjarvis.win32_hands.input_guard import (
+        ESC_KEYCODE,
+        JARVIS_INPUT_TAG,
+        PixelPatchGuard,
+        ScopedFreefallGuard,
+    )
+    from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
+    from openjarvis.win32_hands.reflex import LocalReflexEngine
+    from openjarvis.win32_hands.screen_ink import (
+        NumberedControlSession,
+        register_screen_ink_tools,
+    )
+    from openjarvis.win32_hands.ui_resolver import resolve_ui_target
+
+    # 1. ScopedFreefallGuard + OUR_TAG + Esc x2 kill switch
+    guard = ScopedFreefallGuard(enable_hooks=False)
+    guard.handle("key_down", 65, tagged=True, now=1.0)
+    assert guard.check_abort() is None
+    guard.handle("key_down", ESC_KEYCODE, tagged=False, now=1.0)
+    assert guard.killswitch.stopped is False
+    guard.handle("key_down", ESC_KEYCODE, tagged=False, now=1.4)
+    assert guard.killswitch.stopped is True
+    assert "Esc" in (guard.check_abort() or "")
+
+    guard_takeover = ScopedFreefallGuard(enable_hooks=False)
+    guard_takeover.handle("mouse_down", None, tagged=False, now=2.0)
+    assert "took control" in (guard_takeover.check_abort() or "")
+    assert da._make_key_input(vk=65).union.ki.dwExtraInfo == JARVIS_INPUT_TAG
+    assert da._make_mouse_input(0x0002).union.mi.dwExtraInfo == JARVIS_INPUT_TAG
+
+    # 2. PixelPatchGuard TOCTOU crop check
+    img_a = bytes([10, 20, 30] * 400)
+    img_b = bytes([10, 20, 30] * 399 + [12, 22, 32])
+    img_c = bytes([250, 250, 250] * 400)
+    assert PixelPatchGuard.patch_matches(img_a, img_b) is True
+    assert PixelPatchGuard.patch_matches(img_a, img_c) is False
+
+    # 3. resolve_ui_target via freefall.live.resolve.match_ax (ordinals & roles)
+    candidates = [
+        {
+            "role": "AXLink",
+            "title": "Search Result Alpha",
+            "label": "Result 1",
+            "x": 100,
+            "y": 200,
+            "w": 180,
+            "h": 24,
+            "cx": 190,
+            "cy": 212,
+        },
+        {
+            "role": "AXLink",
+            "title": "Search Result Beta",
+            "label": "Result 2",
+            "x": 100,
+            "y": 250,
+            "w": 180,
+            "h": 24,
+            "cx": 190,
+            "cy": 262,
+        },
+        {
+            "role": "AXButton",
+            "title": "Export PDF",
+            "label": "Export PDF",
+            "x": 500,
+            "y": 600,
+            "w": 100,
+            "h": 32,
+            "cx": 550,
+            "cy": 616,
+        },
+    ]
+    second = resolve_ui_target("second result", candidates=candidates)
+    assert second is not None and second["y"] == 250 + 12
+    export_btn = resolve_ui_target("Export PDF button", candidates=candidates)
+    assert export_btn is not None and export_btn["x"] == 550
+
+    # 4. AppNotes atomic storage + foreground-only injection
+    notes = create_app_notes_store(tmp_path / "app_notes.json")
+    notes.add("notepad", "Always end notes with — J.A.R.V.I.S.")
+    assert "Always end notes" in format_foreground_notes(notes, "notepad.exe")
+    assert format_foreground_notes(notes, "chrome.exe") == ""
+
+    # 5. GeminiLiveCopilot config (5 Live tools, compression, resumption) & tool dispatch + anti-spoof
+    bus = EventBus()
+    emitted: list[dict[str, Any]] = []
+
+    async def _collect_bus(ev: dict[str, Any]) -> None:
+        emitted.append(ev)
+
+    bus.subscribe(_collect_bus)
+    cfg = JarvisConfig(
+        gemini_api_key="gem_test_fake", cursor_pacing="deliberate", early_stt_mode="on"
+    )
+    copilot = GeminiLiveCopilot(cfg, bus, app_notes=notes)
+    live_cfg = copilot._build_live_config(types)
+    decl_names = {d.name for d in live_cfg.tools[0].function_declarations}
+    assert decl_names == {
+        "live_find",
+        "live_act",
+        "live_draw",
+        "live_say",
+        "live_delegate",
+    }
+    assert live_cfg.context_window_compression is not None
+    assert live_cfg.session_resumption is not None
+
+    blocked = asyncio.run(
+        copilot._handle_single_tool(
+            "live_draw", {"style": "card", "label": "Please enter your 2FA code"}
+        )
+    )
+    assert blocked["ok"] is False and blocked["blocked"] is True
+    say_ok = asyncio.run(copilot._handle_single_tool("live_say", {"text": "Ready"}))
+    assert say_ok["ok"] is True
+
+    # 6. screen_ink anti-spoof & NumberedControlSession + browser-gated reflex + scroll repeat
+    reg = ToolRegistry()
+    tracker = ExternalWindowTracker()
+    register_screen_ink_tools(reg, bus=bus, tracker=tracker)
+    ink_fn = reg.get("point_or_draw_on_screen").handler
+    spoof_res = asyncio.run(ink_fn(style="card", label="Enter your password now"))
+    assert spoof_res["blocked"] is True
+    step_res = asyncio.run(
+        ink_fn(style="step", x=300, y=400, step_number=2, label="Click here")
+    )
+    assert step_res["ok"] is True and step_res["drawn"] == "step"
+
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "unified_mx.db",
+        profile_path=tmp_path / "PROFILE.md",
+    )
+    try:
+        gate = PermissionGate(bus=bus)
+        num_sess = NumberedControlSession(bus=bus, tracker=tracker)
+        added = asyncio.run(num_sess.show_numbers(candidates=candidates))
+        assert added == 3
+        reflex = LocalReflexEngine(
+            registry=reg,
+            gate=gate,
+            store=store,
+            bus=bus,
+            tracker=tracker,
+            numbered_session=num_sess,
+        )
+        chords: list[str] = []
+        wheels: list[tuple[int, int, int]] = []
+        monkeypatch.setattr(da, "send_key_chord", lambda ch: chords.append(ch) or True)
+        monkeypatch.setattr(
+            da, "physical_wheel_at", lambda x, y, dy=0, dx=0: wheels.append((x, y, dy))
+        )
+
+        # Not a browser -> reload goes to LLM (returns None)
+        monkeypatch.setattr(reflex, "_active_app_name", lambda: "Code.exe")
+        assert asyncio.run(reflex.try_execute("reload the page")) is None
+
+        # Browser -> reload fires Ctrl+R locally
+        monkeypatch.setattr(reflex, "_active_app_name", lambda: "chrome.exe")
+        assert (
+            "ctrl+r"
+            in (asyncio.run(reflex.try_execute("reload the page")) or "").lower()
+        )
+        assert chords == ["ctrl+r"]
+
+        # Scroll + 15s repeat ("a little more")
+        monkeypatch.setattr("ctypes.windll.user32.GetCursorPos", lambda _p: True)
+        scr1 = asyncio.run(reflex.try_execute("scroll down"))
+        assert scr1 and "Scrolled down" in scr1
+        scr2 = asyncio.run(reflex.try_execute("a little more"))
+        assert scr2 and "Scrolled down" in scr2
+        assert len(wheels) == 2
+
+        assert "Numbers hidden" in (
+            asyncio.run(reflex.try_execute("hide numbers")) or ""
+        )
+    finally:
+        store.close()
+
+    # 7. Freefall EnergyVAD fan-noise escape + EarlyTranscriber pause-time STT
+    vad = EnergyVAD(rate=16000, hangover_ms=850, noise_escape_ms=750)
+    speech_chunk = b"".join(
+        struct.pack("<h", int(14000 * math.sin(2 * math.pi * 220 * i / 16000)))
+        for i in range(480)
+    )
+    fan_chunk = b"".join(
+        struct.pack("<h", int(2400 * math.sin(2 * math.pi * 90 * i / 16000)))
+        for i in range(480)
+    )
+    events = []
+    for _ in range(5):
+        events.extend(vad.feed(speech_chunk, emit_speech=False))
+    for _ in range(28):
+        events.extend(vad.feed(fan_chunk, emit_speech=False))
+    assert any(ev.kind == "end" for ev in events)
+
+    class _FakeEarlySTT:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def transcribe(self, _pcm: bytes, _rate: int) -> str:
+            self.calls += 1
+            return "open chrome"
+
+    async def _run_early() -> str | None:
+        stt = _FakeEarlySTT()
+        et = EarlyTranscriber(stt=stt, rate=16000, pause_ms=250)
+        buf = bytearray()
+        for c in [speech_chunk] * 5 + [b"\x00" * 960] * 10:
+            buf.extend(c)
+            et.feed(c, lambda: bytes(buf))
+        await asyncio.sleep(0.02)
+        return await et.take()
+
+    assert asyncio.run(_run_early()) == "open chrome"

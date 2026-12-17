@@ -119,16 +119,17 @@ _BUCKETS: list[tuple[re.Pattern[str], tuple[str, ...]]] = [
             "browser_axtree",
         ),
     ),
-    # 2d) Voice Dictation Dictionary, Snippets, Styles & Universal Undo
+    # 2d) Voice Dictation Dictionary, Snippets, Styles, App Notes & Universal Undo
     (
         re.compile(
-            r"\b(?:dictionary|vocab|spelling|snippet|snippets|writing\s+style|writing\s+context|undo|revert)\b",
+            r"\b(?:dictionary|vocab|spelling|snippet|snippets|writing\s+style|writing\s+context|app\s+note|standing\s+note|per[- ]app\s+note|undo|revert)\b",
             re.I,
         ),
         (
             "manage_voice_dictionary",
             "manage_writing_contexts",
             "manage_voice_snippets",
+            "manage_app_notes",
             "undo_last_action",
         ),
     ),

@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import threading
 import time
-from typing import Any
+from ctypes import wintypes
+from typing import Any, Callable
 
 import psutil
 import pyperclip
 
 from openjarvis.security.desktop_guard import (
     _HANDS_OFF_APPS as HANDS_OFF_APPS,
+)
+from openjarvis.security.desktop_guard import (
     check_hands_off_exe,
+)
+from openjarvis.win32_hands.input_guard import (
+    JARVIS_INPUT_TAG,
+    MAX_DRIVE_TYPE_CHARS,
+    resolve_pacing,
 )
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
@@ -48,6 +55,7 @@ def check_hands_off_hwnd(hwnd: int) -> str | None:
     if blocked:
         return blocked
     return check_hands_off_title(_get_hwnd_title(hwnd)) if hwnd else None
+
 
 _DPI_CONFIGURED = False
 
@@ -341,14 +349,20 @@ def _send_inputs(items: list[INPUT]) -> None:
     if not items:
         return
     arr = (INPUT * len(items))(*items)
-    ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+    sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+    if isinstance(sent, int) and sent != len(items):
+        raise PermissionError(
+            f"Windows blocked SendInput ({sent}/{len(items)}); target window may be elevated (UIPI)."
+        )
 
 
 def _make_key_input(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
     return INPUT(
         type=_INPUT_KEYBOARD,
         union=_INPUT_UNION(
-            ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+            ki=KEYBDINPUT(
+                wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=JARVIS_INPUT_TAG
+            )
         ),
     )
 
@@ -363,7 +377,7 @@ def _make_mouse_input(flags: int, data: int = 0) -> INPUT:
                 mouseData=data & 0xFFFFFFFF,
                 dwFlags=flags,
                 time=0,
-                dwExtraInfo=0,
+                dwExtraInfo=JARVIS_INPUT_TAG,
             )
         ),
     )
@@ -371,10 +385,12 @@ def _make_mouse_input(flags: int, data: int = 0) -> INPUT:
 
 def _alt_tap_for_foreground() -> None:
     """Atomic Alt down+up so Windows permits SetForegroundWindow when called from a background process."""
-    _send_inputs([
-        _make_key_input(vk=0x12, flags=0),
-        _make_key_input(vk=0x12, flags=_KEYEVENTF_KEYUP),
-    ])
+    _send_inputs(
+        [
+            _make_key_input(vk=0x12, flags=0),
+            _make_key_input(vk=0x12, flags=_KEYEVENTF_KEYUP),
+        ]
+    )
 
 
 def force_focus_hwnd(hwnd: int) -> bool:
@@ -463,7 +479,9 @@ def _release_held_modifiers_for_clean_chord(*, include_ctrl: bool = False) -> No
         try:
             if user32.GetAsyncKeyState(mod_vk) & 0x8000:
                 ext = _KEYEVENTF_EXTENDEDKEY if _is_extended_vk(mod_vk) else 0
-                to_release.append(_make_key_input(vk=mod_vk, flags=ext | _KEYEVENTF_KEYUP))
+                to_release.append(
+                    _make_key_input(vk=mod_vk, flags=ext | _KEYEVENTF_KEYUP)
+                )
         except Exception:
             pass
     if to_release:
@@ -499,22 +517,45 @@ def send_key_chord(chord: str) -> bool:
     return True
 
 
-def type_text_unicode(text: str, *, char_delay: float = 0.006) -> int:
+def type_text_unicode(
+    text: str,
+    *,
+    char_delay: float = 0.006,
+    abort_check: Callable[[], str | None] | None = None,
+    expected_hwnd: int | None = None,
+    pacing: str | None = None,
+    enforce_limit: bool = False,
+) -> int:
     """Physically type arbitrary Unicode text via SendInput KEYEVENTF_UNICODE without touching clipboard."""
+    if enforce_limit and len(text) > MAX_DRIVE_TYPE_CHARS:
+        raise ValueError(
+            f"Drive typing batch exceeds {MAX_DRIVE_TYPE_CHARS} characters; split into smaller parts."
+        )
+    if pacing is not None:
+        _, preset_char_delay = resolve_pacing(pacing)
+        char_delay = max(0.015, preset_char_delay)
     _release_held_modifiers_for_clean_chord(include_ctrl=True)
     count = 0
     for ch in text:
+        if abort_check is not None:
+            reason = abort_check()
+            if reason:
+                raise RuntimeError(reason)
+        if expected_hwnd:
+            fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+            if fg != int(expected_hwnd):
+                raise RuntimeError("Paused — active window changed while typing.")
         if ch == "\r":
             continue
         if ch == "\n":
             send_key_chord("return")
             count += 1
-            time.sleep(max(0.012, char_delay))
+            time.sleep(max(0.015, char_delay))
             continue
         if ch == "\t":
             send_key_chord("tab")
             count += 1
-            time.sleep(max(0.012, char_delay))
+            time.sleep(max(0.015, char_delay))
             continue
         strokes = unicode_strokes(ch)
         inputs = [
@@ -532,38 +573,80 @@ def type_text_unicode(text: str, *, char_delay: float = 0.006) -> int:
     return count
 
 
-def smooth_move_cursor(x: float, y: float, duration_s: float = 0.14) -> None:
+def smooth_move_cursor(
+    x: float,
+    y: float,
+    duration_s: float = 0.14,
+    *,
+    abort_check: Callable[[], str | None] | None = None,
+    pacing: str | None = None,
+    on_step: Callable[[int, int], Any] | None = None,
+) -> None:
     """Move the physical cursor smoothly in physical pixels so JARVIS visibly travels to the target."""
     ensure_per_monitor_dpi_aware()
+    if pacing is not None:
+        duration_s, _ = resolve_pacing(pacing)
+    if abort_check is not None:
+        reason = abort_check()
+        if reason:
+            raise RuntimeError(reason)
     user32 = ctypes.windll.user32
     pt = wintypes.POINT()
     tx, ty = int(round(x)), int(round(y))
     if not user32.GetCursorPos(ctypes.byref(pt)) or duration_s <= 0.01:
+        if on_step is not None:
+            on_step(tx, ty)
         user32.SetCursorPos(tx, ty)
         return
     sx, sy = int(pt.x), int(pt.y)
     dist = ((tx - sx) ** 2 + (ty - sy) ** 2) ** 0.5
     if dist < 4:
+        if on_step is not None:
+            on_step(tx, ty)
         user32.SetCursorPos(tx, ty)
         return
-    steps = max(4, min(14, int(duration_s / 0.012)))
+    steps = max(4, min(18, int(duration_s / 0.012)))
     dt = duration_s / steps
     for i in range(1, steps + 1):
+        if abort_check is not None:
+            reason = abort_check()
+            if reason:
+                raise RuntimeError(reason)
         t = i / steps
         ease = 1.0 - (1.0 - t) ** 3
         cx = int(round(sx + (tx - sx) * ease))
         cy = int(round(sy + (ty - sy) * ease))
+        if on_step is not None:
+            on_step(cx, cy)
         user32.SetCursorPos(cx, cy)
         if i < steps:
             time.sleep(dt)
 
 
 def physical_click_at(
-    x: float, y: float, *, button: str = "left", smooth: bool = True
+    x: float,
+    y: float,
+    *,
+    button: str = "left",
+    smooth: bool = True,
+    abort_check: Callable[[], str | None] | None = None,
+    pacing: str | None = None,
+    on_step: Callable[[int, int], Any] | None = None,
 ) -> None:
     """Physically glide to `(x, y)` (screen physical pixels) and perform left/right/double click."""
-    smooth_move_cursor(x, y, duration_s=0.14 if smooth else 0.0)
+    smooth_move_cursor(
+        x,
+        y,
+        duration_s=0.14 if smooth else 0.0,
+        abort_check=abort_check,
+        pacing=pacing if smooth else None,
+        on_step=on_step,
+    )
     time.sleep(0.035)
+    if abort_check is not None:
+        reason = abort_check()
+        if reason:
+            raise RuntimeError(reason)
     btn = (button or "left").strip().lower()
     if btn == "right":
         _send_inputs([_make_mouse_input(_MOUSEEVENTF_RIGHTDOWN)])
@@ -661,7 +744,10 @@ def focus_and_paste_text(
         tracker._sample_once()
         hwnd, title = tracker.last_hwnd, tracker.last_title
     if not hwnd:
-        return {"ok": False, "error": f"Could not find target window '{target_window or 'previous window'}'."}
+        return {
+            "ok": False,
+            "error": f"Could not find target window '{target_window or 'previous window'}'.",
+        }
 
     blocked = check_hands_off_hwnd(hwnd) or check_hands_off_title(title)
     if blocked and (
@@ -737,7 +823,12 @@ def switch_chrome_tab_via_shortcut(
     send_key_chord("ctrl+v")
     time.sleep(0.18)
     send_key_chord("enter")
-    return {"ok": True, "switched_via": "chrome_tab_search_shortcut", "query": tab_query, "window": title}
+    return {
+        "ok": True,
+        "switched_via": "chrome_tab_search_shortcut",
+        "query": tab_query,
+        "window": title,
+    }
 
 
 def register_desktop_agent_tools(

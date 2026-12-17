@@ -37,6 +37,10 @@ from openjarvis.voice_desktop.stt import STTProvider
 from openjarvis.voice_desktop.tts import NeuralTTS
 from openjarvis.win32_hands.agent_browser_tool import register_agent_browser_tools
 from openjarvis.win32_hands.app_hands import register_app_hands_tools
+from openjarvis.win32_hands.app_notes_bridge import (
+    create_app_notes_store,
+    register_app_notes_tools,
+)
 from openjarvis.win32_hands.browser import BraveController, register_browser_tools
 from openjarvis.win32_hands.browser_use_tool import register_browser_use_tools
 from openjarvis.win32_hands.bus import EventBus
@@ -74,7 +78,10 @@ from openjarvis.win32_hands.proactive import ProactiveDaemon
 from openjarvis.win32_hands.productivity import register_productivity_tools
 from openjarvis.win32_hands.remote_bridge import TelegramRemoteBridge
 from openjarvis.win32_hands.routines import register_routine_tools
-from openjarvis.win32_hands.screen_ink import register_screen_ink_tools
+from openjarvis.win32_hands.screen_ink import (
+    NumberedControlSession,
+    register_screen_ink_tools,
+)
 from openjarvis.win32_hands.second_brain import register_second_brain_tools
 from openjarvis.win32_hands.smtc_media import (
     SmtcMediaWatcher,
@@ -167,6 +174,8 @@ def create_jarvis_app(
     tts = NeuralTTS(desktop_config, bus)
     stt = STTProvider(desktop_config, store=store)
     approval_store = getattr(store, "approvals", None)
+    app_notes = create_app_notes_store()
+    numbered_session = NumberedControlSession(bus=bus, tracker=window_tracker)
 
     orchestrator = GuardedDesktopOrchestrator(
         engine=oj_engine,
@@ -178,6 +187,9 @@ def create_jarvis_app(
         core_bus=core_bus,
         approval_store=approval_store,
         trace_store=trace_store,
+        tracker=window_tracker,
+        numbered_session=numbered_session,
+        app_notes=app_notes,
         speak_fn=tts.speak if enable_hardware_loops else None,
         speak_stream_fn=tts.speak_stream if enable_hardware_loops else None,
         stop_speech_fn=tts.stop if enable_hardware_loops else None,
@@ -207,7 +219,16 @@ def create_jarvis_app(
         on_barge_in=_voice_barge_in,
         mic_release_fn=_wait_mic,
     )
-    gemini_live = GeminiLiveCopilot(desktop_config, bus, mic_release_fn=_wait_mic)
+    gemini_live = GeminiLiveCopilot(
+        desktop_config,
+        bus,
+        mic_release_fn=_wait_mic,
+        registry=registry,
+        gate=orchestrator.gate,
+        tracker=window_tracker,
+        orchestrator=orchestrator,
+        app_notes=app_notes,
+    )
     smart_trigger = SmartHoldTrigger(
         config=desktop_config,
         bus=bus,
@@ -255,6 +276,7 @@ def create_jarvis_app(
     register_clipboard_vault_tools(registry, store)
     register_desktop_agent_tools(registry, window_tracker)
     register_uia_bridge_tools(registry, window_tracker)
+    register_app_notes_tools(registry, app_notes)
     register_smtc_media_tools(registry)
     register_powertoys_os_tools(registry, desktop_config, window_tracker)
     register_workspace_recall_tools(registry, store, chrome_hub, desktop_config)
@@ -383,6 +405,8 @@ def create_jarvis_app(
     app.state.undo_manager = undo_manager
     app.state.gemini_live = gemini_live
     app.state.smart_trigger = smart_trigger
+    app.state.app_notes = app_notes
+    app.state.numbered_session = numbered_session
     app.state.meeting_scribe = meeting_scribe
     app.state.recall_watcher = recall_watcher
     app.state.mcp_manager = mcp_manager
