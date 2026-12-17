@@ -70,12 +70,15 @@ def index_target_sync(raw_target: str, store: MemoryStore) -> dict[str, Any]:
         files_to_index.append(cand)
     else:
         for fp in cand.rglob("*"):
-            if fp.is_file() and fp.suffix.lower() in _INDEXABLE_EXTS:
-                if not any(
+            if (
+                fp.is_file()
+                and fp.suffix.lower() in _INDEXABLE_EXTS
+                and not any(
                     p in fp.parts
                     for p in (".git", ".venv", "node_modules", "__pycache__")
-                ):
-                    files_to_index.append(fp)
+                )
+            ):
+                files_to_index.append(fp)
             if len(files_to_index) >= 60:
                 break
 

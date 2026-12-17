@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 import psutil
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from openjarvis.agents.guarded_desktop import JarvisOrchestrator
 from openjarvis.core.events import EventType
@@ -39,32 +38,44 @@ class ProactiveDaemon:
         self.config = config
         self.store = store
         self.orchestrator = orchestrator
-        self._scheduler = AsyncIOScheduler()
+        self._scheduler: Any = None
+        self._scheduled_tasks: set[asyncio.Task[Any]] = set()
         self._cached_timer_ver = -1
         self._next_timer_due: str | None = None
         self._next_timer_sync_ts = 0.0
 
     def start(self) -> None:
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+        if self._scheduler is None:
+            self._scheduler = AsyncIOScheduler()
         self._scheduler.add_job(
-            self._check_timers, "interval", seconds=2, id="timers_tick"
+            self._check_timers,
+            "interval",
+            seconds=2,
+            id="timers_tick",
+            replace_existing=True,
         )
         self._scheduler.add_job(
             self._check_calendar_and_briefing,
             "interval",
             seconds=60,
             id="minute_tick",
+            replace_existing=True,
         )
         self._scheduler.add_job(
             self._check_inbox_monitors,
             "interval",
             seconds=300,
             id="inbox_monitors_tick",
+            replace_existing=True,
         )
-        self._scheduler.start()
+        if not self._scheduler.running:
+            self._scheduler.start()
         logger.info("Proactive daemon started")
 
     def stop(self) -> None:
-        if self._scheduler.running:
+        if self._scheduler is not None and self._scheduler.running:
             self._scheduler.shutdown(wait=False)
 
     async def _check_timers(self) -> None:
@@ -228,9 +239,8 @@ class ProactiveDaemon:
                     speak_reply=not self.config.runtime.dnd_enabled,
                 )
             )
-            self._scheduled_tasks = getattr(self, "_scheduled_tasks", set())
             self._scheduled_tasks.add(task)
-            task.add_done_callback(lambda t: self._scheduled_tasks.discard(t))
+            task.add_done_callback(self._scheduled_tasks.discard)
 
         if (
             self.config.morning_briefing_hour <= now_local.hour < 18

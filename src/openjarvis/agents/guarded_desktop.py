@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ from openjarvis.core.tool_pruner import select_relevant_tools
 from openjarvis.security.desktop_guard import DesktopSecurityGuard
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.desktop_agent import _get_hwnd_title
 from openjarvis.win32_hands.input_guard import ScopedFreefallGuard
 from openjarvis.win32_hands.llm_compat import LLMRouter
 from openjarvis.win32_hands.memory_extractor import (
@@ -74,6 +76,11 @@ _IN_PROGRESS_CLAIM_RE = re.compile(
     re.I,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"([.!?]+[\s\n]+|\n{2,})")
+_CHROME_TITLE_SUFFIX_RE = re.compile(r"\s*-\s*Google Chrome\s*$", re.I)
+_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+_MEDIA_VOICE_TOOLS: frozenset[str] = frozenset(
+    {"smart_open_web_or_youtube", "control_volume_and_media"}
+)
 
 JARVIS_PERSONA = """You are J.A.R.V.I.S., an iconic, composed, razor-sharp AI OS & physical zero-keyboard desktop operator running inside Unified OpenJarvis + Windows v8.
 
@@ -143,17 +150,16 @@ _HUD_SHORTCUT_GROUPS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     ),
 )
 
-_UNIVERSAL_WIN_MCP_KEEP: frozenset[str] = frozenset(
-    {
-        "mcp_windows_mcp_snapshot",
-        "mcp_windows_mcp_app",
-        "mcp_windows_mcp_click",
-        "mcp_windows_mcp_type",
-        "mcp_windows_mcp_scroll",
-        "mcp_windows_mcp_shortcut",
-        "mcp_windows_mcp_wait",
-    }
+_UNIVERSAL_WIN_MCP_ORDER: tuple[str, ...] = (
+    "mcp_windows_mcp_snapshot",
+    "mcp_windows_mcp_app",
+    "mcp_windows_mcp_click",
+    "mcp_windows_mcp_type",
+    "mcp_windows_mcp_scroll",
+    "mcp_windows_mcp_shortcut",
+    "mcp_windows_mcp_wait",
 )
+_UNIVERSAL_WIN_MCP_KEEP: frozenset[str] = frozenset(_UNIVERSAL_WIN_MCP_ORDER)
 
 UNIVERSAL_OS_PERSONA = """You are J.A.R.V.I.S. (Universal OS Operator Mode) — a generalized, Codex-style autonomous agent controlling the user's Windows laptop end-to-end.
 
@@ -228,10 +234,13 @@ def _extract_takeover_target(args: dict[str, Any] | None) -> str:
 
 def _get_foreground_window_title() -> str:
     try:
-        import pygetwindow as gw
-
-        win = gw.getActiveWindow()
-        title = (win.title or "").strip() if win else ""
+        user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+        if user32 is None:
+            return ""
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return ""
+        title = _get_hwnd_title(hwnd)
         if title and "J.A.R.V.I.S" not in title:
             return title[:100]
     except Exception:
@@ -528,24 +537,24 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             if not url:
                 url = str(getattr(bridge, "active_tab_url", "") or "").strip()
 
-        is_chrome_fg = bool(fg_win) and (
-            "google chrome" in fg_win.lower() or fg_win.lower().endswith("- chrome")
+        fg_low = fg_win.lower() if fg_win else ""
+        is_chrome_fg = bool(fg_low) and (
+            "google chrome" in fg_low or fg_low.endswith("- chrome")
         )
         if not is_chrome_fg and not fg_win and self._tracker is not None:
             tracked = str(getattr(self._tracker, "last_title", "") or "").strip()
-            if "google chrome" in tracked.lower() or tracked.lower().endswith(
-                "- chrome"
-            ):
+            tracked_low = tracked.lower()
+            if "google chrome" in tracked_low or tracked_low.endswith("- chrome"):
                 fg_win = tracked
                 is_chrome_fg = True
         if not title and not url and is_chrome_fg:
-            title = re.sub(r"\s*-\s*Google Chrome\s*$", "", fg_win, flags=re.I).strip()
+            title = _CHROME_TITLE_SUFFIX_RE.sub("", fg_win).strip()
 
         if not title and not url:
             return ""
 
         raw = f"{title} | {url}" if (title and url) else (title or url)
-        raw = re.sub(r"[\r\n\t]+", " ", raw).strip()
+        raw = _CTRL_WS_RE.sub(" ", raw).strip()
         guard = getattr(self, "_guard", None)
         if guard is not None and hasattr(guard, "scrub_outbound_text"):
             try:
@@ -673,15 +682,15 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         """Return compact universal tool surface for Codex-style `universal_os`."""
         out: list[ToolDef] = []
         seen: set[str] = set()
-        mcp_win_tools = [
-            t for t in self.registry.all_tools() if t.name in _UNIVERSAL_WIN_MCP_KEEP
-        ]
-        for t in mcp_win_tools:
-            if t.name not in seen:
+        has_mcp_win = False
+        for name in _UNIVERSAL_WIN_MCP_ORDER:
+            t = self.registry.get(name)
+            if t is not None and t.name not in seen:
                 out.append(t)
                 seen.add(t.name)
+                has_mcp_win = True
         for name in _UNIVERSAL_OS_CORE_NAMES:
-            if name in ("list_windows", "read_window", "act_in_app") and mcp_win_tools:
+            if name in ("list_windows", "read_window", "act_in_app") and has_mcp_win:
                 # Keep native read_window/act_in_app only if Windows-MCP is unavailable
                 continue
             t = self.registry.get(name)
@@ -699,7 +708,8 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             if not user_text and len(out) >= 18:
                 break
         if has_image:
-            out = [t for t in out if t.name != "capture_screen"]
+            if "capture_screen" in seen:
+                out = [t for t in out if t.name != "capture_screen"]
         else:
             cap = self.registry.get("capture_screen")
             if cap is not None and cap.name not in seen:
@@ -790,6 +800,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             rid = self.store.add_message(
                 "assistant", closing, channel=channel, session_id=active_sid
             )
+            close_latency_ms = max(
+                0, int(round((time.perf_counter() - turn_t0) * 1000.0))
+            )
             await self.bus.emit(
                 "message",
                 id=rid,
@@ -798,7 +811,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 channel=channel,
                 session_id=active_sid,
                 model_used="reflex",
-                latency_ms=max(0, int(round((time.perf_counter() - turn_t0) * 1000.0))),
+                latency_ms=close_latency_ms,
             )
             await self.bus.emit(
                 "message_end",
@@ -807,7 +820,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 channel=channel,
                 session_id=active_sid,
                 model_used="reflex",
-                latency_ms=max(0, int(round((time.perf_counter() - turn_t0) * 1000.0))),
+                latency_ms=close_latency_ms,
             )
             if (
                 speak_reply
@@ -1099,9 +1112,10 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 conversation.append(user_turn)
 
                 system_prompt = self._build_system_prompt(user_text, channel=channel)
+                has_action_intent = bool(_ACTION_INTENT_RE.search(user_text))
                 if self.agent_mode == "universal_os":
                     needs_tools = bool(
-                        _ACTION_INTENT_RE.search(user_text)
+                        has_action_intent
                         or _LAPTOP_NOUN_RE.search(user_text)
                         or image_bytes
                     )
@@ -1123,7 +1137,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 if image_bytes:
                     tools = [t for t in tools if t.name != "capture_screen"]
 
-                if not tools and _ACTION_INTENT_RE.search(user_text):
+                if not tools and has_action_intent:
                     tools = (
                         self._select_universal_tools(
                             has_image=bool(image_bytes), user_text=user_text
@@ -1138,11 +1152,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 turn_outcome = "success"
 
                 try:
-                    if (
-                        not tools
-                        and self._enable_reflex
-                        and not _ACTION_INTENT_RE.search(user_text)
-                    ):
+                    if not tools and self._enable_reflex and not has_action_intent:
                         self._last_stream_spoke = False
                         final_text, already_emitted = await self._stream_direct_reply(
                             system_prompt=system_prompt,
@@ -1154,7 +1164,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                         already_spoken = self._last_stream_spoke
                     else:
                         max_steps = 25 if self.agent_mode == "universal_os" else 18
-                        for step in range(max_steps):
+                        for _step in range(max_steps):
                             if self._interrupted:
                                 final_text = "Stopped, Sir."
                                 break
@@ -1292,39 +1302,40 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                     if isinstance(res.output, dict)
                                     else {"result": res.to_text()}
                                 )
-                                try:
-                                    from openjarvis.core.types import (
-                                        StepType,
-                                        TraceStep,
-                                    )
-
-                                    is_ok = bool(res.approved) and not (
-                                        isinstance(out_payload, dict)
-                                        and out_payload.get("ok") is False
-                                    )
-                                    trace_steps.append(
-                                        TraceStep(
-                                            step_type=StepType.TOOL_CALL,
-                                            timestamp=time.time(),
-                                            duration_seconds=step_dur,
-                                            input=dict(tc.args or {}),
-                                            output={
-                                                "ok": is_ok,
-                                                "preview": json.dumps(
-                                                    out_payload,
-                                                    ensure_ascii=False,
-                                                    default=str,
-                                                )[:600],
-                                            },
-                                            metadata={
-                                                "tool": tc.name,
-                                                "ok": is_ok,
-                                                "approved": bool(res.approved),
-                                            },
+                                if self._trace_store is not None:
+                                    try:
+                                        from openjarvis.core.types import (
+                                            StepType,
+                                            TraceStep,
                                         )
-                                    )
-                                except Exception:
-                                    pass
+
+                                        is_ok = bool(res.approved) and not (
+                                            isinstance(out_payload, dict)
+                                            and out_payload.get("ok") is False
+                                        )
+                                        trace_steps.append(
+                                            TraceStep(
+                                                step_type=StepType.TOOL_CALL,
+                                                timestamp=time.time(),
+                                                duration_seconds=step_dur,
+                                                input=dict(tc.args or {}),
+                                                output={
+                                                    "ok": is_ok,
+                                                    "preview": json.dumps(
+                                                        out_payload,
+                                                        ensure_ascii=False,
+                                                        default=str,
+                                                    )[:600],
+                                                },
+                                                metadata={
+                                                    "tool": tc.name,
+                                                    "ok": is_ok,
+                                                    "approved": bool(res.approved),
+                                                },
+                                            )
+                                        )
+                                    except Exception:
+                                        pass
                                 if isinstance(out_payload, dict) and (
                                     out_payload.get("ok") is False
                                     or out_payload.get("error")
@@ -1486,8 +1497,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             and not self._interrupted
             and self.on_voice_turn_done is not None
         ):
-            media_tools = {"smart_open_web_or_youtube", "control_volume_and_media"}
-            skip_duck = bool(set(used_tool_names) & media_tools)
+            skip_duck = bool(set(used_tool_names) & _MEDIA_VOICE_TOOLS)
             try:
                 self.on_voice_turn_done(skip_duck=skip_duck)
             except TypeError:

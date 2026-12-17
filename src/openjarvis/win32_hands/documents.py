@@ -12,8 +12,6 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from pypdf import PdfReader
-
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 _SEARCH_DIRS = ("Desktop", "Downloads", "Documents")
@@ -163,7 +161,7 @@ def resolve_user_file(raw_path: str) -> Path | None:
             dirnames[:] = [
                 d
                 for d in dirnames
-                if d not in {".git", ".venv", "node_modules", "__pycache__"}
+                if d not in _SKIP_SCAN_DIRS and not d.startswith(".")
             ]
             for fn in filenames:
                 if fn.lower() == needle:
@@ -197,6 +195,8 @@ def extract_document_text(
     ext = file_path.suffix.lower()
 
     if ext == ".pdf":
+        from pypdf import PdfReader
+
         reader = PdfReader(str(file_path))
         total = len(reader.pages)
         first_idx = max(0, int(start_page) - 1)

@@ -3722,3 +3722,165 @@ def test_mark_xi_hud_ux_dom_events_and_zero_webgl() -> None:
         ".msg-telemetry-badge",
     ):
         assert css_tok in styles_css
+
+
+def test_mark_xi_perf_and_bugfix_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify startup lazy-imports, LITELLM_LOCAL_MODEL_COST_MAP, B023 dictation fix, telemetry TTL/isolation, and monkeypatch compat."""
+    import asyncio
+    import os
+    import subprocess
+    import sys
+
+    from openjarvis.traces.store import TraceStore
+    from openjarvis.voice_desktop import dictation as dict_mod
+    from openjarvis.voice_desktop import tts as tts_mod
+    from openjarvis.win32_hands import documents as docs_mod
+    from openjarvis.win32_hands import web_info as web_mod
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.proactive import ProactiveDaemon
+
+    # 1. Cold import sets LITELLM_LOCAL_MODEL_COST_MAP=True and avoids heavy module imports (no network call)
+    clean_env = os.environ.copy()
+    clean_env.pop("LITELLM_LOCAL_MODEL_COST_MAP", None)
+    pkg_src = str(Path(__file__).resolve().parents[1] / "src")
+    clean_env["PYTHONPATH"] = pkg_src
+    probe = (
+        "import os, sys; "
+        "import openjarvis.engine.litellm_router; "
+        "assert os.environ.get('LITELLM_LOCAL_MODEL_COST_MAP') == 'True'; "
+        "assert 'litellm' not in sys.modules; "
+        "import openjarvis.win32_hands.web_info, openjarvis.win32_hands.documents, "
+        "openjarvis.win32_hands.proactive, openjarvis.voice_desktop.tts; "
+        "assert 'edge_tts' not in sys.modules and 'sounddevice' not in sys.modules; "
+        "import openjarvis.server.hud_app; "
+        "heavy = {'litellm', 'bs4', 'pypdf', 'apscheduler', 'edge_tts', 'sqlite_vec'}; "
+        "loaded = sorted(m for m in heavy if m in sys.modules); "
+        "assert not loaded, f'Unexpected eager imports: {loaded}'; "
+        "print('COLD_OK')"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "COLD_OK" in proc.stdout
+
+    # 2. Dictation B023 loop-variable closure regression: BOTH custom terms must be replaced accurately
+    cleaned = dict_mod.heuristic_cleanup_dictation(
+        "um openjarvis works with freefall today",
+        custom_terms=[{"term": "OpenJarvis"}, {"term": "Freefall"}],
+    )
+    assert cleaned == "OpenJarvis works with Freefall today"
+
+    cleaned_rev = dict_mod.heuristic_cleanup_dictation(
+        "freefall drives openjarvis",
+        custom_terms=[{"term": "OpenJarvis"}, {"term": "Freefall"}],
+    )
+    assert cleaned_rev == "Freefall drives OpenJarvis"
+
+    # 3. Lazy import & monkeypatch compatibility (web_info, documents, proactive, tts)
+    assert (
+        web_mod._parse_soup("<p>Hello <b>JARVIS</b></p>").get_text(" ", strip=True)
+        == "Hello JARVIS"
+    )
+
+    sample_md = tmp_path / "lazy_doc.md"
+    sample_md.write_text("# Lazy Doc\nFast startup.", encoding="utf-8")
+    doc_out = docs_mod.extract_document_text(sample_md)
+    assert doc_out["ok"] is True and "Fast startup." in doc_out["content"]
+
+    (tmp_path / "s1").mkdir(exist_ok=True)
+    (tmp_path / "s2").mkdir(exist_ok=True)
+    store1 = UnifiedDesktopStore(
+        db_path=tmp_path / "s1" / "tel1.db",
+        profile_path=tmp_path / "s1" / "P1.md",
+    )
+    store2 = UnifiedDesktopStore(
+        db_path=tmp_path / "s2" / "tel2.db",
+        profile_path=tmp_path / "s2" / "P2.md",
+    )
+    trace_store2 = TraceStore(tmp_path / "traces2.db")
+    try:
+        daemon = ProactiveDaemon(
+            config=JarvisConfig(),
+            store=store1,
+            orchestrator=None,  # type: ignore[arg-type]
+        )
+        assert daemon._scheduler is None
+        assert daemon._scheduled_tasks == set()
+
+        class _FakeCommunicate:
+            def __init__(self, text: str, voice: str, rate: str = "+0%") -> None:
+                self.text = text
+                self.voice = voice
+                self.rate = rate
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"mp3-chunk-1"}
+
+        class _FakeSD:
+            PortAudioError = OSError
+
+        monkeypatch.setattr(tts_mod.edge_tts, "Communicate", _FakeCommunicate)
+        monkeypatch.setattr(tts_mod, "sd", _FakeSD)
+        assert tts_mod._get_sd() is _FakeSD
+        tts = tts_mod.NeuralTTS(
+            JarvisConfig(tts_provider="edge", tts_voice="en-GB-RyanNeural"),
+            EventBus(),
+        )
+        mp3_bytes = asyncio.run(tts._synthesize_mp3("Test lazy edge."))
+        assert mp3_bytes == b"mp3-chunk-1"
+
+        # 4. /api/telemetry fast TTL cache + isolation across distinct store / trace_store instances
+        store1.save_note("Store One Note", "Alpha chunk one for telemetry test.")
+        store2.save_note("Store Two Note A", "Beta chunk A for telemetry isolation.")
+        store2.save_note("Store Two Note B", "Beta chunk B for telemetry isolation.")
+        store2.save_note("Store Two Note C", "Beta chunk C for telemetry isolation.")
+
+        cfg = JarvisConfig(default_browser="chrome")
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store1,
+            enable_hardware_loops=False,
+        )
+        eco_calls = 0
+        orig_eco = store1.get_ecosystem_summary
+
+        def _counting_eco() -> dict[str, Any]:
+            nonlocal eco_calls
+            eco_calls += 1
+            return orig_eco()
+
+        monkeypatch.setattr(store1, "get_ecosystem_summary", _counting_eco)
+
+        with TestClient(app) as client:
+            t1 = client.get("/api/telemetry").json()
+            t2 = client.get("/api/telemetry").json()
+            assert eco_calls == 1
+            assert t1["knowledge_chunks"] == t2["knowledge_chunks"] >= 1
+
+            # Swap to distinct store2 + trace_store2 on the same router cache: must NOT leak store1 counts
+            orig_trace_store = app.state.trace_store
+            app.state.store = store2
+            app.state.trace_store = trace_store2
+            try:
+                t_isolated = client.get("/api/telemetry").json()
+                expected_store2_chunks = store2.get_ecosystem_summary()[
+                    "knowledge_chunks"
+                ]
+                assert t_isolated["knowledge_chunks"] == expected_store2_chunks
+                assert t_isolated["traces_count"] == 0
+                assert t_isolated["knowledge_chunks"] > t1["knowledge_chunks"]
+            finally:
+                app.state.store = store1
+                app.state.trace_store = orig_trace_store
+    finally:
+        trace_store2.close()
+        store1.close()
+        store2.close()

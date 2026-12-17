@@ -9,6 +9,7 @@ import re
 import threading
 import time
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Coroutine
 
@@ -49,6 +50,9 @@ _SNIPPET_PREFIX_RE = re.compile(
     r"^(?:please\s+)?(?:insert|paste|expand|type\s+snippet)\s+(.+?)[.!?]*$",
     re.I,
 )
+_TRAILING_PUNCT_RE = re.compile(r"[.!?]+$")
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
+_MULTI_SPACE_RE = re.compile(r"\s{2,}")
 _COMMON_WORDS = {
     "the",
     "and",
@@ -120,9 +124,14 @@ def detect_app_tone(window_title: str) -> str:
     return "general"
 
 
+@lru_cache(maxsize=256)
+def _compile_term_pattern(term: str) -> re.Pattern[str]:
+    return re.compile(rf"\b{re.escape(term)}\b", re.I)
+
+
 def match_voice_snippet(spoken_text: str, snippets: list[dict[str, Any]]) -> str | None:
     """Match 'insert <trigger>' or exact '<trigger>' against saved voice snippets (<1ms, 0 tokens)."""
-    cleaned = re.sub(r"[.!?]+$", "", spoken_text.strip()).strip().lower()
+    cleaned = _TRAILING_PUNCT_RE.sub("", spoken_text.strip()).strip().lower()
     if not cleaned or not snippets:
         return None
     m = _SNIPPET_PREFIX_RE.match(spoken_text.strip())
@@ -136,8 +145,8 @@ def match_voice_snippet(spoken_text: str, snippets: list[dict[str, Any]]) -> str
 
 def extract_auto_learned_words(pasted_text: str, edited_text: str) -> list[str]:
     """VoiceOS-style post-paste diff: detect 1-2 spelling/proper-noun fixes made by the user right after paste."""
-    p_words = re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", pasted_text)
-    e_words = re.findall(r"[A-Za-z][A-Za-z0-9_-]{2,}", edited_text)
+    p_words = _WORD_TOKEN_RE.findall(pasted_text)
+    e_words = _WORD_TOKEN_RE.findall(edited_text)
     if not p_words or not e_words or abs(len(p_words) - len(e_words)) > 2:
         return []
 
@@ -194,10 +203,10 @@ def heuristic_cleanup_dictation(
     for entry in custom_terms or []:
         term = str(entry.get("term") or "").strip()
         if len(term) >= 2:
-            pat = re.compile(rf"\b{re.escape(term)}\b", re.I)
-            text = pat.sub(lambda _: term, text)
+            pat = _compile_term_pattern(term)
+            text = pat.sub(lambda _m, _t=term: _t, text)
 
-    text = re.sub(r"\s{2,}", " ", text).strip(" ,")
+    text = _MULTI_SPACE_RE.sub(" ", text).strip(" ,")
     if text and text[0].islower():
         text = text[0].upper() + text[1:]
     return text
@@ -269,7 +278,6 @@ class DictationController:
         self.on_barge_in = on_barge_in
         self.mic_release_fn = mic_release_fn
         self._recording = False
-        self._frames: list[np.ndarray] = []
         self._started_at: float = 0.0
         self._target_hwnd: int = 0
         self._target_title: str = ""
@@ -473,7 +481,6 @@ class DictationController:
             self.tracker._sample_once()
             self._target_hwnd = self.tracker.last_hwnd
             self._target_title = self.tracker.last_title
-            self._frames = []
             self._started_at = time.monotonic()
             self._recording = True
             self._loop = asyncio.get_running_loop()
@@ -505,13 +512,27 @@ class DictationController:
         target_hwnd = self._target_hwnd
         target_title = self._target_title
 
+        is_speech_silero: Callable[[np.ndarray], bool | None] | None = None
+        reset_silero_vad: Callable[[], Any] | None = None
         try:
-            try:
-                from openjarvis.voice_desktop.sherpa_runtime import reset_silero_vad
+            from openjarvis.voice_desktop.sherpa_runtime import (
+                is_speech_silero as _is_speech_silero,
+            )
+            from openjarvis.voice_desktop.sherpa_runtime import (
+                reset_silero_vad as _reset_silero_vad,
+            )
 
-                reset_silero_vad()
-            except Exception:
-                pass
+            is_speech_silero = _is_speech_silero
+            reset_silero_vad = _reset_silero_vad
+        except Exception:
+            pass
+
+        try:
+            if reset_silero_vad is not None:
+                try:
+                    reset_silero_vad()
+                except Exception:
+                    pass
             if self.mic_release_fn is not None:
                 self.mic_release_fn(0.4)
             with sd.InputStream(
@@ -535,16 +556,14 @@ class DictationController:
                             ),
                             self._loop,
                         )
-                    try:
-                        from openjarvis.voice_desktop.sherpa_runtime import (
-                            is_speech_silero,
-                        )
-
-                        silero_speech = is_speech_silero(
-                            chunk.astype(np.float32) / 32768.0
-                        )
-                    except Exception:
-                        silero_speech = None
+                    silero_speech: bool | None = None
+                    if is_speech_silero is not None:
+                        try:
+                            silero_speech = is_speech_silero(
+                                chunk.astype(np.float32) / 32768.0
+                            )
+                        except Exception:
+                            silero_speech = None
                     thresh = adaptive_speech_threshold(noise_floor)
                     if silero_speech is True:
                         is_voiced = rms >= max(14.0, noise_floor * 1.15)
@@ -566,12 +585,11 @@ class DictationController:
         except Exception as exc:
             logger.warning("Dictation mic stream error: %s", exc)
         finally:
-            try:
-                from openjarvis.voice_desktop.sherpa_runtime import reset_silero_vad
-
-                reset_silero_vad()
-            except Exception:
-                pass
+            if reset_silero_vad is not None:
+                try:
+                    reset_silero_vad()
+                except Exception:
+                    pass
             self._recording = False
             dur = max(0.2, time.monotonic() - self._started_at)
             if self._loop and not self._loop.is_closed():

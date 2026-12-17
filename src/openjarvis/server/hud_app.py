@@ -112,6 +112,7 @@ from openjarvis.win32_hands.workspace_recall import (
 from openjarvis.win32_hands.youtube_intel import register_youtube_intel_tools
 
 logger = logging.getLogger("jarvis.hud_app")
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 _DESKTOP_CORS_ORIGINS = [
     "file://",
@@ -171,7 +172,9 @@ def create_jarvis_app(
 
     owns_store = custom_store is None
     store: MemoryStore = (
-        custom_store if custom_store is not None else UnifiedDesktopStore()
+        custom_store
+        if custom_store is not None
+        else UnifiedDesktopStore(run_backfill=False)
     )
     registry = ToolRegistry()
     brave = BraveController(desktop_config)
@@ -404,8 +407,6 @@ def create_jarvis_app(
                 pass
 
     # Build the OpenJarvis API server and mount HUD v8 + OpenJarvis ecosystem routes cleanly
-    import os
-
     api_key = os.environ.get("OPENJARVIS_API_KEY", "").strip()
     app = create_app(
         engine=oj_engine,
@@ -456,9 +457,20 @@ def create_jarvis_app(
     app.include_router(create_hud_bridge_router())
 
     bridge_subs: list[tuple[EventType, Any]] = []
+    backfill_task: asyncio.Task[Any] | None = None
+
+    def _spawn_bg_task(coro: Any) -> asyncio.Task[Any]:
+        bg_tasks = getattr(app.state, "_bg_tasks", None)
+        if bg_tasks is None:
+            bg_tasks = set()
+            app.state._bg_tasks = bg_tasks
+        task = asyncio.create_task(coro)
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
+        return task
 
     async def _startup_desktop_runtime() -> None:
-        nonlocal trace_store
+        nonlocal trace_store, backfill_task
         if trace_store is None:
             try:
                 trace_store = TraceStore(db_path=trace_db_path)
@@ -499,14 +511,12 @@ def create_jarvis_app(
                 core_bus.subscribe(ev_type, _forward_core_event)
                 bridge_subs.append((ev_type, _forward_core_event))
 
+        if owns_store and isinstance(store, UnifiedDesktopStore):
+            backfill_task = asyncio.create_task(
+                asyncio.to_thread(store.backfill_knowledge_and_kg)
+            )
         if enable_hardware_loops and mcp_manager.configured_servers():
-            bg_tasks = getattr(app.state, "_bg_tasks", None)
-            if bg_tasks is None:
-                bg_tasks = set()
-                app.state._bg_tasks = bg_tasks
-            mcp_task = asyncio.create_task(mcp_manager.reload_servers())
-            bg_tasks.add(mcp_task)
-            mcp_task.add_done_callback(bg_tasks.discard)
+            _spawn_bg_task(mcp_manager.reload_servers())
         if enable_hardware_loops:
             ensure_per_monitor_dpi_aware()
             window_tracker.start()
@@ -518,13 +528,7 @@ def create_jarvis_app(
             voice.start(loop)
             smart_trigger.start(loop)
             if telegram_bridge.is_configured():
-                bg_tasks = getattr(app.state, "_bg_tasks", None)
-                if bg_tasks is None:
-                    bg_tasks = set()
-                    app.state._bg_tasks = bg_tasks
-                tg_task = asyncio.create_task(telegram_bridge.start())
-                bg_tasks.add(tg_task)
-                tg_task.add_done_callback(bg_tasks.discard)
+                _spawn_bg_task(telegram_bridge.start())
         logger.info(
             "Unified OpenJarvis + JARVIS v8 online on http://%s:%d (%d tools loaded)",
             desktop_config.backend_host,
@@ -602,6 +606,11 @@ def create_jarvis_app(
             scheduler_store.close()
         except Exception:
             pass
+        if backfill_task is not None:
+            try:
+                await backfill_task
+            except Exception:
+                pass
         if owns_store:
             try:
                 store.close()

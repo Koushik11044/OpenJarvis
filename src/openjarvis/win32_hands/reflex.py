@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import difflib
 import math
 import re
 import time
+from ctypes import wintypes
 from typing import Any
 from urllib.parse import quote_plus
 
-from freefall.instant import match as freefall_instant_match
+from freefall.instant import (
+    is_browser as freefall_is_browser,
+)
+from freefall.instant import (
+    match as freefall_instant_match,
+)
 
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.memory_store import MemoryStore
@@ -106,6 +113,23 @@ _SEARCH_WEB_RE = re.compile(
     r"^(?:please\s+)?search\s+(?:for\s+)?(.+?)\s+(?:on|in)\s+(google(?:\s+chrome)?|chrome|youtube|yt)[.!?]*$",
     re.I,
 )
+_OPEN_VERB_TYPO_RE = re.compile(
+    r"^(?:please\s+)?(?:ope|opn|opne|oepn)\s+([A-Za-z0-9 ._]{2,32})[.!?]*$",
+    re.I,
+)
+_OPEN_GLUED_RE = re.compile(
+    r"^(?:please\s+)?open\s*([A-Za-z0-9]{2,20})[.!?]*$",
+    re.I,
+)
+_NEW_TAB_SEARCH_RE = re.compile(r"\b(?:in\s+a\s+)?new\s+tab\b", re.I)
+_NEW_TAB_STRIP_RE = re.compile(
+    r"\s+(?:in\s+a\s+|into\s+a\s+)?new\s+tab\b",
+    re.I,
+)
+_SHOW_NUMBERS_RE = re.compile(r"^(?:please\s+)?show(?:\s+the)?\s+numbers?[.!?]*$")
+_HIDE_NUMBERS_RE = re.compile(r"^(?:please\s+)?hide(?:\s+the)?\s+numbers?[.!?]*$")
+_CLICK_NUMBER_RE = re.compile(r"^(?:please\s+)?click(?:\s+number)?\s+(\d{1,2})[.!?]*$")
+_ALNUM_WORD_RE = re.compile(r"[a-z0-9]+")
 _COMMON_SITE_MAP: dict[str, str] = {
     "youtube": "https://www.youtube.com",
     "google": "https://www.google.com",
@@ -143,26 +167,73 @@ _COMMON_APP_NAMES: tuple[str, ...] = (
 )
 
 
+_COMMON_SITE_KEYS: tuple[str, ...] = tuple(_COMMON_SITE_MAP.keys())
+_OPEN_VOCAB: tuple[str, ...] = (*_COMMON_SITE_KEYS, *_COMMON_APP_NAMES)
+_SKIP_APP_WORDS: frozenset[str] = frozenset(
+    {
+        "tab",
+        "window",
+        "file",
+        "folder",
+        "page",
+        "url",
+        "website",
+        "site",
+        "link",
+        "youtube",
+        "google",
+        "gmail",
+        "github",
+        "chatgpt",
+        "gemini",
+        "reddit",
+        "netflix",
+        "whatsapp",
+        "spotify",
+        "canva",
+        "calendar",
+        "docs",
+        "drive",
+        "notes",
+        "downloads",
+        "documents",
+        "desktop",
+        "resume",
+        "cv",
+        "report",
+        "pdf",
+        "search",
+        "play",
+        "type",
+        "write",
+    }
+)
+
+
 def _normalize_single_open_typo(text: str) -> str:
     """Fix glued/typoed single-clause open commands like 'openyoutbe' or 'ope youtube'."""
     stripped = text.strip()
-    m_verb = re.match(
-        r"^(?:please\s+)?(?:ope|opn|opne|oepn)\s+([A-Za-z0-9 ._]{2,32})[.!?]*$",
-        stripped,
-        re.I,
-    )
+    head = stripped[:16].lower()
+    if (
+        "open" not in head
+        and "ope" not in head
+        and "opn" not in head
+        and "oepn" not in head
+        and "please" not in head
+    ):
+        return stripped
+    m_verb = _OPEN_VERB_TYPO_RE.match(stripped)
     if m_verb:
         stripped = f"open {m_verb.group(1).strip()}"
-    m = re.match(r"^(?:please\s+)?open\s*([A-Za-z0-9]{2,20})[.!?]*$", stripped, re.I)
+    m = _OPEN_GLUED_RE.match(stripped)
     if not m:
         return stripped
     cand = m.group(1).lower()
     if cand == "yt":
         return "open youtube"
-    vocab = list(_COMMON_SITE_MAP.keys()) + list(_COMMON_APP_NAMES)
     if cand in _COMMON_SITE_MAP or cand in _COMMON_APP_NAMES:
         return f"open {cand}"
-    matches = difflib.get_close_matches(cand, vocab, n=1, cutoff=0.72)
+    matches = difflib.get_close_matches(cand, _OPEN_VOCAB, n=1, cutoff=0.72)
     if matches:
         return f"open {matches[0]}"
     return stripped
@@ -269,17 +340,14 @@ class LocalReflexEngine:
     async def try_execute(self, text: str) -> str | None:
         """Execute locally if `text` is an unambiguous single-step desktop command; else return None."""
         self.last_tool_name = None
-        q = _normalize_single_open_typo(text.strip())
+        raw_q = text.strip()
+        if not raw_q or len(raw_q) > 120 or "\n" in raw_q:
+            return None
+        q = _normalize_single_open_typo(raw_q)
         q_low = q.lower()
-        if (
-            not q
-            or len(q) > 120
-            or "\n" in q
-            or (
-                any(sep in q_low for sep in (" and ", " then ", ", ", ";"))
-                and not _LIST_TASKS_TIMERS_RE.match(q)
-            )
-        ):
+        if any(
+            sep in q_low for sep in (" and ", " then ", ", ", ";")
+        ) and not _LIST_TASKS_TIMERS_RE.match(q):
             return None
 
         # 1) Combined HUD chip: "List my pending to-dos and active timers."
@@ -427,10 +495,12 @@ class LocalReflexEngine:
                 return None
 
         # 11) Direct YouTube Play (single-clause only)
-        wants_new_tab = bool(re.search(r"\b(?:in\s+a\s+)?new\s+tab\b", q, re.I))
-        q_tab_clean = re.sub(
-            r"\s+(?:in\s+a\s+|into\s+a\s+)?new\s+tab\b", "", q, flags=re.I
-        ).strip()
+        if "tab" in q_low:
+            wants_new_tab = bool(_NEW_TAB_SEARCH_RE.search(q))
+            q_tab_clean = _NEW_TAB_STRIP_RE.sub("", q).strip()
+        else:
+            wants_new_tab = False
+            q_tab_clean = q
         m_yt = _YT_PLAY_RE.match(q_tab_clean)
         if m_yt and self.registry.get("smart_open_web_or_youtube"):
             song = m_yt.group(1).strip()
@@ -503,7 +573,7 @@ class LocalReflexEngine:
                     site_url = raw_site
                 elif site_url is None:
                     close = difflib.get_close_matches(
-                        raw_site, list(_COMMON_SITE_MAP.keys()), n=1, cutoff=0.78
+                        raw_site, _COMMON_SITE_KEYS, n=1, cutoff=0.78
                     )
                     if close:
                         site_url = _COMMON_SITE_MAP[close[0]]
@@ -534,10 +604,7 @@ class LocalReflexEngine:
 
         # 11.5) Zero-LLM Numbered UIA Badges ("show numbers" / "hide numbers" / "click N")
         if self.numbered_session is not None:
-            m_show_num = re.match(
-                r"^(?:please\s+)?show(?:\s+the)?\s+numbers?[.!?]*$", q_low
-            )
-            if m_show_num:
+            if _SHOW_NUMBERS_RE.match(q_low):
                 count = await self.numbered_session.show_numbers()
                 self.last_tool_name = "show_numbers"
                 if count <= 0:
@@ -545,16 +612,11 @@ class LocalReflexEngine:
                 return (
                     f"Labeled {count} controls — say 'click 1' or 'hide numbers', Sir."
                 )
-            m_hide_num = re.match(
-                r"^(?:please\s+)?hide(?:\s+the)?\s+numbers?[.!?]*$", q_low
-            )
-            if m_hide_num:
+            if _HIDE_NUMBERS_RE.match(q_low):
                 await self.numbered_session.hide_numbers()
                 self.last_tool_name = "hide_numbers"
                 return "Numbers hidden, Sir."
-            m_pick_num = re.match(
-                r"^(?:please\s+)?click(?:\s+number)?\s+(\d{1,2})[.!?]*$", q_low
-            )
+            m_pick_num = _CLICK_NUMBER_RE.match(q_low)
             if m_pick_num:
                 num = int(m_pick_num.group(1))
                 chosen = await self.numbered_session.resolve_number(num)
@@ -603,14 +665,26 @@ class LocalReflexEngine:
                 return f"Clicked #{num} ({label}), Sir."
 
         # 11.6) Freefall Zero-LLM Instant Commands (scroll/repeat + browser-gated shortcuts)
-        active_app = self._active_app_name()
+        now_mono = time.monotonic()
         inst = freefall_instant_match(
             q,
             last_scroll=self._last_scroll,
-            now=time.monotonic(),
+            now=now_mono,
             platform="windows",
-            app=active_app,
+            app=None,
         )
+        if inst is None and len(q) <= 45:
+            browser_inst = freefall_instant_match(
+                q,
+                last_scroll=self._last_scroll,
+                now=now_mono,
+                platform="windows",
+                app="chrome",
+            )
+            if browser_inst is not None and freefall_is_browser(
+                self._active_app_name()
+            ):
+                inst = browser_inst
         if inst is not None and inst.kind in ("scroll", "repeat", "press"):
             from openjarvis.win32_hands.desktop_agent import (
                 physical_wheel_at,
@@ -628,9 +702,6 @@ class LocalReflexEngine:
                     )
                 notches = max(1, min(20, round(abs(px_dy) / 120)))
                 wheel_dir = -notches if px_dy > 0 else notches
-                import ctypes
-                from ctypes import wintypes
-
                 pt = wintypes.POINT()
                 if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
                     await asyncio.to_thread(
@@ -664,51 +735,15 @@ class LocalReflexEngine:
                 )
                 if approved and out.get("ok"):
                     return f"Opened {app_name}, Sir."
-            app_words = set(re.findall(r"[a-z0-9]+", app_name.lower()))
-            skip_words = {
-                "tab",
-                "window",
-                "file",
-                "folder",
-                "page",
-                "url",
-                "website",
-                "site",
-                "link",
-                "youtube",
-                "google",
-                "gmail",
-                "github",
-                "chatgpt",
-                "gemini",
-                "reddit",
-                "netflix",
-                "whatsapp",
-                "spotify",
-                "canva",
-                "calendar",
-                "docs",
-                "drive",
-                "notes",
-                "downloads",
-                "documents",
-                "desktop",
-                "resume",
-                "cv",
-                "report",
-                "pdf",
-                "search",
-                "play",
-                "type",
-                "write",
-            }
+                return None
+            app_words = set(_ALNUM_WORD_RE.findall(app_name.lower()))
             low_app = f" {app_name.lower()} "
             if (
                 app_name
                 and "." not in app_name
                 and "http" not in app_name.lower()
                 and len(app_words) <= 3
-                and not (app_words & skip_words)
+                and not (app_words & _SKIP_APP_WORDS)
                 and not any(
                     sep in low_app
                     for sep in (

@@ -265,6 +265,32 @@ def _is_jarvis_title(title: str) -> bool:
     return "j.a.r.v.i.s" in low or low == "jarvis"
 
 
+def _safe_notify_listener(cb: Any, title: str) -> None:
+    try:
+        cb(title)
+    except Exception:
+        pass
+
+
+_ENUM_WINDOWS_CB_TYPE = ctypes.WINFUNCTYPE(
+    ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p
+)
+_WINDOW_AT_POINT_CONFIGURED = False
+_ALWAYS_BLOCKED_VAULTS: frozenset[str] = frozenset(
+    {
+        "1Password",
+        "Bitwarden",
+        "KeePass",
+        "KeePassXC",
+        "Dashlane",
+        "NordPass",
+        "User Account Control",
+        "Windows Security",
+        "Registry Editor",
+    }
+)
+
+
 class ExternalWindowTracker:
     """Continuously tracks the most recent non-JARVIS foreground HWND so HUD clicks never break typing focus."""
 
@@ -310,10 +336,7 @@ class ExternalWindowTracker:
                     self.last_title = title
                     if changed and self._listeners:
                         for cb in list(self._listeners):
-                            try:
-                                cb(title)
-                            except Exception:
-                                pass
+                            _safe_notify_listener(cb, title)
         except Exception:
             pass
 
@@ -333,12 +356,13 @@ def _find_window_by_query(query: str) -> tuple[int, str]:
     matched: list[tuple[int, str]] = []
     user32 = ctypes.windll.user32
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    @_ENUM_WINDOWS_CB_TYPE
     def _enum_cb(hwnd: int, _lparam: int) -> bool:
         if user32.IsWindowVisible(hwnd):
             title = _get_hwnd_title(hwnd)
             if title and not _is_jarvis_title(title) and needle in title.lower():
                 matched.append((int(hwnd), title))
+                return False
         return True
 
     user32.EnumWindows(_enum_cb, 0)
@@ -460,6 +484,9 @@ def parse_key_combo(combo: str) -> list[int]:
 
 def unicode_strokes(ch: str) -> list[tuple[int, bool]]:
     """Return `(utf16_unit, is_keyup)` pairs for KEYEVENTF_UNICODE (handles astral/emoji surrogate pairs)."""
+    code = ord(ch)
+    if code < 0x10000:
+        return [(code, False), (code, True)]
     raw = ch.encode("utf-16-le")
     units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
     return [(u, False) for u in units] + [(u, True) for u in units]
@@ -475,15 +502,15 @@ def _release_held_modifiers_for_clean_chord(*, include_ctrl: bool = False) -> No
     vks: tuple[int, ...] = (0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5)
     if include_ctrl:
         vks = (*vks, 0x11, 0xA2, 0xA3)
-    for mod_vk in vks:
-        try:
+    try:
+        for mod_vk in vks:
             if user32.GetAsyncKeyState(mod_vk) & 0x8000:
                 ext = _KEYEVENTF_EXTENDEDKEY if _is_extended_vk(mod_vk) else 0
                 to_release.append(
                     _make_key_input(vk=mod_vk, flags=ext | _KEYEVENTF_KEYUP)
                 )
-        except Exception:
-            pass
+    except Exception:
+        pass
     if to_release:
         _send_inputs(to_release)
 
@@ -684,11 +711,14 @@ def get_last_input_idle_ms() -> int:
 
 def window_at_point_hwnd(x: float, y: float) -> int:
     """Return the root top-level HWND directly beneath screen pixel `(x, y)`."""
+    global _WINDOW_AT_POINT_CONFIGURED
     user32 = ctypes.windll.user32
-    user32.WindowFromPoint.argtypes = [wintypes.POINT]
-    user32.WindowFromPoint.restype = wintypes.HWND
-    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
-    user32.GetAncestor.restype = wintypes.HWND
+    if not _WINDOW_AT_POINT_CONFIGURED:
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+        _WINDOW_AT_POINT_CONFIGURED = True
     pt = wintypes.POINT(int(round(x)), int(round(y)))
     child = user32.WindowFromPoint(pt)
     if not child:
@@ -750,21 +780,7 @@ def focus_and_paste_text(
         }
 
     blocked = check_hands_off_hwnd(hwnd) or check_hands_off_title(title)
-    if blocked and (
-        enforce_hands_off
-        or blocked
-        in {
-            "1Password",
-            "Bitwarden",
-            "KeePass",
-            "KeePassXC",
-            "Dashlane",
-            "NordPass",
-            "User Account Control",
-            "Windows Security",
-            "Registry Editor",
-        }
-    ):
+    if blocked and (enforce_hands_off or blocked in _ALWAYS_BLOCKED_VAULTS):
         return {
             "ok": False,
             "hands_off_blocked": True,
@@ -816,13 +832,23 @@ def switch_chrome_tab_via_shortcut(
     if not hwnd or not force_focus_hwnd(hwnd):
         return {"ok": False, "error": "Google Chrome is not currently open."}
 
-    send_key_chord("ctrl+shift+a")
-    time.sleep(0.22)
-    pyperclip.copy(tab_query)
-    time.sleep(0.03)
-    send_key_chord("ctrl+v")
-    time.sleep(0.18)
-    send_key_chord("enter")
+    with _CLIPBOARD_LOCK:
+        try:
+            prev_clip = pyperclip.paste()
+        except Exception:
+            prev_clip = ""
+        send_key_chord("ctrl+shift+a")
+        time.sleep(0.22)
+        pyperclip.copy(tab_query)
+        time.sleep(0.03)
+        send_key_chord("ctrl+v")
+        time.sleep(0.18)
+        send_key_chord("enter")
+        if prev_clip and prev_clip != tab_query:
+            try:
+                pyperclip.copy(prev_clip)
+            except Exception:
+                pass
     return {
         "ok": True,
         "switched_via": "chrome_tab_search_shortcut",

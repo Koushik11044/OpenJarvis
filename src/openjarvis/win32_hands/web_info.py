@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
-from bs4 import BeautifulSoup
 
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
@@ -60,10 +59,16 @@ def _unwrap_search_url(raw_url: str) -> str:
     return url
 
 
+def _parse_soup(raw_html: str) -> Any:
+    from bs4 import BeautifulSoup
+
+    return BeautifulSoup(raw_html, "html.parser")
+
+
 def _clean_snippet(raw_text: str) -> str:
     txt = html.unescape(raw_text or "")
     if "<" in txt and ">" in txt:
-        txt = BeautifulSoup(txt, "html.parser").get_text(" ", strip=True)
+        txt = _parse_soup(txt).get_text(" ", strip=True)
     return re.sub(r"\s+", " ", txt).strip()[:400]
 
 
@@ -186,7 +191,7 @@ def _search_ddg_sync(query: str, limit: int = 5) -> list[dict[str, str]]:
             follow_redirects=True,
         )
         if r.status_code == 200:
-            soup = BeautifulSoup(r.text, "html.parser")
+            soup = _parse_soup(r.text)
             for block in soup.select(".result")[:capped]:
                 a_tag = block.select_one(".result__a")
                 snip = block.select_one(".result__snippet")
@@ -227,7 +232,7 @@ def _extract_readable_html(html_text: str, max_chars: int = 8000) -> str:
                 return re.sub(r"\s+", " ", extracted).strip()[:max_chars]
         except Exception:
             pass
-    soup = BeautifulSoup(raw_html, "html.parser")
+    soup = _parse_soup(raw_html)
     for tag in soup(
         ["script", "style", "noscript", "nav", "footer", "header", "aside"]
     ):
@@ -349,7 +354,7 @@ def register_web_tools(registry: ToolRegistry) -> None:
             resp = await client.get(target_url)
             resp.raise_for_status()
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = _parse_soup(resp.text)
         title = soup.title.get_text(strip=True) if soup.title else target_url
         text = _extract_readable_html(resp.text, max_chars=8000)
         return {"url": target_url, "title": title, "content": text}

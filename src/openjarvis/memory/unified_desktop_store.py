@@ -43,6 +43,7 @@ class UnifiedDesktopStore(MemoryStore):
         knowledge_db_path: Path | None = None,
         approvals_db_path: Path | None = None,
         sync_db_path: Path | None = None,
+        run_backfill: bool = True,
     ) -> None:
         super().__init__(db_path=db_path, profile_path=profile_path)
         from openjarvis.connectors.pipeline import IngestionPipeline
@@ -81,9 +82,20 @@ class UnifiedDesktopStore(MemoryStore):
         )
         self._embedder: Any | None = None
         self._embedder_checked = False
-        self._vec_enabled = False
+        self._vec_enabled_val: bool | None = None
         self._init_vector_tables()
-        self.backfill_knowledge_and_kg()
+        if run_backfill:
+            self.backfill_knowledge_and_kg()
+
+    @property
+    def _vec_enabled(self) -> bool:
+        if self._vec_enabled_val is None:
+            self._load_vec_extension()
+        return bool(self._vec_enabled_val)
+
+    @_vec_enabled.setter
+    def _vec_enabled(self, value: bool) -> None:
+        self._vec_enabled_val = bool(value)
 
     def _init_vector_tables(self) -> None:
         try:
@@ -96,17 +108,24 @@ class UnifiedDesktopStore(MemoryStore):
                     )
                     """
                 )
+        except Exception as exc:
+            logger.debug("kb_chunk_vectors table init skipped: %s", exc)
+            self._vec_enabled_val = False
+
+    def _load_vec_extension(self) -> None:
+        try:
             import sqlite_vec
 
-            self._conn.enable_load_extension(True)
-            try:
-                sqlite_vec.load(self._conn)
-                self._vec_enabled = True
-            finally:
-                self._conn.enable_load_extension(False)
+            with self._lock:
+                self._conn.enable_load_extension(True)
+                try:
+                    sqlite_vec.load(self._conn)
+                    self._vec_enabled_val = True
+                finally:
+                    self._conn.enable_load_extension(False)
         except Exception as exc:
             logger.debug("sqlite-vec extension init skipped: %s", exc)
-            self._vec_enabled = False
+            self._vec_enabled_val = False
 
     def _get_embedder(self) -> Any | None:
         if self._embedder is not None:
@@ -165,7 +184,7 @@ class UnifiedDesktopStore(MemoryStore):
         if len(vecs) != len(rows):
             return
         with self._lock, self._conn:
-            for row, vec in zip(rows, vecs):
+            for row, vec in zip(rows, vecs, strict=True):
                 self._conn.execute(
                     "INSERT OR REPLACE INTO kb_chunk_vectors (chunk_id, embedding) VALUES (?, ?)",
                     (int(row["id"]), self._serialize_vec(vec)),
@@ -174,6 +193,13 @@ class UnifiedDesktopStore(MemoryStore):
     def search_kb_chunks(self, query: str, limit: int = 5) -> list[dict[str, Any]]:
         cap = max(1, min(15, int(limit)))
         fts_hits = super().search_kb_chunks(query, limit=max(cap * 3, 10))
+        with self._lock:
+            has_vecs = (
+                self._conn.execute("SELECT 1 FROM kb_chunk_vectors LIMIT 1").fetchone()
+                is not None
+            )
+        if not has_vecs:
+            return fts_hits[:cap]
         q_vecs = self._encode_texts([query])
         if not q_vecs:
             return fts_hits[:cap]

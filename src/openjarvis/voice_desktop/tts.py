@@ -12,17 +12,46 @@ import threading
 import time
 import wave
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import edge_tts
 import miniaudio
 import numpy as np
-import sounddevice as sd
 
 from openjarvis.win32_hands.bus import EventBus
 from openjarvis.win32_hands.config import JarvisConfig
 
+if TYPE_CHECKING:
+    import sounddevice as sd
+
 logger = logging.getLogger("jarvis.tts")
+
+
+def _get_edge_tts() -> Any:
+    mod = globals().get("edge_tts")
+    if mod is None:
+        import edge_tts as _edge_tts
+
+        globals()["edge_tts"] = _edge_tts
+        return _edge_tts
+    return mod
+
+
+def _get_sd() -> Any:
+    mod = globals().get("sd")
+    if mod is None:
+        import sounddevice as _sd
+
+        globals()["sd"] = _sd
+        return _sd
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "edge_tts":
+        return _get_edge_tts()
+    if name == "sd":
+        return _get_sd()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def clean_for_speech(text: str) -> str:
@@ -546,6 +575,8 @@ class NeuralTTS:
         loop: asyncio.AbstractEventLoop,
     ) -> None:
         """Keep one OutputStream open per sample rate across all chunks (0ms hardware gaps)."""
+        sd_mod = _get_sd()
+        port_audio_err = getattr(sd_mod, "PortAudioError", OSError)
         active_stream: sd.OutputStream | None = None
         active_sr = 0
         try:
@@ -575,19 +606,19 @@ class NeuralTTS:
                                 active_stream.close()
                             except Exception:
                                 pass
-                        active_stream = sd.OutputStream(
+                        active_stream = sd_mod.OutputStream(
                             samplerate=sr, channels=1, dtype="int16"
                         )
                         active_stream.start()
                         active_sr = sr
                     try:
                         self._write_pcm_frames(samples, sr, active_stream, loop)
-                    except sd.PortAudioError:
+                    except port_audio_err:
                         try:
                             active_stream.close()
                         except Exception:
                             pass
-                        active_stream = sd.OutputStream(
+                        active_stream = sd_mod.OutputStream(
                             samplerate=sr, channels=1, dtype="int16"
                         )
                         active_stream.start()
@@ -663,17 +694,25 @@ class NeuralTTS:
                 except RuntimeError:
                     pass
 
+    def _play_pcm_blocking(
+        self, samples: np.ndarray, sr: int, loop: asyncio.AbstractEventLoop
+    ) -> None:
+        if samples.size == 0 or sr <= 0:
+            return
+        sd_mod = _get_sd()
+        try:
+            with sd_mod.OutputStream(
+                samplerate=sr, channels=1, dtype="int16"
+            ) as stream:
+                self._write_pcm_frames(samples, sr, stream, loop)
+        except Exception as exc:
+            logger.warning("Audio output device unavailable: %s", exc)
+
     def _play_wav_blocking(
         self, wav_bytes: bytes, loop: asyncio.AbstractEventLoop
     ) -> None:
         samples, sr = self._decode_wav_bytes(wav_bytes)
-        if samples.size == 0 or sr <= 0:
-            return
-        try:
-            with sd.OutputStream(samplerate=sr, channels=1, dtype="int16") as stream:
-                self._write_pcm_frames(samples, sr, stream, loop)
-        except Exception as exc:
-            logger.warning("Audio output device unavailable: %s", exc)
+        self._play_pcm_blocking(samples, sr, loop)
 
     def _speak_windows_offline_blocking(
         self, text: str, loop: asyncio.AbstractEventLoop
@@ -730,7 +769,7 @@ class NeuralTTS:
     async def _synthesize_mp3(self, text: str) -> bytes:
         raw_voice = (self.config.tts_voice or "").strip()
         edge_voice = raw_voice if "neural" in raw_voice.lower() else "en-GB-RyanNeural"
-        comm = edge_tts.Communicate(
+        comm = _get_edge_tts().Communicate(
             text=text,
             voice=edge_voice,
             rate=self.config.tts_rate,
@@ -747,10 +786,4 @@ class NeuralTTS:
         self, mp3_bytes: bytes, loop: asyncio.AbstractEventLoop
     ) -> None:
         samples, sr = self._decode_mp3_bytes(mp3_bytes)
-        if samples.size == 0:
-            return
-        try:
-            with sd.OutputStream(samplerate=sr, channels=1, dtype="int16") as stream:
-                self._write_pcm_frames(samples, sr, stream, loop)
-        except Exception as exc:
-            logger.warning("Audio output device unavailable: %s", exc)
+        self._play_pcm_blocking(samples, sr, loop)

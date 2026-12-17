@@ -118,6 +118,8 @@ class MemoryStore:
         self.profile_path = profile_path or (DATA_DIR / "USER_PROFILE.md")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
+        self._profile_cache: tuple[int, int, str] | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -414,12 +416,19 @@ class MemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT session_id,
+                SELECT m.session_id,
                        COUNT(*) AS message_count,
-                       MAX(created_at) AS last_message_at,
-                       MAX(id) AS last_id
-                FROM messages
-                GROUP BY session_id
+                       MAX(m.created_at) AS last_message_at,
+                       MAX(m.id) AS last_id,
+                       (
+                           SELECT substr(u.content, 1, 48)
+                           FROM messages u
+                           WHERE u.session_id = m.session_id AND u.role = 'user'
+                           ORDER BY u.id ASC
+                           LIMIT 1
+                       ) AS preview
+                FROM messages m
+                GROUP BY m.session_id
                 ORDER BY last_id DESC
                 LIMIT ?
                 """,
@@ -430,20 +439,13 @@ class MemoryStore:
             for r in rows:
                 sid = str(r["session_id"] or "default")
                 seen.add(sid)
-                first_user = self._conn.execute(
-                    "SELECT substr(content, 1, 48) AS preview FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id ASC LIMIT 1",
-                    (sid,),
-                ).fetchone()
+                preview = r["preview"]
                 out.append(
                     {
                         "session_id": sid,
                         "message_count": int(r["message_count"] or 0),
                         "last_message_at": str(r["last_message_at"] or ""),
-                        "preview": (
-                            str(first_user["preview"])
-                            if first_user and first_user["preview"]
-                            else sid
-                        ),
+                        "preview": str(preview) if preview else sid,
                     }
                 )
         if "default" not in seen:
@@ -470,11 +472,34 @@ class MemoryStore:
 
     # --- Long-Term Memories & Profile ---
     def read_profile(self) -> str:
-        self._ensure_profile()
-        return self.profile_path.read_text(encoding="utf-8")
+        with self._lock:
+            try:
+                st = self.profile_path.stat()
+                key = (st.st_mtime_ns, st.st_size)
+                cached = self._profile_cache
+                if cached is not None and cached[0] == key[0] and cached[1] == key[1]:
+                    return cached[2]
+                text = self.profile_path.read_text(encoding="utf-8")
+                self._profile_cache = (key[0], key[1], text)
+                return text
+            except FileNotFoundError:
+                self.profile_path.write_text(DEFAULT_PROFILE_TEMPLATE, encoding="utf-8")
+                st = self.profile_path.stat()
+                self._profile_cache = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    DEFAULT_PROFILE_TEMPLATE,
+                )
+                return DEFAULT_PROFILE_TEMPLATE
 
     def write_profile(self, markdown: str) -> None:
-        self.profile_path.write_text(markdown, encoding="utf-8")
+        with self._lock:
+            self.profile_path.write_text(markdown, encoding="utf-8")
+            try:
+                st = self.profile_path.stat()
+                self._profile_cache = (st.st_mtime_ns, st.st_size, markdown)
+            except OSError:
+                self._profile_cache = None
 
     def save_memory(
         self,
@@ -487,28 +512,27 @@ class MemoryStore:
         if not cleaned:
             return -1
         now = self._now()
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO memories (category, content, source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(content) DO UPDATE SET
-                    category=excluded.category,
-                    updated_at=excluded.updated_at
-                """,
-                (category, cleaned, source, now, now),
-            )
-            row = self._conn.execute(
-                "SELECT id FROM memories WHERE content = ?", (cleaned,)
-            ).fetchone()
-            mem_id = int(row["id"]) if row else -1
+        with self._lock:
+            with self._conn:
+                row = self._conn.execute(
+                    """
+                    INSERT INTO memories (category, content, source, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(content) DO UPDATE SET
+                        category=excluded.category,
+                        updated_at=excluded.updated_at
+                    RETURNING id
+                    """,
+                    (category, cleaned, source, now, now),
+                ).fetchone()
+                mem_id = int(row["id"]) if row else -1
 
-        if sync_profile:
-            profile_text = self.read_profile()
-            bullet = f"- [{category}] {cleaned}"
-            if cleaned not in profile_text:
-                updated = profile_text.rstrip() + f"\n{bullet}\n"
-                self.write_profile(updated)
+            if sync_profile:
+                profile_text = self.read_profile()
+                bullet = f"- [{category}] {cleaned}"
+                if cleaned not in profile_text:
+                    updated = profile_text.rstrip() + f"\n{bullet}\n"
+                    self.write_profile(updated)
         return mem_id
 
     def search_memories(self, query: str, limit: int = 6) -> list[dict[str, Any]]:
@@ -727,7 +751,7 @@ class MemoryStore:
         now = self._now()
         payload = json.dumps(steps, ensure_ascii=False)
         with self._lock, self._conn:
-            self._conn.execute(
+            row = self._conn.execute(
                 """
                 INSERT INTO routines (name, description, steps_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?)
@@ -735,11 +759,9 @@ class MemoryStore:
                     description=excluded.description,
                     steps_json=excluded.steps_json,
                     updated_at=excluded.updated_at
+                RETURNING id
                 """,
                 (cleaned, description.strip(), payload, now, now),
-            )
-            row = self._conn.execute(
-                "SELECT id FROM routines WHERE name = ? COLLATE NOCASE", (cleaned,)
             ).fetchone()
             return int(row["id"]) if row else -1
 
@@ -778,14 +800,15 @@ class MemoryStore:
     def add_clipboard_entry(self, content: str, kind: str = "text") -> int:
         now = self._now()
         with self._lock, self._conn:
-            self._conn.execute(
+            row = self._conn.execute(
                 """
                 INSERT INTO clipboard_vault (content, kind, updated_at)
                 VALUES (?, ?, ?)
                 ON CONFLICT(content) DO UPDATE SET updated_at=excluded.updated_at
+                RETURNING id
                 """,
                 (content, kind, now),
-            )
+            ).fetchone()
             self._conn.execute(
                 """
                 DELETE FROM clipboard_vault WHERE id NOT IN (
@@ -793,9 +816,6 @@ class MemoryStore:
                 )
                 """
             )
-            row = self._conn.execute(
-                "SELECT id FROM clipboard_vault WHERE content = ?", (content,)
-            ).fetchone()
             return int(row["id"]) if row else -1
 
     def search_clipboard_entries(
@@ -990,20 +1010,22 @@ class MemoryStore:
     ) -> int:
         """Replace indexed `(page_or_ts, content)` chunks for a file/transcript."""
         now = self._now()
+        rows_to_insert = [
+            (source_path, title, page_or_ts, text, now)
+            for page_or_ts, content in chunks
+            if len((text := content.strip())) >= 15
+        ]
         with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM kb_chunks WHERE source_path = ?", (source_path,)
             )
-            for page_or_ts, content in chunks:
-                text = content.strip()
-                if len(text) < 15:
-                    continue
-                self._conn.execute(
+            if rows_to_insert:
+                self._conn.executemany(
                     """
                     INSERT INTO kb_chunks (source_path, title, page_or_ts, content, updated_at)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (source_path, title, page_or_ts, text, now),
+                    rows_to_insert,
                 )
         return len(chunks)
 
@@ -1285,4 +1307,12 @@ class MemoryStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
+
+    def __enter__(self) -> MemoryStore:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()

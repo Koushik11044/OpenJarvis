@@ -14,6 +14,7 @@ from openjarvis.engine._stubs import StreamChunk
 from openjarvis.engine.openai_compat_engines import normalize_openai_base_url
 
 logger = logging.getLogger("jarvis.litellm")
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 _THINK_TAG_RE = re.compile(r"<think>.*?(?:</think>|$)", re.S | re.I)
 
 
@@ -105,6 +106,11 @@ def _probe_port_fast(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
+def _format_image_url(img: str) -> dict[str, Any]:
+    url = img if img.startswith("data:") else f"data:image/png;base64,{img}"
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
 def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
     """Convert OpenJarvis `Message` objects into OpenAI-compatible dicts for LiteLLM."""
     out: list[dict[str, Any]] = []
@@ -124,9 +130,7 @@ def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
 
         if raw_imgs and role == "user":
             content: Any = [{"type": "text", "text": m.text}]
-            for img in raw_imgs:
-                url = img if img.startswith("data:") else f"data:image/png;base64,{img}"
-                content.append({"type": "image_url", "image_url": {"url": url}})
+            content.extend(_format_image_url(img) for img in raw_imgs)
             out.append({"role": role, "content": content})
             continue
 
@@ -153,9 +157,7 @@ def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
                     "text": f"[Visual screenshot captured by `{m.name or 'tool'}`]",
                 }
             ]
-            for img in raw_imgs:
-                url = img if img.startswith("data:") else f"data:image/png;base64,{img}"
-                vis_content.append({"type": "image_url", "image_url": {"url": url}})
+            vis_content.extend(_format_image_url(img) for img in raw_imgs)
             out.append({"role": "user", "content": vis_content})
     return out
 
@@ -200,6 +202,7 @@ class LiteLLMRouterBridge:
         if self._router is not None and sig == self._signature:
             return self._router
 
+        os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
         import litellm
 
         litellm.telemetry = False
@@ -254,7 +257,7 @@ class LiteLLMRouterBridge:
         text_chain: list[str] = []
         vision_chain: list[str] = []
 
-        if pref == "free_llm" and (free_url or free_live):
+        def _append_free_llm() -> None:
             base = (
                 normalize_openai_base_url(free_url or "http://127.0.0.1:4000") + "/v1"
             )
@@ -271,40 +274,30 @@ class LiteLLMRouterBridge:
             )
             text_chain.append("free-llm-router")
 
+        if pref == "free_llm" and (free_url or free_live):
+            _append_free_llm()
+
         if groq_key:
-            groq_primary_params: dict[str, Any] = {
-                "model": f"groq/{groq_model}",
-                "api_key": groq_key,
-                "timeout": 25.0,
-            }
-            if "gpt-oss" in groq_model.lower():
-                groq_primary_params["reasoning_effort"] = "low"
-            model_list.append(
-                {
-                    "model_name": "groq-primary",
-                    "litellm_params": groq_primary_params,
-                }
-            )
-            text_chain.append("groq-primary")
             backup_groq = (
                 "openai/gpt-oss-20b"
                 if groq_model == "openai/gpt-oss-120b"
                 else "openai/gpt-oss-120b"
             )
-            groq_backup_params: dict[str, Any] = {
-                "model": f"groq/{backup_groq}",
-                "api_key": groq_key,
-                "timeout": 25.0,
-            }
-            if "gpt-oss" in backup_groq.lower():
-                groq_backup_params["reasoning_effort"] = "low"
-            model_list.append(
-                {
-                    "model_name": "groq-backup",
-                    "litellm_params": groq_backup_params,
+            for group_name, model_id in (
+                ("groq-primary", groq_model),
+                ("groq-backup", backup_groq),
+            ):
+                groq_params: dict[str, Any] = {
+                    "model": f"groq/{model_id}",
+                    "api_key": groq_key,
+                    "timeout": 25.0,
                 }
-            )
-            text_chain.append("groq-backup")
+                if "gpt-oss" in model_id.lower():
+                    groq_params["reasoning_effort"] = "low"
+                model_list.append(
+                    {"model_name": group_name, "litellm_params": groq_params}
+                )
+                text_chain.append(group_name)
 
         if cerebras_key:
             model_list.append(
@@ -379,21 +372,7 @@ class LiteLLMRouterBridge:
                 vision_chain.append("openrouter-tier")
 
         if pref != "free_llm" and (free_url or free_live):
-            base = (
-                normalize_openai_base_url(free_url or "http://127.0.0.1:4000") + "/v1"
-            )
-            model_list.append(
-                {
-                    "model_name": "free-llm-router",
-                    "litellm_params": {
-                        "model": "openai/auto",
-                        "api_base": base,
-                        "api_key": "free-llm",
-                        "timeout": 35.0,
-                    },
-                }
-            )
-            text_chain.append("free-llm-router")
+            _append_free_llm()
 
         if openai_key:
             model_list.append(

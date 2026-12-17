@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,67 @@ _BLOCKED_OPEN_EXTS = frozenset(
     }
 )
 _ALLOWED_WS_HOSTS = frozenset({"127.0.0.1", "localhost", "tauri.localhost"})
+_VALID_TTS_PROVIDERS = frozenset({"winrt", "edge", "sherpa", "kokoro", "hybrid"})
+_TELEMETRY_TTL_SECONDS = 12.0
+
+
+def _reload_engines_from_env(st: Any) -> None:
+    for eng in (
+        getattr(st, "oj_engine", None),
+        getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
+    ):
+        if eng is not None and hasattr(eng, "reload_from_env"):
+            eng.reload_from_env()
+
+
+def _read_telemetry_slow_stats(store: Any, trace_store: Any) -> dict[str, Any]:
+    knowledge_chunks = 0
+    pending_oj = 0
+    if hasattr(store, "get_ecosystem_summary"):
+        try:
+            eco = store.get_ecosystem_summary()
+            knowledge_chunks = int(eco.get("knowledge_chunks", 0))
+            pending_oj = len(eco.get("pending_approvals", []))
+        except Exception:
+            pass
+    traces_count = 0
+    if trace_store is not None:
+        try:
+            traces_count = int(trace_store.count())
+        except Exception:
+            pass
+    return {
+        "knowledge_chunks": knowledge_chunks,
+        "pending_approvals_count": pending_oj,
+        "traces_count": traces_count,
+        "custom_skills": count_custom_skills(),
+    }
+
+
+def _collect_doctor_io_checks() -> tuple[dict[str, bool], list[str], list[str], bool]:
+    voice_caps: dict[str, bool] = {}
+    try:
+        from openjarvis.voice_desktop.sherpa_runtime import is_sherpa_available
+
+        voice_caps = is_sherpa_available()
+    except Exception:
+        voice_caps = {}
+
+    gguf_dir = Path(r"E:\jarvis-stack\models\llm")
+    ggufs = [p.name for p in gguf_dir.glob("*.gguf")] if gguf_dir.is_dir() else []
+
+    disk_parts: list[str] = []
+    disk_ok = True
+    for drv in ("C:\\", "E:\\"):
+        if Path(drv).exists():
+            try:
+                free_gb = round(shutil.disk_usage(drv).free / (1024**3), 1)
+                if drv.startswith("C") and free_gb < 5.0:
+                    disk_ok = False
+                disk_parts.append(f"{drv[:2]} {free_gb} GB free")
+            except Exception:
+                pass
+    return voice_caps, ggufs, disk_parts, disk_ok
 
 
 def _is_allowed_ws_origin(ws: WebSocket, *, extension_only: bool = False) -> bool:
@@ -300,6 +362,10 @@ def _unpack_attachments(
 def create_hud_bridge_router() -> APIRouter:
     """Create APIRouter exposing all JARVIS v8 HUD + Chrome + OpenJarvis ecosystem endpoints."""
     router = APIRouter()
+    telemetry_cache: dict[tuple[int, int], tuple[float, dict[str, Any]]] = {}
+
+    def _invalidate_telemetry_cache() -> None:
+        telemetry_cache.clear()
 
     @router.get("/api/health")
     async def health(request: Request) -> dict[str, Any]:
@@ -327,21 +393,19 @@ def create_hud_bridge_router() -> APIRouter:
         except Exception:
             batt = None
 
-        knowledge_chunks = 0
-        pending_oj = 0
-        if hasattr(st.store, "get_ecosystem_summary"):
-            try:
-                eco = st.store.get_ecosystem_summary()
-                knowledge_chunks = int(eco.get("knowledge_chunks", 0))
-                pending_oj = len(eco.get("pending_approvals", []))
-            except Exception:
-                pass
-        traces_count = 0
-        if getattr(st, "trace_store", None) is not None:
-            try:
-                traces_count = int(st.trace_store.count())
-            except Exception:
-                pass
+        trace_store = getattr(st, "trace_store", None)
+        cache_key = (id(st.store), id(trace_store))
+        now = time.monotonic()
+        cached = telemetry_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _TELEMETRY_TTL_SECONDS:
+            slow_stats = cached[1]
+        else:
+            slow_stats = await asyncio.to_thread(
+                _read_telemetry_slow_stats, st.store, trace_store
+            )
+            if len(telemetry_cache) >= 16:
+                telemetry_cache.clear()
+            telemetry_cache[cache_key] = (time.monotonic(), slow_stats)
 
         should_probe_ollama = (
             probe_ollama
@@ -366,7 +430,7 @@ def create_hud_bridge_router() -> APIRouter:
             "local_model": cfg.local_llm_model,
             "openrouter_model": cfg.openrouter_model,
             "tool_count": len(st.registry.all_tools()),
-            "custom_skills": count_custom_skills(),
+            "custom_skills": slow_stats["custom_skills"],
             "active_watches": len(st.watch_manager.list_watches()),
             "target_window": st.window_tracker.last_title[:42],
             "keep_awake_enabled": cfg.runtime.keep_awake_enabled,
@@ -379,15 +443,16 @@ def create_hud_bridge_router() -> APIRouter:
             "openjarvis_rust": RUST_AVAILABLE,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
             "tts_provider": cfg.tts_provider,
-            "knowledge_chunks": knowledge_chunks,
-            "traces_count": traces_count,
-            "pending_approvals_count": pending_oj,
+            "knowledge_chunks": slow_stats["knowledge_chunks"],
+            "traces_count": slow_stats["traces_count"],
+            "pending_approvals_count": slow_stats["pending_approvals_count"],
         }
 
     @router.get("/api/state")
     async def get_state(request: Request) -> dict[str, Any]:
         st = request.app.state
         cfg = st.desktop_config
+        active_timers = await asyncio.to_thread(st.store.get_active_timers)
         return {
             "state": st.bus.state,
             "detail": st.bus.detail,
@@ -412,7 +477,7 @@ def create_hud_bridge_router() -> APIRouter:
             "has_llm_key": st.orchestrator.llm.active_provider_name() != "unconfigured",
             "tool_count": len(st.registry.all_tools()),
             "pending_approvals": st.orchestrator.gate.pending_list(),
-            "active_timers": st.store.get_active_timers(),
+            "active_timers": active_timers,
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
             "tts_provider": cfg.tts_provider,
             "openjarvis_rust": RUST_AVAILABLE,
@@ -422,9 +487,11 @@ def create_hud_bridge_router() -> APIRouter:
     async def list_recent_messages(
         request: Request, limit: int = 30, session_id: str = "default"
     ) -> dict[str, Any]:
-        msgs = request.app.state.store.get_recent_messages(
+        sid = (session_id or "default").strip() or "default"
+        msgs = await asyncio.to_thread(
+            request.app.state.store.get_recent_messages,
             limit=max(1, min(100, int(limit))),
-            session_id=(session_id or "default").strip() or "default",
+            session_id=sid,
         )
         return {"messages": msgs, "session_id": session_id or "default"}
 
@@ -519,10 +586,12 @@ def create_hud_bridge_router() -> APIRouter:
     @router.get("/api/voice/sessions")
     async def get_voice_sessions_and_insights(request: Request) -> dict[str, Any]:
         store = request.app.state.store
-        return {
-            "sessions": store.list_voice_sessions(15),
-            "insights": store.get_voice_insights(),
-        }
+
+        def _load_voice() -> tuple[Any, Any]:
+            return store.list_voice_sessions(15), store.get_voice_insights()
+
+        sessions, insights = await asyncio.to_thread(_load_voice)
+        return {"sessions": sessions, "insights": insights}
 
     @router.post("/api/voice/retranscribe")
     async def retranscribe_voice_session(
@@ -666,11 +735,9 @@ def create_hud_bridge_router() -> APIRouter:
             cfg.runtime.obsidian_vault_path = patch.obsidian_vault_path.strip()
         if patch.agent_mode is not None and hasattr(st.orchestrator, "set_agent_mode"):
             st.orchestrator.set_agent_mode(patch.agent_mode)
-        if patch.tts_provider is not None and patch.tts_provider.lower() in (
-            "winrt",
-            "edge",
-            "sherpa",
-            "kokoro",
+        if (
+            patch.tts_provider is not None
+            and patch.tts_provider.lower() in _VALID_TTS_PROVIDERS
         ):
             cfg.tts_provider = patch.tts_provider.lower()
         llm_changed = False
@@ -749,12 +816,7 @@ def create_hud_bridge_router() -> APIRouter:
         cfg.runtime.offline_mode = saved_offline
 
         if llm_changed:
-            for eng in (
-                getattr(st, "oj_engine", None),
-                getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
-            ):
-                if eng is not None and hasattr(eng, "reload_from_env"):
-                    eng.reload_from_env()
+            _reload_engines_from_env(st)
 
         await st.bus.set_status(
             st.bus.state,
@@ -1035,12 +1097,7 @@ def create_hud_bridge_router() -> APIRouter:
                 st.orchestrator.set_agent_mode(str(payload.updates["AGENT_MODE"]))
             cfg.save_env_updates(payload.updates)
             cfg.runtime.offline_mode = cfg.llm_provider in ("ollama", "local")
-            for eng in (
-                getattr(st, "oj_engine", None),
-                getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
-            ):
-                if eng is not None and hasattr(eng, "reload_from_env"):
-                    eng.reload_from_env()
+            _reload_engines_from_env(st)
 
         if payload.windows_startup_enabled is not None:
             cfg.set_windows_startup(payload.windows_startup_enabled)
@@ -1110,15 +1167,19 @@ def create_hud_bridge_router() -> APIRouter:
     async def clear_history(
         request: Request, session_id: str | None = None
     ) -> dict[str, Any]:
-        deleted = request.app.state.store.clear_messages(session_id=session_id)
+        deleted = await asyncio.to_thread(
+            request.app.state.store.clear_messages, session_id=session_id
+        )
+        _invalidate_telemetry_cache()
         return {"cleared": True, "deleted": deleted, "session_id": session_id or "all"}
 
     # -- v9 Command Center, Sessions, Audio Studio, MCP Hub & Doctor -------
 
     @router.get("/api/sessions")
     async def list_sessions_api(request: Request, limit: int = 25) -> dict[str, Any]:
-        sessions = request.app.state.store.list_sessions(
-            limit=max(1, min(50, int(limit)))
+        sessions = await asyncio.to_thread(
+            request.app.state.store.list_sessions,
+            limit=max(1, min(50, int(limit))),
         )
         return {"ok": True, "sessions": sessions}
 
@@ -1129,45 +1190,53 @@ def create_hud_bridge_router() -> APIRouter:
 
     @router.delete("/api/sessions/{session_id}")
     async def delete_session_api(session_id: str, request: Request) -> dict[str, Any]:
-        deleted = request.app.state.store.delete_session(session_id)
+        deleted = await asyncio.to_thread(
+            request.app.state.store.delete_session, session_id
+        )
         return {"ok": True, "session_id": session_id, "deleted": deleted}
 
     @router.get("/api/memory/overview")
     async def memory_overview_api(request: Request) -> dict[str, Any]:
-        st = request.app.state
-        store = st.store
-        eco = (
-            store.get_ecosystem_summary()
-            if hasattr(store, "get_ecosystem_summary")
-            else {}
-        )
-        memories = store.list_memories(limit=60)
-        notes = store.list_notes(limit=25)
-        kb_chunks = int(eco.get("kb_chunks", 0))
-        kb_vectors = int(eco.get("kb_vectors", 0))
-        if not kb_chunks and hasattr(store, "_conn"):
-            try:
-                with store._lock:
-                    row = store._conn.execute(
-                        "SELECT COUNT(*) FROM kb_chunks"
-                    ).fetchone()
-                    kb_chunks = int(row[0]) if row else 0
-            except Exception:
-                pass
-        return {
-            "ok": True,
-            "memories": memories,
-            "notes": notes,
-            "kb_chunks": kb_chunks,
-            "kb_vectors": kb_vectors,
-            "knowledge_chunks": int(eco.get("knowledge_chunks", 0)),
-            "kg_entities": int(eco.get("kg_entities", 0)),
-            "kg_relations": int(eco.get("kg_relations", 0)),
-        }
+        store = request.app.state.store
+
+        def _load_memory_overview() -> dict[str, Any]:
+            eco = (
+                store.get_ecosystem_summary()
+                if hasattr(store, "get_ecosystem_summary")
+                else {}
+            )
+            memories = store.list_memories(limit=60)
+            notes = store.list_notes(limit=25)
+            kb_chunks = int(eco.get("kb_chunks", 0))
+            kb_vectors = int(eco.get("kb_vectors", 0))
+            if not kb_chunks and hasattr(store, "_conn"):
+                try:
+                    with store._lock:
+                        row = store._conn.execute(
+                            "SELECT COUNT(*) FROM kb_chunks"
+                        ).fetchone()
+                        kb_chunks = int(row[0]) if row else 0
+                except Exception:
+                    pass
+            return {
+                "ok": True,
+                "memories": memories,
+                "notes": notes,
+                "kb_chunks": kb_chunks,
+                "kb_vectors": kb_vectors,
+                "knowledge_chunks": int(eco.get("knowledge_chunks", 0)),
+                "kg_entities": int(eco.get("kg_entities", 0)),
+                "kg_relations": int(eco.get("kg_relations", 0)),
+            }
+
+        return await asyncio.to_thread(_load_memory_overview)
 
     @router.delete("/api/memory/{memory_id}")
     async def delete_memory_api(memory_id: int, request: Request) -> dict[str, Any]:
-        ok = request.app.state.store.delete_memory(int(memory_id))
+        ok = await asyncio.to_thread(
+            request.app.state.store.delete_memory, int(memory_id)
+        )
+        _invalidate_telemetry_cache()
         return {"ok": ok, "memory_id": int(memory_id)}
 
     @router.post("/api/memory/index-folder")
@@ -1182,20 +1251,26 @@ def create_hud_bridge_router() -> APIRouter:
         if idx_tool is None:
             return {"ok": False, "error": "index_second_brain tool unavailable."}
         res = await st.orchestrator.gate.execute(idx_tool, {"directory_path": raw})
+        _invalidate_telemetry_cache()
         out = res.output if isinstance(res.output, dict) else {"result": res.to_text()}
         return {"ok": bool(out.get("ok", True)), **out}
 
     @router.get("/api/automations")
     async def list_automations_api(request: Request) -> dict[str, Any]:
         st = request.app.state
-        routines = (
-            st.store.list_routines() if hasattr(st.store, "list_routines") else []
-        )
-        jobs = (
-            st.store.list_scheduled_jobs()
-            if hasattr(st.store, "list_scheduled_jobs")
-            else []
-        )
+
+        def _load_automations() -> tuple[Any, Any]:
+            routines = (
+                st.store.list_routines() if hasattr(st.store, "list_routines") else []
+            )
+            jobs = (
+                st.store.list_scheduled_jobs()
+                if hasattr(st.store, "list_scheduled_jobs")
+                else []
+            )
+            return routines, jobs
+
+        routines, jobs = await asyncio.to_thread(_load_automations)
         watchers = (
             st.watch_manager.list_watches()
             if hasattr(st, "watch_manager")
@@ -1241,75 +1316,81 @@ def create_hud_bridge_router() -> APIRouter:
         ts = getattr(request.app.state, "trace_store", None)
         if ts is None:
             return {"ok": True, "traces": []}
-        rows = []
-        for tr in ts.list_traces(limit=max(1, min(60, int(limit)))):
-            rows.append(
-                {
-                    "trace_id": tr.trace_id,
-                    "query": tr.query,
-                    "agent": tr.agent,
-                    "model": tr.model,
-                    "engine": tr.engine,
-                    "outcome": tr.outcome,
-                    "latency_s": round(float(tr.total_latency_seconds or 0.0), 3),
-                    "started_at": tr.started_at,
-                    "steps": [
-                        {
-                            "step_type": getattr(
-                                s.step_type, "value", str(s.step_type)
-                            ),
-                            "duration_s": round(float(s.duration_seconds or 0.0), 3),
-                            "tool": (s.metadata or {}).get("tool", ""),
-                            "ok": (s.metadata or {}).get("ok", True),
-                            "input": s.input,
-                        }
-                        for s in (tr.steps or [])
-                    ],
-                }
-            )
+        bounded = max(1, min(60, int(limit)))
+        traces = await asyncio.to_thread(ts.list_traces, limit=bounded)
+        rows = [
+            {
+                "trace_id": tr.trace_id,
+                "query": tr.query,
+                "agent": tr.agent,
+                "model": tr.model,
+                "engine": tr.engine,
+                "outcome": tr.outcome,
+                "latency_s": round(float(tr.total_latency_seconds or 0.0), 3),
+                "started_at": tr.started_at,
+                "steps": [
+                    {
+                        "step_type": getattr(s.step_type, "value", str(s.step_type)),
+                        "duration_s": round(float(s.duration_seconds or 0.0), 3),
+                        "tool": (s.metadata or {}).get("tool", ""),
+                        "ok": (s.metadata or {}).get("ok", True),
+                        "input": s.input,
+                    }
+                    for s in (tr.steps or [])
+                ],
+            }
+            for tr in traces
+        ]
         return {"ok": True, "traces": rows}
 
     @router.get("/api/audio/devices")
     async def list_audio_devices_api(request: Request) -> dict[str, Any]:
         cfg = request.app.state.desktop_config
-        devices: list[dict[str, Any]] = []
-        default_idx: int | None = None
-        try:
-            import sounddevice as sd
 
+        def _query_devices() -> dict[str, Any]:
+            devices: list[dict[str, Any]] = []
+            default_idx: int | None = None
             try:
-                default_pair = sd.default.device
-                if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 1:
-                    default_idx = int(default_pair[0])
-            except Exception:
-                default_idx = None
-            for idx, dev in enumerate(sd.query_devices()):
-                max_in = int(dev.get("max_input_channels") or 0)
-                if max_in <= 0:
-                    continue
-                devices.append(
-                    {
-                        "index": idx,
-                        "name": str(dev.get("name") or f"Input #{idx}"),
-                        "channels": max_in,
-                        "default_samplerate": int(
-                            dev.get("default_samplerate") or 16000
-                        ),
-                        "is_default": idx == default_idx,
-                    }
-                )
-        except Exception as exc:
+                import sounddevice as sd
+
+                try:
+                    default_pair = sd.default.device
+                    if (
+                        isinstance(default_pair, (list, tuple))
+                        and len(default_pair) >= 1
+                    ):
+                        default_idx = int(default_pair[0])
+                except Exception:
+                    default_idx = None
+                for idx, dev in enumerate(sd.query_devices()):
+                    max_in = int(dev.get("max_input_channels") or 0)
+                    if max_in <= 0:
+                        continue
+                    devices.append(
+                        {
+                            "index": idx,
+                            "name": str(dev.get("name") or f"Input #{idx}"),
+                            "channels": max_in,
+                            "default_samplerate": int(
+                                dev.get("default_samplerate") or 16000
+                            ),
+                            "is_default": idx == default_idx,
+                        }
+                    )
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "devices": [],
+                    "mic_device_index": cfg.mic_device_index,
+                    "error": str(exc),
+                }
             return {
-                "ok": False,
-                "devices": [],
+                "ok": True,
+                "devices": devices,
                 "mic_device_index": cfg.mic_device_index,
-                "error": str(exc),
             }
-        return {
-            "ok": True,
-            "devices": devices,
-            "mic_device_index": cfg.mic_device_index,
-        }
+
+        return await asyncio.to_thread(_query_devices)
 
     @router.post("/api/tts/preview")
     async def tts_preview_api(
@@ -1317,11 +1398,9 @@ def create_hud_bridge_router() -> APIRouter:
     ) -> dict[str, Any]:
         st = request.app.state
         cfg = st.desktop_config
-        if payload.tts_provider and payload.tts_provider.lower() in (
-            "winrt",
-            "edge",
-            "sherpa",
-            "kokoro",
+        if (
+            payload.tts_provider
+            and payload.tts_provider.lower() in _VALID_TTS_PROVIDERS
         ):
             cfg.tts_provider = payload.tts_provider.lower()
         if payload.tts_voice is not None and payload.tts_voice.strip():
@@ -1396,37 +1475,42 @@ def create_hud_bridge_router() -> APIRouter:
 
     @router.get("/api/local/models")
     async def list_local_models_api() -> dict[str, Any]:
-        search_dirs: list[Path] = [Path(r"E:\jarvis-stack\models\llm")]
         active_gguf = os.environ.get("LOCAL_LLM_GGUF_PATH", "").strip()
-        if active_gguf:
-            p = Path(active_gguf).parent
-            if p not in search_dirs:
-                search_dirs.append(p)
-        models: list[dict[str, Any]] = []
-        seen_paths: set[str] = set()
-        for folder in search_dirs:
-            if not folder.is_dir():
-                continue
-            for fp in sorted(folder.glob("*.gguf")):
-                resolved = str(fp.resolve())
-                if resolved in seen_paths:
+
+        def _scan_models() -> list[dict[str, Any]]:
+            search_dirs: list[Path] = [Path(r"E:\jarvis-stack\models\llm")]
+            if active_gguf:
+                p = Path(active_gguf).parent
+                if p not in search_dirs:
+                    search_dirs.append(p)
+            models: list[dict[str, Any]] = []
+            seen_paths: set[str] = set()
+            for folder in search_dirs:
+                if not folder.is_dir():
                     continue
-                seen_paths.add(resolved)
-                size_mb = round(fp.stat().st_size / (1024 * 1024), 1)
-                tier = "fast_vram" if size_mb <= 1400 else "deep_reasoning"
-                models.append(
-                    {
-                        "name": fp.name,
-                        "stem": fp.stem,
-                        "path": resolved,
-                        "size_mb": size_mb,
-                        "tier": tier,
-                        "active": bool(
-                            active_gguf
-                            and Path(active_gguf).name.lower() == fp.name.lower()
-                        ),
-                    }
-                )
+                for fp in sorted(folder.glob("*.gguf")):
+                    resolved = str(fp.resolve())
+                    if resolved in seen_paths:
+                        continue
+                    seen_paths.add(resolved)
+                    size_mb = round(fp.stat().st_size / (1024 * 1024), 1)
+                    tier = "fast_vram" if size_mb <= 1400 else "deep_reasoning"
+                    models.append(
+                        {
+                            "name": fp.name,
+                            "stem": fp.stem,
+                            "path": resolved,
+                            "size_mb": size_mb,
+                            "tier": tier,
+                            "active": bool(
+                                active_gguf
+                                and Path(active_gguf).name.lower() == fp.name.lower()
+                            ),
+                        }
+                    )
+            return models
+
+        models = await asyncio.to_thread(_scan_models)
         return {"ok": True, "models": models, "active_path": active_gguf}
 
     @router.post("/api/local/select")
@@ -1452,12 +1536,7 @@ def create_hud_bridge_router() -> APIRouter:
                 )
             except Exception:
                 pass
-        for eng in (
-            getattr(st, "oj_engine", None),
-            getattr(getattr(st.orchestrator, "llm", None), "_engine", None),
-        ):
-            if eng is not None and hasattr(eng, "reload_from_env"):
-                eng.reload_from_env()
+        _reload_engines_from_env(st)
         return {"ok": True, "model": stem, "path": resolved}
 
     @router.get("/api/doctor")
@@ -1465,6 +1544,9 @@ def create_hud_bridge_router() -> APIRouter:
         st = request.app.state
         cfg = st.desktop_config
         checks: list[dict[str, str]] = []
+        voice_caps, ggufs, disk_parts, disk_ok = await asyncio.to_thread(
+            _collect_doctor_io_checks
+        )
 
         # 1. LLM Providers
         has_cloud = bool(
@@ -1485,13 +1567,6 @@ def create_hud_bridge_router() -> APIRouter:
         )
 
         # 2. Voice Models (Silero VAD, Moonshine STT, Kokoro TTS)
-        voice_caps: dict[str, bool] = {}
-        try:
-            from openjarvis.voice_desktop.sherpa_runtime import is_sherpa_available
-
-            voice_caps = is_sherpa_available()
-        except Exception:
-            voice_caps = {}
         checks.append(
             {
                 "id": "voice",
@@ -1508,8 +1583,6 @@ def create_hud_bridge_router() -> APIRouter:
         )
 
         # 3. Local GGUF Models
-        gguf_dir = Path(r"E:\jarvis-stack\models\llm")
-        ggufs = list(gguf_dir.glob("*.gguf")) if gguf_dir.is_dir() else []
         checks.append(
             {
                 "id": "local_llm",
@@ -1546,17 +1619,6 @@ def create_hud_bridge_router() -> APIRouter:
         )
 
         # 6. Disk Free Space
-        disk_parts: list[str] = []
-        disk_ok = True
-        for drv in ("C:\\", "E:\\"):
-            if Path(drv).exists():
-                try:
-                    free_gb = round(shutil.disk_usage(drv).free / (1024**3), 1)
-                    if drv.startswith("C") and free_gb < 5.0:
-                        disk_ok = False
-                    disk_parts.append(f"{drv[:2]} {free_gb} GB free")
-                except Exception:
-                    pass
         checks.append(
             {
                 "id": "disk",
@@ -1614,45 +1676,55 @@ def create_hud_bridge_router() -> APIRouter:
         mcp_tools = sum(1 for t in all_tools if t.description.startswith("[MCP:"))
         v8_tools = len(all_tools) - oj_tools - skill_md_tools - mcp_tools
 
-        eco = (
-            st.store.get_ecosystem_summary()
-            if hasattr(st.store, "get_ecosystem_summary")
-            else {
-                "openjarvis_rust": RUST_AVAILABLE,
-                "knowledge_chunks": 0,
-                "pending_approvals": [],
-            }
-        )
+        def _load_summary_sync() -> tuple[
+            dict[str, Any], list[dict[str, Any]], int, int
+        ]:
+            eco = (
+                st.store.get_ecosystem_summary()
+                if hasattr(st.store, "get_ecosystem_summary")
+                else {
+                    "openjarvis_rust": RUST_AVAILABLE,
+                    "knowledge_chunks": 0,
+                    "pending_approvals": [],
+                }
+            )
+            recent_traces: list[dict[str, Any]] = []
+            traces_count = 0
+            ts = getattr(st, "trace_store", None)
+            if ts is not None:
+                try:
+                    traces_count = int(ts.count())
+                    for tr in ts.list_traces(limit=8):
+                        recent_traces.append(
+                            {
+                                "trace_id": tr.trace_id,
+                                "query": tr.query[:120],
+                                "agent": tr.agent,
+                                "model": tr.model,
+                                "outcome": tr.outcome,
+                                "latency_s": round(tr.total_latency_seconds, 2),
+                                "started_at": tr.started_at,
+                            }
+                        )
+                except Exception:
+                    pass
+            return eco, recent_traces, traces_count, count_custom_skills()
 
-        recent_traces: list[dict[str, Any]] = []
-        traces_count = 0
-        ts = getattr(st, "trace_store", None)
-        if ts is not None:
-            try:
-                traces_count = int(ts.count())
-                for tr in ts.list_traces(limit=8):
-                    recent_traces.append(
-                        {
-                            "trace_id": tr.trace_id,
-                            "query": tr.query[:120],
-                            "agent": tr.agent,
-                            "model": tr.model,
-                            "outcome": tr.outcome,
-                            "latency_s": round(tr.total_latency_seconds, 2),
-                            "started_at": tr.started_at,
-                        }
-                    )
-            except Exception:
-                pass
-
-        ollama_st = (
-            await asyncio.to_thread(st.orchestrator.llm.ollama_status, force=True)
+        (
+            (eco, recent_traces, traces_count, custom_skills),
+            ollama_st,
+        ) = await asyncio.gather(
+            asyncio.to_thread(_load_summary_sync),
+            asyncio.to_thread(st.orchestrator.llm.ollama_status, force=True)
             if hasattr(st.orchestrator.llm, "ollama_status")
-            else {
-                "online": False,
-                "models": [],
-                "active_model": st.desktop_config.ollama_model,
-            }
+            else asyncio.sleep(
+                0,
+                result={
+                    "online": False,
+                    "models": [],
+                    "active_model": st.desktop_config.ollama_model,
+                },
+            ),
         )
 
         return {
@@ -1666,7 +1738,7 @@ def create_hud_bridge_router() -> APIRouter:
             "v8_tools": v8_tools,
             "openjarvis_tools": oj_tools,
             "skill_md_count": skill_md_tools,
-            "custom_skills_count": count_custom_skills(),
+            "custom_skills_count": custom_skills,
             "mcp_tools_count": mcp_tools,
             "traces_count": traces_count,
             "recent_traces": recent_traces,
@@ -1701,8 +1773,14 @@ def create_hud_bridge_router() -> APIRouter:
             if payload and payload.obsidian_vault_path is not None
             else st.desktop_config.runtime.obsidian_vault_path
         )
-        synced = await asyncio.to_thread(st.store.sync_connectors, vault or "")
-        eco = st.store.get_ecosystem_summary()
+
+        def _sync_and_summarize() -> tuple[Any, dict[str, Any]]:
+            synced = st.store.sync_connectors(vault or "")
+            eco = st.store.get_ecosystem_summary()
+            return synced, eco
+
+        synced, eco = await asyncio.to_thread(_sync_and_summarize)
+        _invalidate_telemetry_cache()
         return {
             "ok": True,
             "synced": synced,
@@ -1733,6 +1811,7 @@ def create_hud_bridge_router() -> APIRouter:
             gate_resolved = await st.orchestrator.gate.resolve(
                 payload.action_id, payload.approved
             )
+        _invalidate_telemetry_cache()
         return {
             "ok": True,
             "action_id": payload.action_id,
@@ -1744,7 +1823,7 @@ def create_hud_bridge_router() -> APIRouter:
     async def run_learning_cycle(request: Request) -> dict[str, Any]:
         st = request.app.state
         ts = getattr(st, "trace_store", None)
-        if ts is None or ts.count() == 0:
+        if ts is None or (await asyncio.to_thread(ts.count)) == 0:
             return {
                 "ok": True,
                 "status": "skipped",
@@ -1769,6 +1848,8 @@ def create_hud_bridge_router() -> APIRouter:
         ts = getattr(request.app.state, "trace_store", None)
         if ts is None:
             return {"traces": []}
+        bounded = max(1, min(50, int(limit)))
+        traces = await asyncio.to_thread(ts.list_traces, limit=bounded)
         rows = [
             {
                 "trace_id": tr.trace_id,
@@ -1781,7 +1862,7 @@ def create_hud_bridge_router() -> APIRouter:
                 "started_at": tr.started_at,
                 "metadata": tr.metadata,
             }
-            for tr in ts.list_traces(limit=max(1, min(50, int(limit))))
+            for tr in traces
         ]
         return {"traces": rows}
 
