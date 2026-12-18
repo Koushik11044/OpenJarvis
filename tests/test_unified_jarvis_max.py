@@ -4579,3 +4579,138 @@ def test_mark_xiii_token_diet_reflex_key_pool_eco_and_stark_hud(
         check=True,
     )
     assert "STARK_ORB_OK" in orb_proc.stdout
+
+
+def test_mark_xiii_local_gpu_switcher_and_503_loading_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 503 Loading-model recovery, MX330 GPU offload profiles, and HUD switcher DOM parity."""
+    import asyncio
+    import re
+
+    from openjarvis.core.types import Message, Role
+    from openjarvis.engine._stubs import StreamChunk
+    from openjarvis.engine.dual_gear import DualGearEngine
+    from openjarvis.engine.litellm_router import (
+        _is_local_loading_error,
+        _wait_local_llama_ready_async,
+        _wait_local_llama_ready_sync,
+    )
+
+    assert _is_local_loading_error(
+        RuntimeError(
+            'HTTP 503: {"error":{"message":"Loading model","type":"unavailable_error"}}'
+        )
+    )
+    assert not _is_local_loading_error(RuntimeError("Connection refused"))
+
+    health_states = iter(["loading", "ready"])
+    monkeypatch.setattr(
+        "openjarvis.engine.litellm_router._probe_local_health_once",
+        lambda _url, timeout=1.5: next(health_states, "ready"),
+    )
+    assert _wait_local_llama_ready_sync(
+        "http://127.0.0.1:8080/v1", timeout_s=2.0, poll_s=0.01
+    )
+
+    async_states = iter(["loading", "ready"])
+    monkeypatch.setattr(
+        "openjarvis.engine.litellm_router._probe_local_health_once",
+        lambda _url, timeout=1.5: next(async_states, "ready"),
+    )
+    assert asyncio.run(
+        _wait_local_llama_ready_async(
+            "http://127.0.0.1:8080/v1", timeout_s=2.0, poll_s=0.01
+        )
+    )
+
+    # DualGearEngine.generate retries local after 503 Loading model
+    monkeypatch.setenv("LLM_PROVIDER", "local")
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+    monkeypatch.setenv("LOCAL_LLM_MODEL", "Qwen3-1.7B-Q4_K_M")
+    eng = DualGearEngine()
+    calls = {"n": 0}
+
+    class _FakeLocal:
+        _host = "http://127.0.0.1:8080"
+        _api_prefix = "/v1"
+        _headers: dict[str, str] = {}
+
+        def generate(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError(
+                    'openai-compat engine returned HTTP 503: {"error":{"message":"Loading model","type":"unavailable_error","code":503}}'
+                )
+            return {
+                "content": "GPU ready, Sir.",
+                "model": "Qwen3-1.7B-Q4_K_M",
+                "usage": {"total_tokens": 12},
+            }
+
+        async def stream_full(self, *_args: Any, **_kwargs: Any):
+            calls["stream"] = calls.get("stream", 0) + 1
+            if calls["stream"] == 1:
+                raise RuntimeError('HTTP 503: {"error":{"message":"Loading model"}}')
+            yield StreamChunk(content="Stream GPU OK.", finish_reason="stop")
+
+    eng._local = _FakeLocal()
+    monkeypatch.setattr(
+        "openjarvis.engine.dual_gear._wait_local_llama_ready_sync",
+        lambda _base: True,
+    )
+
+    async def _always_ready(_base: str) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        "openjarvis.engine.dual_gear._wait_local_llama_ready_async",
+        _always_ready,
+    )
+
+    out = eng.generate([Message(role=Role.USER, content="hi")])
+    assert out["content"] == "GPU ready, Sir."
+    assert calls["n"] == 2
+
+    async def _collect_stream() -> str:
+        parts: list[str] = []
+        async for ch in eng.stream_full([Message(role=Role.USER, content="hi")]):
+            if ch.content:
+                parts.append(ch.content)
+        return "".join(parts)
+
+    assert asyncio.run(_collect_stream()) == "Stream GPU OK."
+
+    # Verify HUD Brain & MX330 GPU Switcher markup, IPC, GPU layer profiles, 0 WebGL, 0 missing IDs
+    root = Path(__file__).resolve().parents[2]
+    index_html = (root / "hud" / "index.html").read_text(encoding="utf-8")
+    renderer_js = (root / "hud" / "renderer.js").read_text(encoding="utf-8")
+    styles_css = (root / "hud" / "styles.css").read_text(encoding="utf-8")
+    main_js = (root / "hud" / "main.js").read_text(encoding="utf-8")
+    preload_js = (root / "hud" / "preload.js").read_text(encoding="utf-8")
+
+    for req_id in (
+        "brainPopover",
+        "brainGpuBadge",
+        "brainGpuStatus",
+        "btnCloseBrainPopover",
+        "btnEcoLabel",
+    ):
+        assert f'id="{req_id}"' in index_html
+    for bm in ("cloud", "dual", "local"):
+        assert f'data-brain-mode="{bm}"' in index_html
+    for qm in ("1.7b", "3b", "4b"):
+        assert f'data-qwen-size="{qm}"' in index_html
+
+    assert 'class="brain-popover hidden"' in index_html
+    assert ".brain-popover" in styles_css and ".brain-choice-btn" in styles_css
+    assert "applyBrainMode" in renderer_js and "selectQwenModelSize" in renderer_js
+    assert "jarvis:llama-status" in main_js and "computeLlamaGpuProfile" in main_js
+    assert "getLlamaStatus" in preload_js
+
+    html_ids = re.findall(r'id="([^"]+)"', index_html)
+    assert len(html_ids) == len(set(html_ids)), "Duplicate DOM id in hud/index.html"
+    js_ids = set(re.findall(r'document\.getElementById\("([^"]+)"\)', renderer_js))
+    missing = js_ids - set(html_ids)
+    assert not missing, f"Missing DOM IDs in hud/index.html: {missing}"
+    assert "webgl" not in (main_js + preload_js + renderer_js).lower()

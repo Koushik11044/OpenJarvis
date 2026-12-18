@@ -26,9 +26,12 @@ from openjarvis.engine.litellm_router import (
     TokenBudgetTracker,
     _detect_image_mime,
     _extract_usage_tokens,
+    _is_local_loading_error,
     _probe_url_cached,
     _prompt_char_count,
     _ThinkStreamFilter,
+    _wait_local_llama_ready_async,
+    _wait_local_llama_ready_sync,
 )
 from openjarvis.engine.litellm_router import (
     _strip_think as _strip_think_tags,
@@ -1025,28 +1028,38 @@ class DualGearEngine(InferenceEngine):
                     )
                     local_model = self._resolve_local_model()
                     fallback_model = local_model
-                    try:
-                        res = self._local.generate(
-                            fitted_msgs,
-                            model=local_model,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                            **local_kw,
-                        )
-                    except Exception as exc:
-                        retry_ctx = _parse_local_ctx_overflow(exc)
-                        if retry_ctx is None:
-                            raise
-                        fitted_msgs, retry_max_tokens = _prepare_local_ctx_retry(
-                            messages, local_kw, max_tokens, retry_ctx
-                        )
-                        res = self._local.generate(
-                            fitted_msgs,
-                            model=local_model,
-                            temperature=temperature,
-                            max_tokens=retry_max_tokens,
-                            **local_kw,
-                        )
+                    local_max_tokens = max_tokens
+                    waited_for_load = False
+                    ctx_retried = False
+                    for _attempt in range(3):
+                        try:
+                            res = self._local.generate(
+                                fitted_msgs,
+                                model=local_model,
+                                temperature=temperature,
+                                max_tokens=local_max_tokens,
+                                **local_kw,
+                            )
+                            break
+                        except Exception as exc:
+                            if not waited_for_load and _is_local_loading_error(exc):
+                                waited_for_load = True
+                                local_base = os.environ.get(
+                                    "LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"
+                                )
+                                if _wait_local_llama_ready_sync(local_base):
+                                    continue
+                            retry_ctx = (
+                                _parse_local_ctx_overflow(exc)
+                                if not ctx_retried
+                                else None
+                            )
+                            if retry_ctx is None:
+                                raise
+                            ctx_retried = True
+                            fitted_msgs, local_max_tokens = _prepare_local_ctx_retry(
+                                messages, local_kw, max_tokens, retry_ctx
+                            )
                     if isinstance(res, dict) and res.get("content"):
                         res["content"] = _strip_think_tags(str(res["content"]))
                 elif provider == "ollama":
@@ -1309,8 +1322,10 @@ class DualGearEngine(InferenceEngine):
                     )
                     think_filter = _ThinkStreamFilter()
                     stream_max_tokens = max_tokens
+                    waited_for_load = False
+                    ctx_retried = False
                     try:
-                        for _attempt in range(2):
+                        for _attempt in range(3):
                             try:
                                 async for ch in self._local.stream_full(
                                     fitted_msgs,
@@ -1344,13 +1359,25 @@ class DualGearEngine(InferenceEngine):
                                         yield ch
                                 break
                             except Exception as exc:
+                                if (
+                                    not emitted
+                                    and not waited_for_load
+                                    and _is_local_loading_error(exc)
+                                ):
+                                    waited_for_load = True
+                                    local_base = os.environ.get(
+                                        "LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"
+                                    )
+                                    if await _wait_local_llama_ready_async(local_base):
+                                        continue
                                 retry_ctx = (
                                     _parse_local_ctx_overflow(exc)
-                                    if not emitted and _attempt == 0
+                                    if not emitted and not ctx_retried
                                     else None
                                 )
                                 if retry_ctx is None:
                                     raise
+                                ctx_retried = True
                                 fitted_msgs, stream_max_tokens = (
                                     _prepare_local_ctx_retry(
                                         messages, local_kw, max_tokens, retry_ctx

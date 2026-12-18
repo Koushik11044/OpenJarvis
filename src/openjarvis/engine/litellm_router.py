@@ -146,6 +146,77 @@ def _prompt_char_count(messages: Sequence[Any]) -> int:
     return total
 
 
+def _is_local_loading_error(exc: Exception) -> bool:
+    """Return True when llama.cpp/local server returned HTTP 503 Loading model."""
+    msg = str(exc).lower()
+    if "loading model" in msg:
+        return True
+    return "503" in msg and "unavailable" in msg
+
+
+def _probe_local_health_once(base_url: str, timeout: float = 1.5) -> str:
+    """Return 'ready', 'loading', or 'down' from local llama-server /health."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return "down"
+    import httpx
+
+    health_url = f"{normalize_openai_base_url(raw)}/health"
+    try:
+        resp = httpx.get(health_url, timeout=timeout)
+        if resp.status_code == 200:
+            return "ready"
+        if resp.status_code == 503:
+            return "loading"
+        return "down"
+    except Exception:
+        return "down"
+
+
+def _wait_local_llama_ready_sync(
+    base_url: str, *, timeout_s: float = 14.0, poll_s: float = 0.5
+) -> bool:
+    """Wait briefly until llama-server transitions from 503 Loading -> 200 OK."""
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    down_streak = 0
+    while time.monotonic() < deadline:
+        state = _probe_local_health_once(base_url)
+        if state == "ready":
+            return True
+        if state == "down":
+            down_streak += 1
+            if down_streak >= 3:
+                return False
+        else:
+            down_streak = 0
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            time.sleep(min(float(poll_s), rem))
+    return False
+
+
+async def _wait_local_llama_ready_async(
+    base_url: str, *, timeout_s: float = 14.0, poll_s: float = 0.5
+) -> bool:
+    """Async wait until llama-server transitions from 503 Loading -> 200 OK."""
+    deadline = time.monotonic() + max(0.5, float(timeout_s))
+    down_streak = 0
+    while time.monotonic() < deadline:
+        state = await asyncio.to_thread(_probe_local_health_once, base_url)
+        if state == "ready":
+            return True
+        if state == "down":
+            down_streak += 1
+            if down_streak >= 3:
+                return False
+        else:
+            down_streak = 0
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            await asyncio.sleep(min(float(poll_s), rem))
+    return False
+
+
 def _probe_url_cached(
     url: str,
     cache: dict[str, tuple[float, bool]],
@@ -688,7 +759,13 @@ class LiteLLMRouterBridge:
         )
 
     def _record_group_failure(self, group: str, exc: Exception) -> None:
-        if not group.startswith("local") and self._is_rate_limit_error(exc):
+        if group.startswith("local") and _is_local_loading_error(exc):
+            logger.info(
+                "LiteLLM group '%s' is still loading model (%s); skipping cooldown",
+                group,
+                exc,
+            )
+        elif not group.startswith("local") and self._is_rate_limit_error(exc):
             self._group_cooldown_until[group] = time.monotonic() + 45.0
             logger.warning(
                 "LiteLLM group '%s' hit 429/quota (%s); cooling down 45s", group, exc
@@ -800,6 +877,19 @@ class LiteLLMRouterBridge:
             try:
                 return _invoke(group, use_tools)
             except Exception as exc:
+                if (
+                    group == "local-mx330"
+                    and not prefer_local_first
+                    and _is_local_loading_error(exc)
+                ):
+                    local_base = os.environ.get(
+                        "LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"
+                    )
+                    if _wait_local_llama_ready_sync(local_base, timeout_s=10.0):
+                        try:
+                            return _invoke(group, use_tools)
+                        except Exception as retry_exc:
+                            exc = retry_exc
                 last_exc = exc
                 if self._is_tool_parse_error(exc):
                     saw_tool_err = True
@@ -870,118 +960,135 @@ class LiteLLMRouterBridge:
                     ),
                     groups[0],
                 )
-            kw: dict[str, Any] = {
-                "model": group,
-                "messages": formatted_messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "stream": True,
-            }
-            if use_tools and tools:
-                kw["tools"] = tools
-                kw["tool_choice"] = tool_choice or "auto"
+            retried_loading = False
+            while True:
+                kw: dict[str, Any] = {
+                    "model": group,
+                    "messages": formatted_messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                }
+                if use_tools and tools:
+                    kw["tools"] = tools
+                    kw["tool_choice"] = tool_choice or "auto"
 
-            any_emitted = False
-            completed = False
-            out_chars = 0
-            stream_usage: Any = None
-            try:
-                resp = await router.acompletion(**kw)
-                think_filter = _ThinkStreamFilter()
-                tc_acc: dict[int, dict[str, str]] = {}
-                resolved_model = group
+                any_emitted = False
+                completed = False
+                out_chars = 0
+                stream_usage: Any = None
                 try:
-                    async for chunk in resp:
-                        ch_model = getattr(chunk, "model", None)
-                        if ch_model:
-                            resolved_model = str(ch_model)
+                    resp = await router.acompletion(**kw)
+                    think_filter = _ThinkStreamFilter()
+                    tc_acc: dict[int, dict[str, str]] = {}
+                    resolved_model = group
+                    try:
+                        async for chunk in resp:
+                            ch_model = getattr(chunk, "model", None)
+                            if ch_model:
+                                resolved_model = str(ch_model)
+                                self.last_model_used = resolved_model
+                            ch_usage = getattr(chunk, "usage", None)
+                            if ch_usage is not None:
+                                stream_usage = ch_usage
+                            choices = getattr(chunk, "choices", None) or []
+                            if not choices:
+                                continue
+                            delta = getattr(choices[0], "delta", None)
+                            if delta is None:
+                                continue
+                            for tc_delta in getattr(delta, "tool_calls", None) or []:
+                                idx = int(getattr(tc_delta, "index", 0) or 0)
+                                entry = tc_acc.setdefault(
+                                    idx, {"id": "", "name": "", "arguments": ""}
+                                )
+                                tc_id = getattr(tc_delta, "id", None)
+                                if tc_id:
+                                    entry["id"] = str(tc_id)
+                                fn = getattr(tc_delta, "function", None)
+                                if fn is not None:
+                                    fn_name = getattr(fn, "name", None)
+                                    fn_args = getattr(fn, "arguments", None)
+                                    if fn_name:
+                                        entry["name"] += str(fn_name)
+                                    if fn_args:
+                                        entry["arguments"] += str(fn_args)
+
+                            piece = str(getattr(delta, "content", None) or "")
+                            if piece:
+                                clean = think_filter.feed(piece)
+                                if clean:
+                                    any_emitted = True
+                                    out_chars += len(clean)
+                                    yield StreamChunk(content=clean)
+
+                        rem = think_filter.flush()
+                        if rem:
+                            any_emitted = True
+                            out_chars += len(rem)
+                            yield StreamChunk(content=rem)
+                        completed = True
+                        self._group_cooldown_until.pop(group, None)
+                    finally:
+                        if any_emitted or completed:
                             self.last_model_used = resolved_model
-                        ch_usage = getattr(chunk, "usage", None)
-                        if ch_usage is not None:
-                            stream_usage = ch_usage
-                        choices = getattr(chunk, "choices", None) or []
-                        if not choices:
-                            continue
-                        delta = getattr(choices[0], "delta", None)
-                        if delta is None:
-                            continue
-                        for tc_delta in getattr(delta, "tool_calls", None) or []:
-                            idx = int(getattr(tc_delta, "index", 0) or 0)
-                            entry = tc_acc.setdefault(
-                                idx, {"id": "", "name": "", "arguments": ""}
+                            self.last_latency_ms = round(
+                                (time.monotonic() - t_start) * 1000.0, 1
                             )
-                            tc_id = getattr(tc_delta, "id", None)
-                            if tc_id:
-                                entry["id"] = str(tc_id)
-                            fn = getattr(tc_delta, "function", None)
-                            if fn is not None:
-                                fn_name = getattr(fn, "name", None)
-                                fn_args = getattr(fn, "arguments", None)
-                                if fn_name:
-                                    entry["name"] += str(fn_name)
-                                if fn_args:
-                                    entry["arguments"] += str(fn_args)
+                            tracker = getattr(self, "_tracker", None)
+                            if tracker is not None:
+                                toks = _extract_usage_tokens(
+                                    stream_usage, fallback_chars=input_chars + out_chars
+                                )
+                                if group.startswith("local"):
+                                    tracker.record_local_tokens_saved(
+                                        toks, source=group, count_request=True
+                                    )
+                                else:
+                                    tracker.record_cloud_usage(group, toks)
 
-                        piece = str(getattr(delta, "content", None) or "")
-                        if piece:
-                            clean = think_filter.feed(piece)
-                            if clean:
-                                any_emitted = True
-                                out_chars += len(clean)
-                                yield StreamChunk(content=clean)
-
-                    rem = think_filter.flush()
-                    if rem:
+                    collected_tcs = [
+                        {
+                            "id": entry["id"] or f"tc_{idx}",
+                            "name": entry["name"],
+                            "arguments": entry["arguments"] or "{}",
+                        }
+                        for idx, entry in sorted(tc_acc.items())
+                        if entry["name"]
+                    ]
+                    if collected_tcs:
                         any_emitted = True
-                        out_chars += len(rem)
-                        yield StreamChunk(content=rem)
-                    completed = True
-                    self._group_cooldown_until.pop(group, None)
-                finally:
-                    if any_emitted or completed:
-                        self.last_model_used = resolved_model
+                        yield StreamChunk(
+                            tool_calls=collected_tcs, finish_reason="tool_calls"
+                        )
+                    elif any_emitted:
+                        yield StreamChunk(finish_reason="stop")
+                    return
+                except Exception as exc:
+                    if any_emitted:
                         self.last_latency_ms = round(
                             (time.monotonic() - t_start) * 1000.0, 1
                         )
-                        tracker = getattr(self, "_tracker", None)
-                        if tracker is not None:
-                            toks = _extract_usage_tokens(
-                                stream_usage, fallback_chars=input_chars + out_chars
-                            )
-                            if group.startswith("local"):
-                                tracker.record_local_tokens_saved(
-                                    toks, source=group, count_request=True
-                                )
-                            else:
-                                tracker.record_cloud_usage(group, toks)
-
-                collected_tcs = [
-                    {
-                        "id": entry["id"] or f"tc_{idx}",
-                        "name": entry["name"],
-                        "arguments": entry["arguments"] or "{}",
-                    }
-                    for idx, entry in sorted(tc_acc.items())
-                    if entry["name"]
-                ]
-                if collected_tcs:
-                    any_emitted = True
-                    yield StreamChunk(
-                        tool_calls=collected_tcs, finish_reason="tool_calls"
-                    )
-                elif any_emitted:
-                    yield StreamChunk(finish_reason="stop")
-                return
-            except Exception as exc:
-                if any_emitted:
-                    self.last_latency_ms = round(
-                        (time.monotonic() - t_start) * 1000.0, 1
-                    )
-                    raise
-                last_exc = exc
-                if self._is_tool_parse_error(exc):
-                    saw_tool_err = True
-                self._record_group_failure(group, exc)
+                        raise
+                    if (
+                        group == "local-mx330"
+                        and not prefer_local_first
+                        and not retried_loading
+                        and _is_local_loading_error(exc)
+                    ):
+                        retried_loading = True
+                        local_base = os.environ.get(
+                            "LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1"
+                        )
+                        if await _wait_local_llama_ready_async(
+                            local_base, timeout_s=10.0
+                        ):
+                            continue
+                    last_exc = exc
+                    if self._is_tool_parse_error(exc):
+                        saw_tool_err = True
+                    self._record_group_failure(group, exc)
+                    break
 
         if last_exc is not None:
             raise last_exc
