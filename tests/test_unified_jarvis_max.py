@@ -4529,6 +4529,15 @@ def test_mark_xiii_token_diet_reflex_key_pool_eco_and_stark_hud(
     assert "hud:theme-sync" in main_js
     assert "starkCore.triggerWake()" in renderer_js
     assert "updateTokenTelemetryUi" in renderer_js
+    assert "switchSettingsTab" in renderer_js
+    assert "stripMarkdownForCaption" in renderer_js
+    assert '<option value="hybrid">' in index_html
+    assert ".quick-primary" in styles_css and 'class="quick-primary"' in index_html
+    assert 'id="quickMore"' in index_html and 'id="btnMoreShortcuts"' in index_html
+    for tab_id in ("essentials", "voice", "advanced"):
+        assert f'data-settings-tab="{tab_id}"' in index_html
+        assert f'data-settings-pane="{tab_id}"' in index_html
+    assert ".settings-tabs" in styles_css and ".settings-pane" in styles_css
     assert '.hud-shell[data-state="idle"] .hud-holo-sheen::before' in styles_css
     assert ".fui-corner" in styles_css and ".voice-waveform" in styles_css
     assert "triggerWake" in stark_orb_js
