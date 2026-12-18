@@ -112,6 +112,11 @@ class RuntimeSettings(BaseModel):
     keep_awake_enabled: bool = False
     offline_mode: bool = False
     live_copilot_active: bool = False
+    eco_unlimited_mode: bool = Field(
+        default_factory=lambda: (
+            os.getenv("ECO_UNLIMITED_MODE", "false").lower() == "true"
+        )
+    )
 
 
 class JarvisConfig(BaseModel):
@@ -383,6 +388,9 @@ class JarvisConfig(BaseModel):
             5.0, min(120.0, _safe_float(os.getenv("AMBIENT_SLEEP_SECONDS"), 13.5))
         )
         self.runtime.obsidian_vault_path = os.getenv("OBSIDIAN_VAULT_PATH", "").strip()
+        self.runtime.eco_unlimited_mode = (
+            os.getenv("ECO_UNLIMITED_MODE", "false").lower() == "true"
+        )
         self.runtime.offline_mode = self.llm_provider in ("ollama", "local")
 
     def save_env_updates(self, updates: dict[str, str]) -> None:
@@ -397,16 +405,22 @@ class JarvisConfig(BaseModel):
             )
         allowed = {
             "GEMINI_API_KEY",
+            "GEMINI_API_KEYS",
             "GROQ_API_KEY",
+            "GROQ_API_KEYS",
             "OPENAI_API_KEY",
             "OPENAI_MODEL",
             "OPENROUTER_API_KEY",
+            "OPENROUTER_API_KEYS",
             "OPENROUTER_MODEL",
             "CEREBRAS_API_KEY",
+            "CEREBRAS_API_KEYS",
             "CEREBRAS_MODEL",
             "NVIDIA_API_KEY",
+            "NVIDIA_API_KEYS",
             "NVIDIA_MODEL",
             "FREE_LLM_BASE_URL",
+            "ECO_UNLIMITED_MODE",
             "OLLAMA_BASE_URL",
             "LOCAL_LLM_BASE_URL",
             "LOCAL_LLM_MODEL",

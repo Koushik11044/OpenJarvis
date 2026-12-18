@@ -1,13 +1,17 @@
-"""BerriAI LiteLLM Router bridge: Groq -> Cerebras -> Gemini -> OpenRouter -> OpenAI -> Local MX330."""
+"""BerriAI LiteLLM Router bridge: Groq -> Cerebras -> NVIDIA NIM -> Gemini -> OpenRouter -> Local -> OpenAI."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
+from urllib.parse import urlparse
 
 from openjarvis.core.types import Message
 from openjarvis.engine._stubs import StreamChunk
@@ -106,6 +110,133 @@ def _probe_port_fast(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
+def _parse_key_pool(single_env: str, plural_env: str) -> list[str]:
+    """Read `<NAME>_API_KEY` and comma-separated `<NAME>_API_KEYS`, deduplicated in order."""
+    seen: set[str] = set()
+    keys: list[str] = []
+    for env_name in (single_env, plural_env):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
+    return keys
+
+
+def _pool_group_name(base: str, idx: int) -> str:
+    return base if idx == 0 else f"{base}-k{idx + 1}"
+
+
+def _prompt_char_count(messages: Sequence[Any]) -> int:
+    total = 0
+    for m in messages:
+        if isinstance(m, dict):
+            c = m.get("content")
+            if isinstance(c, str):
+                total += len(c)
+            elif isinstance(c, list):
+                total += sum(
+                    len(str(p.get("text") or "")) for p in c if isinstance(p, dict)
+                )
+        else:
+            total += len(getattr(m, "text", None) or getattr(m, "content", None) or "")
+    return total
+
+
+def _probe_url_cached(
+    url: str,
+    cache: dict[str, tuple[float, bool]],
+    *,
+    default_port: int = 80,
+    ttl: float = 15.0,
+) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    now = time.monotonic()
+    cached = cache.get(raw)
+    if cached is not None and now < cached[0]:
+        return cached[1]
+    parsed = urlparse(raw)
+    hostname = (parsed.hostname or "127.0.0.1").strip()
+    if hostname in ("", "localhost", "::1"):
+        hostname = "127.0.0.1"
+    port = int(parsed.port or (443 if parsed.scheme == "https" else default_port))
+    ok = _probe_port_fast(hostname, port, timeout=0.05)
+    cache[raw] = (now + ttl, ok)
+    return ok
+
+
+def _extract_usage_tokens(usage: Any, fallback_chars: int = 0) -> int:
+    if usage is not None:
+        if isinstance(usage, dict):
+            tot = usage.get("total_tokens")
+            if tot:
+                return int(tot)
+            pt = int(usage.get("prompt_tokens") or 0)
+            ct = int(usage.get("completion_tokens") or 0)
+            if pt + ct > 0:
+                return pt + ct
+        else:
+            tot = getattr(usage, "total_tokens", None)
+            if tot:
+                return int(tot)
+            pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            ct = int(getattr(usage, "completion_tokens", 0) or 0)
+            if pt + ct > 0:
+                return pt + ct
+    return max(1, fallback_chars // 4) if fallback_chars > 0 else 0
+
+
+class TokenBudgetTracker:
+    """Thread-safe in-memory tracker for cloud token spend, local savings, and cooldowns."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cloud_tokens_used: int = 0
+        self._local_tokens_saved: int = 0
+        self._provider_requests: dict[str, int] = {}
+        self._saved_by_source: dict[str, int] = {}
+
+    def record_cloud_usage(self, provider: str, tokens: int) -> None:
+        with self._lock:
+            self._cloud_tokens_used += max(0, int(tokens))
+            if provider:
+                self._provider_requests[provider] = (
+                    self._provider_requests.get(provider, 0) + 1
+                )
+
+    def record_local_tokens_saved(
+        self, tokens: int, source: str = "reflex", *, count_request: bool = False
+    ) -> None:
+        amt = max(0, int(tokens))
+        with self._lock:
+            self._local_tokens_saved += amt
+            if source:
+                self._saved_by_source[source] = (
+                    self._saved_by_source.get(source, 0) + amt
+                )
+            if count_request and source:
+                self._provider_requests[source] = (
+                    self._provider_requests.get(source, 0) + 1
+                )
+
+    def snapshot(
+        self, active_cooldowns: dict[str, float] | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "cloud_tokens_used": self._cloud_tokens_used,
+                "local_tokens_saved": self._local_tokens_saved,
+                "provider_requests": dict(self._provider_requests),
+                "active_cooldowns": dict(active_cooldowns or {}),
+                "saved_by_source": dict(self._saved_by_source),
+            }
+
+
 def _format_image_url(img: str) -> dict[str, Any]:
     url = img if img.startswith("data:") else f"data:image/png;base64,{img}"
     return {"type": "image_url", "image_url": {"url": url}}
@@ -165,13 +296,15 @@ def _messages_to_openai(messages: Sequence[Message]) -> list[dict[str, Any]]:
 class LiteLLMRouterBridge:
     """Rate-limit-aware multi-provider Router wrapping `litellm.Router`."""
 
-    def __init__(self) -> None:
+    def __init__(self, tracker: TokenBudgetTracker | None = None) -> None:
         self._router: Any = None
         self._text_chain: list[str] = []
         self._vision_chain: list[str] = []
         self._signature: tuple[str, ...] = ()
         self._group_cooldown_until: dict[str, float] = {}
         self._free_live_cache: tuple[float, bool] | None = None
+        self._local_probe_cache: dict[str, tuple[float, bool]] = {}
+        self._tracker = tracker or TokenBudgetTracker()
         self.last_model_used: str = ""
         self.last_latency_ms: float = 0.0
 
@@ -179,19 +312,44 @@ class LiteLLMRouterBridge:
         """Clear all per-group 429 cooldown timers."""
         self._group_cooldown_until.clear()
         self._free_live_cache = None
+        self._local_probe_cache.clear()
+
+    def active_cooldowns(self) -> dict[str, float]:
+        """Return currently active 429 cooldowns mapped to remaining seconds."""
+        now = time.monotonic()
+        active: dict[str, float] = {}
+        for group, until in list(self._group_cooldown_until.items()):
+            if until <= now:
+                self._group_cooldown_until.pop(group, None)
+            else:
+                active[group] = round(until - now, 1)
+        return active
+
+    def record_local_tokens_saved(self, tokens: int, source: str = "reflex") -> None:
+        """Record tokens saved by local execution or instant reflexes."""
+        self._tracker.record_local_tokens_saved(tokens, source=source)
+
+    def get_token_stats(self) -> dict[str, Any]:
+        """Return current token usage, local savings, request counts, and cooldowns."""
+        return self._tracker.snapshot(self.active_cooldowns())
 
     def _env_signature(self) -> tuple[str, ...]:
         keys = (
             "LLM_PROVIDER",
             "GROQ_API_KEY",
+            "GROQ_API_KEYS",
             "GROQ_MODEL",
             "CEREBRAS_API_KEY",
+            "CEREBRAS_API_KEYS",
             "CEREBRAS_MODEL",
             "GEMINI_API_KEY",
+            "GEMINI_API_KEYS",
             "GEMINI_MODEL",
             "OPENROUTER_API_KEY",
+            "OPENROUTER_API_KEYS",
             "OPENROUTER_MODEL",
             "NVIDIA_API_KEY",
+            "NVIDIA_API_KEYS",
             "NVIDIA_MODEL",
             "FREE_LLM_BASE_URL",
             "OPENAI_API_KEY",
@@ -226,7 +384,15 @@ class LiteLLMRouterBridge:
             return self._router
 
         os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
-        import litellm
+        if "litellm" not in sys.modules:
+            pre_env = set(os.environ)
+            import litellm
+
+            for added_key in set(os.environ) - pre_env:
+                if added_key.endswith(("_API_KEY", "_API_KEYS", "_BASE_URL", "_MODEL")):
+                    os.environ.pop(added_key, None)
+        else:
+            import litellm
 
         litellm.telemetry = False
         litellm.suppress_debug_info = True
@@ -235,30 +401,30 @@ class LiteLLMRouterBridge:
         logging.getLogger("LiteLLM Router").setLevel(logging.WARNING)
 
         pref = os.environ.get("LLM_PROVIDER", "litellm").strip().lower()
-        groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+        groq_keys = _parse_key_pool("GROQ_API_KEY", "GROQ_API_KEYS")
         groq_model = (
             os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b").strip()
             or "openai/gpt-oss-120b"
         )
-        cerebras_key = os.environ.get("CEREBRAS_API_KEY", "").strip()
+        cerebras_keys = _parse_key_pool("CEREBRAS_API_KEY", "CEREBRAS_API_KEYS")
         cerebras_model = (
             os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b").strip() or "gpt-oss-120b"
         )
         if cerebras_model == "llama-3.3-70b":
             cerebras_model = "gpt-oss-120b"
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        gemini_keys = _parse_key_pool("GEMINI_API_KEY", "GEMINI_API_KEYS")
         gemini_model = (
             os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
             or "gemini-3.5-flash-lite"
         )
-        or_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        or_keys = _parse_key_pool("OPENROUTER_API_KEY", "OPENROUTER_API_KEYS")
         or_model = (
             os.environ.get(
                 "OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free"
             ).strip()
             or "meta-llama/llama-3.3-70b-instruct:free"
         )
-        nvidia_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+        nvidia_keys = _parse_key_pool("NVIDIA_API_KEY", "NVIDIA_API_KEYS")
         nvidia_model = (
             os.environ.get(
                 "NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
@@ -317,45 +483,49 @@ class LiteLLMRouterBridge:
         if pref == "free_llm" and (free_url or free_live):
             _append_free_llm()
 
-        if groq_key:
+        if groq_keys:
             backup_groq = (
                 "openai/gpt-oss-20b"
                 if groq_model == "openai/gpt-oss-120b"
                 else "openai/gpt-oss-120b"
             )
-            for group_name, model_id in (
+            for base_group, model_id in (
                 ("groq-primary", groq_model),
                 ("groq-backup", backup_groq),
             ):
-                groq_params: dict[str, Any] = {
-                    "model": f"groq/{model_id}",
-                    "api_key": groq_key,
-                    "timeout": 20.0,
-                }
-                if "gpt-oss" in model_id.lower():
-                    groq_params["reasoning_effort"] = "low"
-                model_list.append(
-                    {"model_name": group_name, "litellm_params": groq_params}
-                )
-                text_chain.append(group_name)
+                for idx, g_key in enumerate(groq_keys):
+                    group_name = _pool_group_name(base_group, idx)
+                    groq_params: dict[str, Any] = {
+                        "model": f"groq/{model_id}",
+                        "api_key": g_key,
+                        "timeout": 20.0,
+                    }
+                    if "gpt-oss" in model_id.lower():
+                        groq_params["reasoning_effort"] = "low"
+                    model_list.append(
+                        {"model_name": group_name, "litellm_params": groq_params}
+                    )
+                    text_chain.append(group_name)
 
-        if cerebras_key:
+        for idx, c_key in enumerate(cerebras_keys):
+            group_name = _pool_group_name("cerebras-tier", idx)
             model_list.append(
                 {
-                    "model_name": "cerebras-tier",
+                    "model_name": group_name,
                     "litellm_params": {
                         "model": f"cerebras/{cerebras_model}",
-                        "api_key": cerebras_key,
+                        "api_key": c_key,
                         "timeout": 20.0,
                     },
                 }
             )
-            text_chain.append("cerebras-tier")
+            text_chain.append(group_name)
 
-        if nvidia_key:
+        for idx, nv_key in enumerate(nvidia_keys):
+            group_name = _pool_group_name("nvidia-nim-tier", idx)
             nv_params: dict[str, Any] = {
                 "model": f"nvidia_nim/{nvidia_model}",
-                "api_key": nvidia_key,
+                "api_key": nv_key,
                 "timeout": 25.0,
             }
             if "nemotron" in nvidia_model.lower():
@@ -364,40 +534,42 @@ class LiteLLMRouterBridge:
                 }
             model_list.append(
                 {
-                    "model_name": "nvidia-nim-tier",
+                    "model_name": group_name,
                     "litellm_params": nv_params,
                 }
             )
-            text_chain.append("nvidia-nim-tier")
+            text_chain.append(group_name)
             if any(v in nvidia_model.lower() for v in ("vl", "vision")):
-                vision_chain.append("nvidia-nim-tier")
+                vision_chain.append(group_name)
 
-        if gemini_key:
+        for idx, gem_key in enumerate(gemini_keys):
+            group_name = _pool_group_name("gemini-tier", idx)
             model_list.append(
                 {
-                    "model_name": "gemini-tier",
+                    "model_name": group_name,
                     "litellm_params": {
                         "model": f"gemini/{gemini_model}",
-                        "api_key": gemini_key,
+                        "api_key": gem_key,
                         "timeout": 25.0,
                     },
                 }
             )
-            text_chain.append("gemini-tier")
-            vision_chain.append("gemini-tier")
+            text_chain.append(group_name)
+            vision_chain.append(group_name)
 
-        if or_key:
+        for idx, ok_key in enumerate(or_keys):
+            group_name = _pool_group_name("openrouter-tier", idx)
             model_list.append(
                 {
-                    "model_name": "openrouter-tier",
+                    "model_name": group_name,
                     "litellm_params": {
                         "model": f"openrouter/{or_model}",
-                        "api_key": or_key,
+                        "api_key": ok_key,
                         "timeout": 25.0,
                     },
                 }
             )
-            text_chain.append("openrouter-tier")
+            text_chain.append(group_name)
             if any(
                 v in or_model.lower()
                 for v in (
@@ -409,7 +581,7 @@ class LiteLLMRouterBridge:
                     "claude-sonnet",
                 )
             ):
-                vision_chain.append("openrouter-tier")
+                vision_chain.append(group_name)
 
         if pref != "free_llm" and (free_url or free_live):
             _append_free_llm()
@@ -452,7 +624,22 @@ class LiteLLMRouterBridge:
         self._ensure_router()
         return list(self._text_chain)
 
-    def _candidate_groups(self, *, multimodal: bool) -> list[str]:
+    def _local_reachable_fast(self) -> bool:
+        local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+        if not local_url:
+            return False
+        cache = getattr(self, "_local_probe_cache", None)
+        if cache is None:
+            cache = {}
+            self._local_probe_cache = cache
+        return _probe_url_cached(local_url, cache, default_port=80)
+
+    def _candidate_groups(
+        self,
+        *,
+        multimodal: bool,
+        prefer_local_first: bool = False,
+    ) -> list[str]:
         self._ensure_router()
         chain = self._vision_chain if multimodal else self._text_chain
         if not chain:
@@ -461,17 +648,24 @@ class LiteLLMRouterBridge:
             )
         ordered = list(dict.fromkeys(chain))
         cooldowns = getattr(self, "_group_cooldown_until", None)
-        if not cooldowns:
-            return ordered
-        now = time.monotonic()
-        active: list[str] = []
-        for g in ordered:
-            until = cooldowns.get(g)
-            if until is None or until <= now:
-                if until is not None:
-                    cooldowns.pop(g, None)
-                active.append(g)
-        return active or ordered
+        if cooldowns:
+            now = time.monotonic()
+            active: list[str] = []
+            for g in ordered:
+                until = cooldowns.get(g)
+                if until is None or until <= now:
+                    if until is not None:
+                        cooldowns.pop(g, None)
+                    active.append(g)
+            candidates = active or ordered
+        else:
+            candidates = ordered
+        if prefer_local_first and not multimodal and "local-mx330" in candidates:
+            candidates = [
+                "local-mx330",
+                *(g for g in candidates if g != "local-mx330"),
+            ]
+        return candidates
 
     @staticmethod
     def _is_rate_limit_error(exc: Exception) -> bool:
@@ -527,9 +721,20 @@ class LiteLLMRouterBridge:
         tools: Any = None,
         tool_choice: Any = None,
         multimodal: bool = False,
+        prefer_local_simple: bool = False,
     ) -> dict[str, Any]:
         router = self._ensure_router()
-        groups = self._candidate_groups(multimodal=multimodal)
+        input_chars = _prompt_char_count(messages)
+        prefer_local_first = bool(
+            prefer_local_simple
+            and not tools
+            and not multimodal
+            and input_chars < 2400
+            and self._local_reachable_fast()
+        )
+        groups = self._candidate_groups(
+            multimodal=multimodal, prefer_local_first=prefer_local_first
+        )
         formatted_messages = _messages_to_openai(messages)
 
         attempts: list[tuple[str, bool]] = [(g, bool(tools)) for g in groups]
@@ -568,6 +773,18 @@ class LiteLLMRouterBridge:
             self._group_cooldown_until.pop(group, None)
             self.last_model_used = resolved_model
             self.last_latency_ms = round((time.monotonic() - t_start) * 1000.0, 1)
+            tracker = getattr(self, "_tracker", None)
+            if tracker is not None:
+                toks = _extract_usage_tokens(
+                    getattr(resp, "usage", None),
+                    fallback_chars=input_chars + len(content),
+                )
+                if group.startswith("local"):
+                    tracker.record_local_tokens_saved(
+                        toks, source=group, count_request=True
+                    )
+                else:
+                    tracker.record_cloud_usage(group, toks)
             out: dict[str, Any] = {
                 "content": content,
                 "provider": "litellm",
@@ -611,9 +828,26 @@ class LiteLLMRouterBridge:
         tools: Any = None,
         tool_choice: Any = None,
         multimodal: bool = False,
+        prefer_local_simple: bool = False,
     ) -> AsyncIterator[StreamChunk]:
         router = self._ensure_router()
-        groups = self._candidate_groups(multimodal=multimodal)
+        input_chars = _prompt_char_count(messages)
+        prefer_local_first = False
+        if (
+            prefer_local_simple
+            and not tools
+            and not multimodal
+            and input_chars < 2400
+            and (local_url := os.environ.get("LOCAL_LLM_BASE_URL", "").strip())
+        ):
+            cached_probe = self._local_probe_cache.get(local_url)
+            if cached_probe is not None and time.monotonic() < cached_probe[0]:
+                prefer_local_first = cached_probe[1]
+            else:
+                prefer_local_first = await asyncio.to_thread(self._local_reachable_fast)
+        groups = self._candidate_groups(
+            multimodal=multimodal, prefer_local_first=prefer_local_first
+        )
         formatted_messages = _messages_to_openai(messages)
         attempts: list[tuple[str, bool]] = [(g, bool(tools)) for g in groups]
         if tools:
@@ -649,6 +883,8 @@ class LiteLLMRouterBridge:
 
             any_emitted = False
             completed = False
+            out_chars = 0
+            stream_usage: Any = None
             try:
                 resp = await router.acompletion(**kw)
                 think_filter = _ThinkStreamFilter()
@@ -660,6 +896,9 @@ class LiteLLMRouterBridge:
                         if ch_model:
                             resolved_model = str(ch_model)
                             self.last_model_used = resolved_model
+                        ch_usage = getattr(chunk, "usage", None)
+                        if ch_usage is not None:
+                            stream_usage = ch_usage
                         choices = getattr(chunk, "choices", None) or []
                         if not choices:
                             continue
@@ -688,11 +927,13 @@ class LiteLLMRouterBridge:
                             clean = think_filter.feed(piece)
                             if clean:
                                 any_emitted = True
+                                out_chars += len(clean)
                                 yield StreamChunk(content=clean)
 
                     rem = think_filter.flush()
                     if rem:
                         any_emitted = True
+                        out_chars += len(rem)
                         yield StreamChunk(content=rem)
                     completed = True
                     self._group_cooldown_until.pop(group, None)
@@ -702,6 +943,17 @@ class LiteLLMRouterBridge:
                         self.last_latency_ms = round(
                             (time.monotonic() - t_start) * 1000.0, 1
                         )
+                        tracker = getattr(self, "_tracker", None)
+                        if tracker is not None:
+                            toks = _extract_usage_tokens(
+                                stream_usage, fallback_chars=input_chars + out_chars
+                            )
+                            if group.startswith("local"):
+                                tracker.record_local_tokens_saved(
+                                    toks, source=group, count_request=True
+                                )
+                            else:
+                                tracker.record_cloud_usage(group, toks)
 
                 collected_tcs = [
                     {

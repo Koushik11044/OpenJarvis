@@ -23,7 +23,11 @@ from openjarvis.engine._stubs import StreamChunk
 from openjarvis.engine.cloud import CloudEngine
 from openjarvis.engine.groq import GroqEngine
 from openjarvis.engine.litellm_router import (
+    TokenBudgetTracker,
     _detect_image_mime,
+    _extract_usage_tokens,
+    _probe_url_cached,
+    _prompt_char_count,
     _ThinkStreamFilter,
 )
 from openjarvis.engine.litellm_router import (
@@ -328,6 +332,8 @@ class DualGearEngine(InferenceEngine):
         self._native_gemini_calls: set[str] = set()
         self._dead_gemini_models: set[str] = set()
         self._litellm_bridge: Any = None
+        self._token_tracker = TokenBudgetTracker()
+        self._local_probe_cache: dict[str, tuple[float, bool]] = {}
         self.last_model_used: str = ""
         self.last_latency_ms: float = 0.0
         self.reload_from_env()
@@ -385,14 +391,28 @@ class DualGearEngine(InferenceEngine):
         self._thought_sigs.clear()
         self._native_gemini_calls.clear()
         self._dead_gemini_models.clear()
+        self._local_probe_cache.clear()
         self._litellm_bridge = None
 
     def _get_litellm_bridge(self) -> Any:
         if self._litellm_bridge is None:
             from openjarvis.engine.litellm_router import LiteLLMRouterBridge
 
-            self._litellm_bridge = LiteLLMRouterBridge()
+            self._litellm_bridge = LiteLLMRouterBridge(tracker=self._token_tracker)
         return self._litellm_bridge
+
+    def record_local_tokens_saved(self, tokens: int, source: str = "reflex") -> None:
+        """Record tokens saved by local inference, instant reflexes, or prompt diet."""
+        self._token_tracker.record_local_tokens_saved(tokens, source=source)
+
+    def get_token_stats(self) -> Dict[str, Any]:
+        """Return in-memory cloud token usage, local savings, request counts, and cooldowns."""
+        cooldowns = (
+            self._litellm_bridge.active_cooldowns()
+            if self._litellm_bridge is not None
+            else {}
+        )
+        return self._token_tracker.snapshot(cooldowns)
 
     def ollama_status(self, *, force: bool = False) -> Dict[str, Any]:
         """Return cached local Ollama reachability and installed model list."""
@@ -488,23 +508,30 @@ class DualGearEngine(InferenceEngine):
             return req
         return or_default
 
+    def _local_reachable_fast(self) -> bool:
+        """Cached fast reachability probe for LOCAL_LLM_BASE_URL."""
+        local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+        if not local_url or self._local is None:
+            return False
+        cache = getattr(self, "_local_probe_cache", None)
+        if cache is None:
+            cache = {}
+            self._local_probe_cache = cache
+        return _probe_url_cached(local_url, cache, default_port=80)
+
     def _ollama_reachable_fast(self) -> bool:
-        """Non-blocking cached check so offline Ollama never stalls failover by 5 seconds."""
+        """Non-blocking cached check so offline Ollama never stalls failover."""
         now = time.monotonic()
         if self._ollama_status_cache is not None:
             ts, cached = self._ollama_status_cache
             if (now - ts) < 30.0:
                 return bool(cached.get("online"))
-        try:
-            import socket
-            from urllib.parse import urlparse
-
-            parsed = urlparse(self._ollama_host)
-            host = parsed.hostname or "127.0.0.1"
-            port = int(parsed.port or (443 if parsed.scheme == "https" else 11434))
-            with socket.create_connection((host, port), timeout=0.35):
-                return True
-        except OSError:
+        cache = getattr(self, "_local_probe_cache", None)
+        if cache is None:
+            cache = {}
+            self._local_probe_cache = cache
+        ok = _probe_url_cached(self._ollama_host, cache, default_port=11434)
+        if not ok:
             self._ollama_status_cache = (
                 now,
                 {
@@ -513,9 +540,11 @@ class DualGearEngine(InferenceEngine):
                     "active_model": os.environ.get("OLLAMA_MODEL", "qwen2.5:3b"),
                 },
             )
-            return False
+        return ok
 
-    def _provider_order(self, *, multimodal: bool = False) -> list[str]:
+    def _provider_order(
+        self, *, multimodal: bool = False, prefer_local_simple: bool = False
+    ) -> list[str]:
         pref = os.environ.get("LLM_PROVIDER", "groq").strip().lower()
         has_local = self._local is not None
         keys = {
@@ -524,6 +553,7 @@ class DualGearEngine(InferenceEngine):
             "openai": bool(self._openai_key),
             "openrouter": bool(self._openrouter_key),
         }
+        order: list[str]
         if pref in ("litellm", "free_llm"):
             chain: list[str] = ["litellm"]
             free_direct = (
@@ -540,16 +570,16 @@ class DualGearEngine(InferenceEngine):
                 chain.append("ollama")
             if keys["openai"]:
                 chain.append("openai")
-            return chain
-        if pref == "local":
-            return ["local", "ollama"] if has_local else ["local"]
-        if pref == "ollama":
-            return (
+            order = chain
+        elif pref == "local":
+            order = ["local", "ollama"] if has_local else ["local"]
+        elif pref == "ollama":
+            order = (
                 ["local", "ollama"]
                 if has_local and os.environ.get("LOCAL_LLM_PREFER", "") == "1"
                 else ["ollama"]
             )
-        if pref == "hybrid":
+        elif pref == "hybrid":
             if multimodal:
                 order = [p for p in ("gemini", "openrouter") if keys.get(p)]
                 if has_local:
@@ -557,16 +587,16 @@ class DualGearEngine(InferenceEngine):
                 order.append("ollama")
                 if keys["openai"]:
                     order.append("openai")
-                return order
-            chain = ["local"] if has_local else []
-            for p in ("groq", "gemini", "openrouter"):
-                if keys.get(p):
-                    chain.append(p)
-            chain.append("ollama")
-            if keys["openai"]:
-                chain.append("openai")
-            return chain
-        if pref == "openrouter":
+            else:
+                chain = ["local"] if has_local else []
+                for p in ("groq", "gemini", "openrouter"):
+                    if keys.get(p):
+                        chain.append(p)
+                chain.append("ollama")
+                if keys["openai"]:
+                    chain.append("openai")
+                order = chain
+        elif pref == "openrouter":
             chain = ["openrouter"]
             fb_order = ("gemini",) if multimodal else ("groq", "gemini")
             for fb in fb_order:
@@ -577,8 +607,8 @@ class DualGearEngine(InferenceEngine):
             chain.append("ollama")
             if keys["openai"]:
                 chain.append("openai")
-            return chain
-        if pref == "openai":
+            order = chain
+        elif pref == "openai":
             priorities = (
                 ("openai", "gemini", "openrouter")
                 if multimodal
@@ -588,8 +618,8 @@ class DualGearEngine(InferenceEngine):
             if has_local:
                 chain.append("local")
             chain.append("ollama")
-            return chain
-        if multimodal:
+            order = chain
+        elif multimodal:
             order = []
             if keys["gemini"]:
                 order.append("gemini")
@@ -600,19 +630,29 @@ class DualGearEngine(InferenceEngine):
             order.append("ollama")
             if keys["openai"]:
                 order.append("openai")
-            return order
-        priorities = (
-            ("gemini", "groq", "openrouter")
-            if pref == "gemini"
-            else ("groq", "gemini", "openrouter")
-        )
-        chain = [p for p in priorities if keys.get(p)]
-        if has_local:
-            chain.append("local")
-        chain.append("ollama")
-        if keys["openai"]:
-            chain.append("openai")
-        return chain
+        else:
+            priorities = (
+                ("gemini", "groq", "openrouter")
+                if pref == "gemini"
+                else ("groq", "gemini", "openrouter")
+            )
+            chain = [p for p in priorities if keys.get(p)]
+            if has_local:
+                chain.append("local")
+            chain.append("ollama")
+            if keys["openai"]:
+                chain.append("openai")
+            order = chain
+
+        if prefer_local_simple and not multimodal:
+            local_head: list[str] = []
+            if has_local and self._local_reachable_fast():
+                local_head.append("local")
+            if self._ollama_reachable_fast():
+                local_head.append("ollama")
+            if local_head:
+                return list(dict.fromkeys([*local_head, *order]))
+        return order
 
     def _gemini_model_candidates(self, requested_model: str) -> list[str]:
         primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -874,6 +914,23 @@ class DualGearEngine(InferenceEngine):
                         break
         raise EngineConnectionError(f"Gemini generation failed: {last_exc}")
 
+    def _record_provider_tokens(
+        self,
+        provider: str,
+        usage: Any,
+        input_chars: int,
+        out_chars: int,
+    ) -> None:
+        if provider == "litellm":
+            return
+        toks = _extract_usage_tokens(usage, fallback_chars=input_chars + out_chars)
+        if provider in ("local", "ollama"):
+            self._token_tracker.record_local_tokens_saved(
+                toks, source=provider, count_request=True
+            )
+        else:
+            self._token_tracker.record_cloud_usage(provider, toks)
+
     def generate(
         self,
         messages: Sequence[Message],
@@ -881,13 +938,23 @@ class DualGearEngine(InferenceEngine):
         model: str = "",
         temperature: float = 0.7,
         max_tokens: int = 1024,
+        prefer_local_simple: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         multimodal = _needs_multimodal(messages)
+        input_chars = _prompt_char_count(messages)
+        simple_local = bool(
+            prefer_local_simple
+            and not kwargs.get("tools")
+            and not multimodal
+            and input_chars < 2400
+        )
         last_exc: Exception | None = None
         provider_errors: list[str] = []
         t_gen = time.monotonic()
-        for provider in self._provider_order(multimodal=multimodal):
+        for provider in self._provider_order(
+            multimodal=multimodal, prefer_local_simple=simple_local
+        ):
             try:
                 res: Dict[str, Any] | None = None
                 fallback_model = ""
@@ -1000,14 +1067,21 @@ class DualGearEngine(InferenceEngine):
                     )
                 if res is not None:
                     self.last_latency_ms = round((time.monotonic() - t_gen) * 1000.0, 1)
+                    out_chars = 0
+                    usage = None
                     if isinstance(res, dict):
                         resolved = str(res.get("model") or fallback_model or "")
                         if resolved:
                             self.last_model_used = resolved
                             res.setdefault("model", resolved)
                         res.setdefault("latency_ms", self.last_latency_ms)
+                        out_chars = len(str(res.get("content") or ""))
+                        usage = res.get("usage")
                     elif fallback_model:
                         self.last_model_used = fallback_model
+                    self._record_provider_tokens(
+                        provider, usage, input_chars, out_chars
+                    )
                     return res
             except Exception as exc:
                 last_exc = exc
@@ -1029,6 +1103,7 @@ class DualGearEngine(InferenceEngine):
         model: str = "",
         temperature: float = 0.7,
         max_tokens: int = 1024,
+        prefer_local_simple: bool = False,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
         async for chunk in self.stream_full(
@@ -1036,6 +1111,7 @@ class DualGearEngine(InferenceEngine):
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            prefer_local_simple=prefer_local_simple,
             **kwargs,
         ):
             if chunk.content:
@@ -1048,15 +1124,39 @@ class DualGearEngine(InferenceEngine):
         model: str = "",
         temperature: float = 0.7,
         max_tokens: int = 1024,
+        prefer_local_simple: bool = False,
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
         multimodal = _needs_multimodal(messages)
+        input_chars = _prompt_char_count(messages)
+        simple_local = bool(
+            prefer_local_simple
+            and not kwargs.get("tools")
+            and not multimodal
+            and input_chars < 2400
+        )
+        if simple_local:
+            now = time.monotonic()
+            cache = getattr(self, "_local_probe_cache", {})
+            local_url = os.environ.get("LOCAL_LLM_BASE_URL", "").strip()
+            if (
+                local_url
+                and self._local is not None
+                and (local_url not in cache or now >= cache[local_url][0])
+            ):
+                await asyncio.to_thread(self._local_reachable_fast)
+            if self._ollama_host not in cache or now >= cache[self._ollama_host][0]:
+                await asyncio.to_thread(self._ollama_reachable_fast)
         last_exc: Exception | None = None
         provider_errors: list[str] = []
         t_stream = time.monotonic()
-        for provider in self._provider_order(multimodal=multimodal):
+        for provider in self._provider_order(
+            multimodal=multimodal, prefer_local_simple=simple_local
+        ):
             emitted = False
             completed = False
+            out_chars = 0
+            stream_usage: Any = None
             try:
                 if provider == "litellm":
                     bridge = self._get_litellm_bridge()
@@ -1068,6 +1168,7 @@ class DualGearEngine(InferenceEngine):
                             tools=kwargs.get("tools"),
                             tool_choice=kwargs.get("tool_choice"),
                             multimodal=multimodal,
+                            prefer_local_simple=False,
                         ):
                             emitted = True
                             yield ch
@@ -1092,12 +1193,19 @@ class DualGearEngine(InferenceEngine):
                             **kwargs,
                         ):
                             emitted = True
+                            if ch.content:
+                                out_chars += len(ch.content)
+                            if ch.usage is not None:
+                                stream_usage = ch.usage
                             yield ch
                     finally:
                         if emitted:
                             self.last_model_used = groq_model
                             self.last_latency_ms = round(
                                 (time.monotonic() - t_stream) * 1000.0, 1
+                            )
+                            self._record_provider_tokens(
+                                provider, stream_usage, input_chars, out_chars
                             )
                     if emitted:
                         return
@@ -1117,8 +1225,12 @@ class DualGearEngine(InferenceEngine):
                     )
                     if res.get("content"):
                         emitted = True
+                        out_chars += len(str(res["content"]))
                         yield StreamChunk(content=res["content"])
                     emitted = True
+                    self._record_provider_tokens(
+                        provider, res.get("usage"), input_chars, out_chars
+                    )
                     yield StreamChunk(
                         tool_calls=res.get("tool_calls"),
                         finish_reason=res.get("finish_reason", "stop"),
@@ -1136,6 +1248,10 @@ class DualGearEngine(InferenceEngine):
                             **kwargs,
                         ):
                             emitted = True
+                            if ch.content:
+                                out_chars += len(ch.content)
+                            if ch.usage is not None:
+                                stream_usage = ch.usage
                             yield ch
                         completed = True
                     finally:
@@ -1143,6 +1259,9 @@ class DualGearEngine(InferenceEngine):
                             self.last_model_used = oai_m
                             self.last_latency_ms = round(
                                 (time.monotonic() - t_stream) * 1000.0, 1
+                            )
+                            self._record_provider_tokens(
+                                provider, stream_usage, input_chars, out_chars
                             )
                     return
                 elif provider == "openrouter":
@@ -1160,6 +1279,10 @@ class DualGearEngine(InferenceEngine):
                             **{k: v for k, v in kwargs.items() if k != "num_ctx"},
                         ):
                             emitted = True
+                            if ch.content:
+                                out_chars += len(ch.content)
+                            if ch.usage is not None:
+                                stream_usage = ch.usage
                             yield ch
                         completed = True
                     finally:
@@ -1167,6 +1290,9 @@ class DualGearEngine(InferenceEngine):
                             self.last_model_used = or_m
                             self.last_latency_ms = round(
                                 (time.monotonic() - t_stream) * 1000.0, 1
+                            )
+                            self._record_provider_tokens(
+                                provider, stream_usage, input_chars, out_chars
                             )
                     return
                 elif provider == "local":
@@ -1193,10 +1319,13 @@ class DualGearEngine(InferenceEngine):
                                     max_tokens=stream_max_tokens,
                                     **local_kw,
                                 ):
+                                    if ch.usage is not None:
+                                        stream_usage = ch.usage
                                     if ch.content:
                                         cleaned = think_filter.feed(ch.content)
                                         if cleaned:
                                             emitted = True
+                                            out_chars += len(cleaned)
                                             yield StreamChunk(
                                                 content=cleaned,
                                                 tool_calls=ch.tool_calls,
@@ -1230,6 +1359,7 @@ class DualGearEngine(InferenceEngine):
                         tail_txt = think_filter.flush()
                         if tail_txt:
                             emitted = True
+                            out_chars += len(tail_txt)
                             yield StreamChunk(content=tail_txt)
                         completed = True
                     finally:
@@ -1237,6 +1367,9 @@ class DualGearEngine(InferenceEngine):
                             self.last_model_used = local_model
                             self.last_latency_ms = round(
                                 (time.monotonic() - t_stream) * 1000.0, 1
+                            )
+                            self._record_provider_tokens(
+                                provider, stream_usage, input_chars, out_chars
                             )
                     return
                 elif provider == "ollama":
@@ -1256,6 +1389,10 @@ class DualGearEngine(InferenceEngine):
                             **ol_kw,
                         ):
                             emitted = True
+                            if ch.content:
+                                out_chars += len(ch.content)
+                            if ch.usage is not None:
+                                stream_usage = ch.usage
                             yield ch
                         completed = True
                     finally:
@@ -1263,6 +1400,9 @@ class DualGearEngine(InferenceEngine):
                             self.last_model_used = ol_model
                             self.last_latency_ms = round(
                                 (time.monotonic() - t_stream) * 1000.0, 1
+                            )
+                            self._record_provider_tokens(
+                                provider, stream_usage, input_chars, out_chars
                             )
                     return
             except Exception as exc:

@@ -81,6 +81,31 @@ def _reload_engines_from_env(st: Any) -> None:
             eng.reload_from_env()
 
 
+def _read_token_stats(st: Any) -> dict[str, Any]:
+    llm = getattr(getattr(st, "orchestrator", None), "llm", None)
+    for candidate in (
+        llm,
+        getattr(llm, "_engine", None),
+        getattr(st, "oj_engine", None),
+    ):
+        if candidate is None:
+            continue
+        fn = getattr(candidate, "get_token_stats", None)
+        if callable(fn):
+            try:
+                stats = fn()
+                if isinstance(stats, dict):
+                    return stats
+            except Exception:
+                pass
+    return {
+        "cloud_tokens_used": 0,
+        "local_tokens_saved": 0,
+        "provider_requests": {},
+        "active_cooldowns": {},
+    }
+
+
 def _read_telemetry_slow_stats(store: Any, trace_store: Any) -> dict[str, Any]:
     knowledge_chunks = 0
     pending_oj = 0
@@ -206,6 +231,7 @@ class RuntimePatch(BaseModel):
     agent_mode: str | None = None
     tts_provider: str | None = None
     offline_mode: bool | None = None
+    eco_unlimited_mode: bool | None = None
     llm_provider: str | None = None
     ollama_model: str | None = None
 
@@ -435,6 +461,10 @@ def create_hud_bridge_router() -> APIRouter:
             "target_window": st.window_tracker.last_title[:42],
             "keep_awake_enabled": cfg.runtime.keep_awake_enabled,
             "offline_mode": cfg.runtime.offline_mode,
+            "eco_unlimited_mode": bool(
+                getattr(cfg.runtime, "eco_unlimited_mode", False)
+            ),
+            "token_stats": _read_token_stats(st),
             "ollama_online": bool(ollama_st.get("online")),
             "ollama_model": ollama_st.get("active_model", cfg.ollama_model),
             "scribe_active": st.meeting_scribe.is_active,
@@ -473,6 +503,9 @@ def create_hud_bridge_router() -> APIRouter:
             "live_copilot_active": st.gemini_live.is_active,
             "keep_awake_enabled": cfg.runtime.keep_awake_enabled,
             "offline_mode": cfg.runtime.offline_mode,
+            "eco_unlimited_mode": bool(
+                getattr(cfg.runtime, "eco_unlimited_mode", False)
+            ),
             "active_provider": st.orchestrator.llm.active_provider_name(),
             "has_llm_key": st.orchestrator.llm.active_provider_name() != "unconfigured",
             "tool_count": len(st.registry.all_tools()),
@@ -770,6 +803,8 @@ def create_hud_bridge_router() -> APIRouter:
         if patch.ollama_model is not None and patch.ollama_model.strip():
             cfg.ollama_model = patch.ollama_model.strip()
             llm_changed = True
+        if patch.eco_unlimited_mode is not None:
+            cfg.runtime.eco_unlimited_mode = bool(patch.eco_unlimited_mode)
 
         env_persist: dict[str, str] = {}
         if patch.tts_enabled is not None:
@@ -802,10 +837,19 @@ def create_hud_bridge_router() -> APIRouter:
                 st.orchestrator, "agent_mode", cfg.agent_mode
             )
             os.environ["AGENT_MODE"] = env_persist["AGENT_MODE"]
+        if patch.eco_unlimited_mode is not None:
+            eco_val = (
+                "true"
+                if bool(getattr(cfg.runtime, "eco_unlimited_mode", False))
+                else "false"
+            )
+            env_persist["ECO_UNLIMITED_MODE"] = eco_val
+            os.environ["ECO_UNLIMITED_MODE"] = eco_val
 
         saved_provider = cfg.llm_provider
         saved_ollama = cfg.ollama_model
         saved_offline = cfg.runtime.offline_mode
+        saved_eco = bool(getattr(cfg.runtime, "eco_unlimited_mode", False))
         if env_persist and not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 cfg.save_env_updates(env_persist)
@@ -814,6 +858,11 @@ def create_hud_bridge_router() -> APIRouter:
         cfg.llm_provider = saved_provider
         cfg.ollama_model = saved_ollama
         cfg.runtime.offline_mode = saved_offline
+        if (
+            hasattr(cfg.runtime, "eco_unlimited_mode")
+            or patch.eco_unlimited_mode is not None
+        ):
+            cfg.runtime.eco_unlimited_mode = saved_eco
 
         if llm_changed:
             _reload_engines_from_env(st)
@@ -825,7 +874,7 @@ def create_hud_bridge_router() -> APIRouter:
             tts=cfg.runtime.tts_enabled,
             wake_word=cfg.runtime.wake_word_enabled,
         )
-        return {
+        runtime_payload = {
             "dnd_enabled": cfg.runtime.dnd_enabled,
             "tts_enabled": cfg.runtime.tts_enabled,
             "wake_word_enabled": cfg.runtime.wake_word_enabled,
@@ -846,9 +895,12 @@ def create_hud_bridge_router() -> APIRouter:
             "agent_mode": getattr(st.orchestrator, "agent_mode", "jarvis_desktop"),
             "tts_provider": cfg.tts_provider,
             "offline_mode": cfg.runtime.offline_mode,
+            "eco_unlimited_mode": saved_eco,
             "llm_provider": cfg.llm_provider,
             "ollama_model": cfg.ollama_model,
         }
+        await st.bus.emit("runtime_update", **runtime_payload)
+        return runtime_payload
 
     @router.post("/api/timers/cancel")
     async def cancel_timer_api(

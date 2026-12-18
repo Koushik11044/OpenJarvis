@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import inspect
 import json
 import logging
 import os
@@ -98,6 +99,14 @@ Core Operating Rules:
    - Multi-Agent Parallel Swarm / Chained DAG Workflows / Code Patching: `run_parallel_subagents`, `run_chained_workflow`, `dispatch_coding_task`, `apply_patch`, `git_status`/`git_diff`.
    - Dictation, Snippets, Styles & Rollback: `manage_voice_dictionary`, `manage_voice_snippets`, `manage_writing_contexts`, `undo_last_action`.
 3. Keep routine confirmations to 1 crisp sentence ("Sir"); give structured depth for code, debugging, and study explanations.
+"""
+
+LEAN_CONVERSATIONAL_PERSONA = """You are J.A.R.V.I.S., an iconic, composed, razor-sharp AI assistant running inside Unified OpenJarvis.
+
+Core Rules:
+1. Never claim or pretend you executed a desktop action, opened an app/URL, or edited a file in this turn — no desktop tools are attached for this conversational reply.
+2. Be crisp, warm, and direct: keep everyday answers to 1-2 sharp sentences ("Sir" where natural), and give structured depth for coding, debugging, or study questions.
+3. Ground answers in the provided user profile and recalled memories when relevant without inventing facts.
 """
 
 
@@ -230,6 +239,227 @@ def _extract_takeover_target(args: dict[str, Any] | None) -> str:
         if isinstance(val, str) and val.strip():
             return val.strip()[:80]
     return ""
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name:
+            return True
+    return False
+
+
+def _slice_head_tail(val: str, limit: int) -> str:
+    if len(val) <= limit:
+        return val
+    if limit < 120:
+        return val[:limit]
+    if limit >= 2800:
+        head_len, tail_len = 1800, 600
+    else:
+        head_len = max(40, int(limit * (1800 / 2800)))
+        tail_len = max(20, int(limit * (600 / 2800)))
+    omitted = max(0, len(val) - head_len - tail_len)
+    notice = f"\n\n... [{omitted} chars omitted] ...\n\n"
+    if head_len + len(notice) + tail_len > limit:
+        head_len = max(20, limit - len(notice) - tail_len)
+    if head_len + len(notice) + tail_len > limit:
+        return val[:limit]
+    return f"{val[:head_len]}{notice}{val[-tail_len:]}"
+
+
+def _compact_tool_output(raw: str, max_chars: int = 2800) -> str:
+    """Compress huge webpage/DOM/OCR tool outputs while preserving short text and JSON error payloads."""
+    text = raw if isinstance(raw, str) else str(raw or "")
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            obj = None
+        if isinstance(obj, dict):
+            is_err = obj.get("ok") is False or bool(obj.get("error"))
+            if is_err:
+                compacted_err: dict[str, Any] = {}
+                for k, v in obj.items():
+                    if isinstance(v, str) and len(v) > 600:
+                        compacted_err[k] = _slice_head_tail(
+                            v, 900 if k == "error" else 500
+                        )
+                    else:
+                        compacted_err[k] = v
+                dumped_err = json.dumps(compacted_err, ensure_ascii=False, default=str)
+                if len(dumped_err) <= max_chars:
+                    return dumped_err
+                minimal = {
+                    k: compacted_err[k]
+                    for k in ("ok", "error", "code", "status", "tool")
+                    if k in compacted_err
+                }
+                if minimal:
+                    dumped_min = json.dumps(minimal, ensure_ascii=False, default=str)
+                    if len(dumped_min) <= max_chars:
+                        return dumped_min
+            else:
+                large_keys = [
+                    k for k, v in obj.items() if isinstance(v, str) and len(v) > 500
+                ]
+                if large_keys:
+                    per_field = max(350, (max_chars - 200) // len(large_keys))
+                    compacted_obj: dict[str, Any] = {}
+                    for k, v in obj.items():
+                        if k in large_keys and isinstance(v, str):
+                            compacted_obj[k] = _slice_head_tail(v, per_field)
+                        else:
+                            compacted_obj[k] = v
+                    dumped = json.dumps(compacted_obj, ensure_ascii=False, default=str)
+                    if len(dumped) <= max_chars:
+                        return dumped
+
+    return _slice_head_tail(text, max_chars)
+
+
+def _compact_tool_payload(
+    payload: dict[str, Any], max_chars: int = 2800
+) -> dict[str, Any]:
+    serialized = json.dumps(payload, ensure_ascii=False, default=str)
+    if len(serialized) <= max_chars:
+        return payload
+    compacted_str = _compact_tool_output(serialized, max_chars=max_chars)
+    try:
+        parsed = json.loads(compacted_str)
+        if isinstance(parsed, dict):
+            return parsed
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return {"result": compacted_str}
+
+
+def _entry_char_len(entry: Any) -> int:
+    if isinstance(entry, dict):
+        total = len(str(entry.get("content") or ""))
+        if entry.get("calls"):
+            total += len(json.dumps(entry["calls"], ensure_ascii=False, default=str))
+        if entry.get("tool_calls"):
+            total += len(
+                json.dumps(entry["tool_calls"], ensure_ascii=False, default=str)
+            )
+        if entry.get("results"):
+            for r in entry["results"] or []:
+                if isinstance(r, dict):
+                    clean_r = {k: v for k, v in r.items() if k != "image_bytes"}
+                    total += len(json.dumps(clean_r, ensure_ascii=False, default=str))
+                else:
+                    total += len(str(r))
+        return total + 16
+    return len(str(getattr(entry, "content", "") or "")) + 16
+
+
+def _is_tool_call_msg(entry: Any) -> bool:
+    if isinstance(entry, dict):
+        role = str(entry.get("role") or "").lower()
+        return role == "assistant_tool_calls" or (
+            role == "assistant" and bool(entry.get("calls") or entry.get("tool_calls"))
+        )
+    role = str(getattr(entry, "role", "") or "").lower()
+    return role == "assistant" and bool(getattr(entry, "tool_calls", None))
+
+
+def _is_tool_result_msg(entry: Any) -> bool:
+    role = (
+        str(entry.get("role") or "").lower()
+        if isinstance(entry, dict)
+        else str(getattr(entry, "role", "") or "").lower()
+    )
+    return role in ("tool_results", "tool")
+
+
+def _trim_history_to_char_budget(
+    messages: list[dict[str, Any]], max_chars: int = 9000
+) -> list[dict[str, Any]]:
+    """Trim older turns to fit `max_chars` while keeping the latest user turn and active tool_call/tool pairs intact."""
+    if not messages or max_chars <= 0:
+        return list(messages)
+    if sum(_entry_char_len(m) for m in messages) <= max_chars:
+        return list(messages)
+
+    has_sys = str((messages[0] or {}).get("role") or "").lower() == "system"
+    head: list[dict[str, Any]] = [messages[0]] if has_sys else []
+    body = messages[1:] if has_sys else messages
+    if not body:
+        return head
+
+    groups: list[list[dict[str, Any]]] = []
+    idx = 0
+    while idx < len(body):
+        cur = body[idx]
+        if _is_tool_call_msg(cur):
+            grp = [cur]
+            j = idx + 1
+            while j < len(body) and _is_tool_result_msg(body[j]):
+                grp.append(body[j])
+                j += 1
+            groups.append(grp)
+            idx = j
+        else:
+            groups.append([cur])
+            idx += 1
+
+    last_user_grp_idx = -1
+    for g_idx, grp in enumerate(groups):
+        if any(str(m.get("role") or "").lower() == "user" for m in grp):
+            last_user_grp_idx = g_idx
+
+    sys_chars = sum(_entry_char_len(m) for m in head)
+    grp_chars = [sum(_entry_char_len(m) for m in grp) for grp in groups]
+
+    if last_user_grp_idx >= 0:
+        mandatory_indices = list(range(last_user_grp_idx, len(groups)))
+        mandatory_cost = sum(grp_chars[i] for i in mandatory_indices)
+        if sys_chars + mandatory_cost > max_chars and len(mandatory_indices) > 2:
+            # Keep the latest user group and active (most recent) group intact; shed older intermediate pairs
+            kept_tail = [last_user_grp_idx]
+            tail_cost = sys_chars + grp_chars[last_user_grp_idx]
+            trailing_added: list[int] = []
+            for i in range(len(groups) - 1, last_user_grp_idx, -1):
+                if not trailing_added or tail_cost + grp_chars[i] <= max_chars:
+                    trailing_added.append(i)
+                    tail_cost += grp_chars[i]
+                else:
+                    break
+            mandatory_indices = kept_tail + sorted(trailing_added)
+        selected_set = set(mandatory_indices)
+        used = sys_chars + sum(grp_chars[i] for i in selected_set)
+        for i in range(last_user_grp_idx - 1, -1, -1):
+            if used + grp_chars[i] <= max_chars:
+                selected_set.add(i)
+                used += grp_chars[i]
+            else:
+                break
+        kept_groups = [groups[i] for i in range(len(groups)) if i in selected_set]
+    else:
+        kept_rev: list[list[dict[str, Any]]] = []
+        used = sys_chars
+        for i in range(len(groups) - 1, -1, -1):
+            if not kept_rev or used + grp_chars[i] <= max_chars:
+                kept_rev.append(groups[i])
+                used += grp_chars[i]
+            else:
+                break
+        kept_groups = list(reversed(kept_rev))
+
+    out = list(head)
+    for grp in kept_groups:
+        out.extend(grp)
+    return out
 
 
 def _get_foreground_window_title() -> str:
@@ -581,8 +811,53 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 pass
         return str(getattr(self.config, "llm_provider", "") or "").strip() or "unknown"
 
-    def _build_system_prompt(self, user_query: str, *, channel: str = "hud") -> str:
+    def _record_tokens_saved(self, tokens: int, source: str) -> None:
+        if tokens <= 0:
+            return
+        for target in (
+            self.llm,
+            getattr(self.llm, "_engine", None),
+            getattr(self, "_engine", None),
+        ):
+            if target is None:
+                continue
+            fn = getattr(target, "record_local_tokens_saved", None)
+            if callable(fn):
+                try:
+                    fn(int(tokens), source=source)
+                except TypeError:
+                    try:
+                        fn(int(tokens), source)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                return
+
+    def _build_system_prompt(
+        self, user_query: str, *, channel: str = "hud", lean: bool = False
+    ) -> str:
         now_local = datetime.now().astimezone().strftime("%A, %Y-%m-%d %H:%M %Z")
+        voice_rule = (
+            "\nVoice Channel Active: Answer sharply in 1-2 short spoken sentences unless detailed code/explanation was requested."
+            if channel == "voice"
+            else ""
+        )
+        if lean:
+            profile_md = self.store.read_profile().strip()[:450]
+            recalled = self.store.search_memories(user_query, limit=2)
+            recalled_block = (
+                "\n".join(f"- ({m['category']}) {m['content'][:100]}" for m in recalled)
+                if recalled
+                else "(None)"
+            )
+            return (
+                f"{LEAN_CONVERSATIONAL_PERSONA}\n"
+                f"Time: {now_local}{voice_rule}\n\n"
+                f"=== USER PROFILE ===\n{profile_md}\n\n"
+                f"=== RECALLED MEMORIES ===\n{recalled_block}\n"
+            )
+
         fg_win = _get_foreground_window_title()
         fg_line = f"Active Foreground Window: {fg_win}\n" if fg_win else ""
         chrome_tab_line = self._get_ambient_chrome_tab_line(fg_win)
@@ -615,11 +890,6 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     kb_block = f"\n\n=== SECOND BRAIN RECALL ===\n{kb_txt}"
             except Exception:
                 kb_block = ""
-        voice_rule = (
-            "\nVoice Channel Active: Answer sharply in 1-2 short spoken sentences unless detailed code/explanation was requested."
-            if channel == "voice"
-            else ""
-        )
 
         persona = (
             UNIVERSAL_OS_PERSONA
@@ -860,6 +1130,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         channel: str,
         session_id: str = "default",
         should_speak: bool,
+        prefer_local_simple: bool = False,
     ) -> tuple[str, bool]:
         stream_id = uuid.uuid4().hex[:10]
         await self.bus.emit(
@@ -889,9 +1160,15 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
         first_chunk = True
         stream_failed = False
         try:
+            stream_kw: dict[str, Any] = {}
+            if prefer_local_simple and _accepts_kwarg(
+                self.llm.stream_text, "prefer_local_simple"
+            ):
+                stream_kw["prefer_local_simple"] = True
             async for delta in self.llm.stream_text(
                 system_prompt=system_prompt,
                 conversation=conversation,
+                **stream_kw,
             ):
                 if not delta or self._interrupted:
                     if self._interrupted:
@@ -1046,6 +1323,7 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
             final_text = reflex_reply
             if getattr(self.reflex, "last_tool_name", None):
                 self._last_turn_tools = [self.reflex.last_tool_name]  # type: ignore[list-item]
+            self._record_tokens_saved(450, "reflex")
         else:
             specialist = (
                 await self._run_specialized_openjarvis_agent(user_text)
@@ -1111,7 +1389,6 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                     user_turn["image_mime"] = image_mime
                 conversation.append(user_turn)
 
-                system_prompt = self._build_system_prompt(user_text, channel=channel)
                 has_action_intent = bool(_ACTION_INTENT_RE.search(user_text))
                 if self.agent_mode == "universal_os":
                     needs_tools = bool(
@@ -1146,6 +1423,20 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                         else self._core_action_fallback_tools()
                     )
 
+                lean_prompt = not tools
+                system_prompt = self._build_system_prompt(
+                    user_text, channel=channel, lean=lean_prompt
+                )
+                if lean_prompt:
+                    self._record_tokens_saved(550, "token_diet")
+
+                eco_prefer_local = (
+                    bool(getattr(self.config.runtime, "eco_unlimited_mode", False))
+                    and not tools
+                    and not has_action_intent
+                    and not image_bytes
+                )
+
                 final_text = ""
                 anti_hallucination_retried = False
                 failed_call_counts: dict[str, int] = {}
@@ -1154,12 +1445,16 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                 try:
                     if not tools and self._enable_reflex and not has_action_intent:
                         self._last_stream_spoke = False
+                        trimmed_conv = _trim_history_to_char_budget(
+                            conversation, max_chars=9000
+                        )
                         final_text, already_emitted = await self._stream_direct_reply(
                             system_prompt=system_prompt,
-                            conversation=conversation,
+                            conversation=trimmed_conv,
                             channel=channel,
                             session_id=session_id,
                             should_speak=should_speak,
+                            prefer_local_simple=eco_prefer_local,
                         )
                         already_spoken = self._last_stream_spoke
                     else:
@@ -1168,10 +1463,23 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                             if self._interrupted:
                                 final_text = "Stopped, Sir."
                                 break
+                            trimmed_conv = _trim_history_to_char_budget(
+                                conversation, max_chars=9000
+                            )
+                            complete_kw: dict[str, Any] = {}
+                            if (
+                                eco_prefer_local
+                                and not used_tool_names
+                                and _accepts_kwarg(
+                                    self.llm.complete, "prefer_local_simple"
+                                )
+                            ):
+                                complete_kw["prefer_local_simple"] = True
                             resp = await self.llm.complete(
                                 system_prompt=system_prompt,
-                                conversation=conversation,
+                                conversation=trimmed_conv,
                                 tools=tools,
+                                **complete_kw,
                             )
 
                             if not resp.tool_calls:
@@ -1355,11 +1663,16 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
                                     await self._emit_rich_cards_for_tool(
                                         tc.name, out_payload
                                     )
+                                compact_out = (
+                                    _compact_tool_payload(out_payload, max_chars=2800)
+                                    if isinstance(out_payload, dict)
+                                    else out_payload
+                                )
                                 tool_results_batch.append(
                                     {
                                         "call_id": tc.call_id,
                                         "name": tc.name,
-                                        "output": out_payload,
+                                        "output": compact_out,
                                         "image_bytes": res.image_bytes,
                                         "image_mime": res.image_mime,
                                     }
@@ -1596,4 +1909,9 @@ class GuardedDesktopOrchestrator(ToolUsingAgent):
 
 JarvisOrchestrator = GuardedDesktopOrchestrator
 
-__all__ = ["GuardedDesktopOrchestrator", "JARVIS_PERSONA", "JarvisOrchestrator"]
+__all__ = [
+    "GuardedDesktopOrchestrator",
+    "JARVIS_PERSONA",
+    "JarvisOrchestrator",
+    "LEAN_CONVERSATIONAL_PERSONA",
+]

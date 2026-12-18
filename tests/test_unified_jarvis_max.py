@@ -4109,3 +4109,464 @@ def test_mark_xii_router_cooldown_freefall_chrome_and_hud_health(
     assert "Chrome extension optional" in health_out["unlinked"]["title"]
     assert health_out["authErr"]["className"] == "health-dot state-degraded"
     assert "Chrome Bridge token mismatch" in health_out["authErr"]["title"]
+
+
+def test_mark_xiii_token_diet_reflex_key_pool_eco_and_stark_hud(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Mark XIII key pool rotation, ECO ∞ mode, token diet, AST/hw reflexes, telemetry, and Stark HUD."""
+    import asyncio
+    import json
+    import os
+    import re
+    import shutil
+    import subprocess
+    import time as py_time
+    from collections import namedtuple
+    from types import SimpleNamespace
+
+    import psutil
+
+    from openjarvis.agents.guarded_desktop import (
+        JARVIS_PERSONA,
+        LEAN_CONVERSATIONAL_PERSONA,
+        _compact_tool_output,
+        _trim_history_to_char_budget,
+    )
+    from openjarvis.engine.litellm_router import (
+        LiteLLMRouterBridge,
+        TokenBudgetTracker,
+        _parse_key_pool,
+    )
+    from openjarvis.win32_hands.bus import EventBus
+    from openjarvis.win32_hands.llm_compat import LLMRouter
+    from openjarvis.win32_hands.permissions import PermissionGate, ToolRegistry
+    from openjarvis.win32_hands.reflex import LocalReflexEngine, _safe_eval_math_expr
+
+    # 1. Multi-key pool deduplication, group ordering, 429 rotation, and TokenBudgetTracker
+    for var in (
+        "GROQ_API_KEY",
+        "GROQ_API_KEYS",
+        "CEREBRAS_API_KEY",
+        "CEREBRAS_API_KEYS",
+        "NVIDIA_API_KEY",
+        "NVIDIA_API_KEYS",
+        "GEMINI_API_KEY",
+        "GEMINI_API_KEYS",
+        "OPENROUTER_API_KEY",
+        "OPENROUTER_API_KEYS",
+        "OPENAI_API_KEY",
+        "FREE_LLM_BASE_URL",
+        "LOCAL_LLM_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("LLM_PROVIDER", "litellm")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_pool_1")
+    monkeypatch.setenv("GROQ_API_KEYS", "gsk_pool_1, gsk_pool_2 , gsk_pool_1")
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    monkeypatch.setenv("CEREBRAS_API_KEYS", "csk_pool_1,csk_pool_2")
+    monkeypatch.setenv("NVIDIA_API_KEYS", "nv_pool_1,nv_pool_2")
+    monkeypatch.setenv("GEMINI_API_KEYS", "gem_pool_1,gem_pool_2")
+    monkeypatch.setenv("OPENROUTER_API_KEYS", "or_pool_1,or_pool_2")
+
+    assert _parse_key_pool("GROQ_API_KEY", "GROQ_API_KEYS") == [
+        "gsk_pool_1",
+        "gsk_pool_2",
+    ]
+    tracker = TokenBudgetTracker()
+    bridge = LiteLLMRouterBridge(tracker=tracker)
+    groups = bridge.configured_groups()
+    expected_prefix = [
+        "groq-primary",
+        "groq-primary-k2",
+        "groq-backup",
+        "groq-backup-k2",
+        "cerebras-tier",
+        "cerebras-tier-k2",
+        "nvidia-nim-tier",
+        "nvidia-nim-tier-k2",
+        "gemini-tier",
+        "gemini-tier-k2",
+        "openrouter-tier",
+        "openrouter-tier-k2",
+    ]
+    for g in expected_prefix:
+        assert g in groups
+    for idx_g in range(len(expected_prefix) - 1):
+        assert groups.index(expected_prefix[idx_g]) < groups.index(
+            expected_prefix[idx_g + 1]
+        )
+
+    router_obj = bridge._ensure_router()
+    pool_calls: list[str] = []
+
+    def _pool_completion(**kw: Any) -> Any:
+        grp = str(kw["model"])
+        pool_calls.append(grp)
+        if grp == "groq-primary":
+            exc = RuntimeError("HTTP 429 rate limit")
+            exc.status_code = 429  # type: ignore[attr-defined]
+            raise exc
+        if grp == "local-mx330" and kw.get("_fail_local"):
+            raise RuntimeError("local offline")
+        return SimpleNamespace(
+            model=f"resolved/{grp}",
+            usage=SimpleNamespace(total_tokens=42),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=f"Reply from {grp}", tool_calls=[]),
+                    finish_reason="stop",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(router_obj, "completion", _pool_completion)
+    r_pool = bridge.generate([Message(role=Role.USER, content="hi")], tools=None)
+    assert r_pool["content"] == "Reply from groq-primary-k2"
+    assert pool_calls == ["groq-primary", "groq-primary-k2"]
+    assert "groq-primary" in bridge.active_cooldowns()
+    stats_after_pool = bridge.get_token_stats()
+    assert stats_after_pool["cloud_tokens_used"] == 42
+    assert stats_after_pool["provider_requests"]["groq-primary-k2"] == 1
+
+    # 2. ECO ∞ prefer_local_simple routing + fallback + DualGearEngine & LLMRouter forwarding
+    monkeypatch.setenv("LOCAL_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+    bridge.clear_cooldowns()
+    router_obj = bridge._ensure_router()
+
+    def _eco_completion(**kw: Any) -> Any:
+        grp = str(kw["model"])
+        pool_calls.append(grp)
+        return SimpleNamespace(
+            model=f"resolved/{grp}",
+            usage=SimpleNamespace(total_tokens=42),
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content=f"Reply from {grp}", tool_calls=[]),
+                    finish_reason="stop",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(router_obj, "completion", _eco_completion)
+    monkeypatch.setattr(bridge, "_local_reachable_fast", lambda: True)
+    pool_calls.clear()
+    r_eco = bridge.generate(
+        [Message(role=Role.USER, content="quick greeting")],
+        tools=None,
+        prefer_local_simple=True,
+    )
+    assert r_eco["content"] == "Reply from local-mx330"
+    assert pool_calls == ["local-mx330"]
+    assert bridge.get_token_stats()["local_tokens_saved"] == 42
+    assert bridge.get_token_stats()["provider_requests"]["local-mx330"] == 1
+
+    # Long prompts (>=2400 chars) or tool turns keep cloud-first ordering
+    long_msg = [Message(role=Role.USER, content="x" * 2500)]
+    pool_calls.clear()
+    r_long = bridge.generate(long_msg, tools=None, prefer_local_simple=True)
+    assert r_long["content"] == "Reply from groq-primary"
+    assert pool_calls == ["groq-primary"]
+
+    # Local error falls back to cloud seamlessly
+    def _local_err_then_cloud(**kw: Any) -> Any:
+        grp = str(kw["model"])
+        if grp == "local-mx330":
+            pool_calls.append(grp)
+            raise RuntimeError("local timeout")
+        return _eco_completion(model=grp)
+
+    monkeypatch.setattr(router_obj, "completion", _local_err_then_cloud)
+    pool_calls.clear()
+    r_fb = bridge.generate(
+        [Message(role=Role.USER, content="short")],
+        tools=None,
+        prefer_local_simple=True,
+    )
+    assert r_fb["content"] == "Reply from groq-primary"
+    assert pool_calls == ["local-mx330", "groq-primary"]
+
+    dg = DualGearEngine()
+    monkeypatch.setattr(dg, "_local_reachable_fast", lambda: True)
+    monkeypatch.setattr(dg, "_ollama_reachable_fast", lambda: False)
+    assert dg._provider_order(multimodal=False, prefer_local_simple=True)[0] == "local"
+    assert dg._provider_order(multimodal=True, prefer_local_simple=True)[0] != "local"
+    dg.close()
+
+    # LLMRouter buffers pre-engine savings & forwards prefer_local_simple safely
+    cfg_eco = JarvisConfig(groq_api_key="gsk_test", llm_provider="groq")
+    compat_router = LLMRouter(cfg_eco)
+    compat_router.record_local_tokens_saved(120, source="reflex")
+    assert compat_router.get_token_stats()["local_tokens_saved"] == 120
+    seen_kw: list[dict[str, Any]] = []
+
+    class _FakeEng:
+        def reload_from_env(self) -> None:
+            return None
+
+        def record_local_tokens_saved(
+            self, tokens: int, source: str = "reflex"
+        ) -> None:
+            seen_kw.append({"saved": (tokens, source)})
+
+        def generate(
+            self,
+            _msgs: Any,
+            *,
+            model: str = "",
+            temperature: float = 0.25,
+            max_tokens: int = 1024,
+            prefer_local_simple: bool = False,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            seen_kw.append({"prefer_local_simple": prefer_local_simple})
+            return {"content": "ok", "model": "local-test", "latency_ms": 1.0}
+
+    compat_router._engine = _FakeEng()  # type: ignore[assignment]
+    compat_router._env_fingerprint = None
+    asyncio.run(
+        compat_router.complete(
+            system_prompt="sys",
+            conversation=[{"role": "user", "content": "hi"}],
+            tools=[],
+            prefer_local_simple=True,
+        )
+    )
+    assert {"saved": (120, "reflex")} in seen_kw
+    assert {"prefer_local_simple": True} in seen_kw
+
+    # 3. Token diet helpers: _compact_tool_output & _trim_history_to_char_budget
+    assert _compact_tool_output("short output", max_chars=2800) == "short output"
+    huge_txt = ("A" * 2000) + ("M" * 2500) + ("Z" * 1000)
+    compacted_txt = _compact_tool_output(huge_txt, max_chars=2800)
+    assert len(compacted_txt) <= 2800
+    assert "chars omitted" in compacted_txt
+    assert compacted_txt.startswith("AAAA") and compacted_txt.endswith("ZZZZ")
+
+    err_json = json.dumps(
+        {"ok": False, "error": "Permission denied", "detail": "x" * 5000}
+    )
+    compacted_err = json.loads(_compact_tool_output(err_json, max_chars=2800))
+    assert compacted_err["ok"] is False
+    assert compacted_err["error"] == "Permission denied"
+
+    history = [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "old turn " + ("u" * 3000)},
+        {"role": "assistant", "content": "old reply " + ("a" * 3000)},
+        {
+            "role": "assistant_tool_calls",
+            "calls": [{"call_id": "tc1", "name": "read_window", "args": {}}],
+        },
+        {
+            "role": "tool_results",
+            "results": [{"call_id": "tc1", "name": "read_window", "output": "ok"}],
+        },
+        {"role": "user", "content": "latest user turn"},
+        {
+            "role": "assistant_tool_calls",
+            "calls": [{"call_id": "tc2", "name": "act_in_app", "args": {}}],
+        },
+        {
+            "role": "tool_results",
+            "results": [{"call_id": "tc2", "name": "act_in_app", "output": "done"}],
+        },
+    ]
+    trimmed = _trim_history_to_char_budget(history, max_chars=1200)
+    assert trimmed[0]["role"] == "system"
+    assert any(m.get("content") == "latest user turn" for m in trimmed)
+    for idx, msg in enumerate(trimmed):
+        if msg.get("role") == "assistant_tool_calls":
+            assert idx + 1 < len(trimmed) and trimmed[idx + 1]["role"] == "tool_results"
+        if msg.get("role") == "tool_results":
+            assert idx > 0 and trimmed[idx - 1]["role"] == "assistant_tool_calls"
+
+    # 4. AST math, date/time, and non-blocking psutil hardware reflexes
+    assert _safe_eval_math_expr("15% of 2400") == 360
+    assert _safe_eval_math_expr("calculate (48 * 12) + 4") == 580
+    assert _safe_eval_math_expr("2 ** 10") == 1024
+    assert _safe_eval_math_expr("__import__('os').system('calc')") is None
+    assert _safe_eval_math_expr("2 ** 500") is None
+    assert _safe_eval_math_expr("1 / 0") is None
+
+    store = UnifiedDesktopStore(
+        db_path=tmp_path / "mark_xiii.db",
+        profile_path=tmp_path / "PROFILE.md",
+    )
+    try:
+        r_bus = EventBus()
+        r_reg = ToolRegistry()
+        r_gate = PermissionGate(bus=r_bus)
+        reflex = LocalReflexEngine(registry=r_reg, gate=r_gate, store=store, bus=r_bus)
+
+        assert asyncio.run(reflex.try_execute("15% of 2400")) == "360, Sir."
+        assert asyncio.run(reflex.try_execute("calculate 48 * 12")) == "576, Sir."
+        time_ans = asyncio.run(reflex.try_execute("what time is it"))
+        date_ans = asyncio.run(reflex.try_execute("what's today's date"))
+        day_ans = asyncio.run(reflex.try_execute("what day is it today"))
+        assert time_ans and time_ans.startswith("It's ")
+        assert date_ans and date_ans.startswith("Today is ")
+        assert day_ans and day_ans.startswith("Today is ")
+
+        FakeBatt = namedtuple("FakeBatt", ["percent", "power_plugged"])
+        FakeVM = namedtuple("FakeVM", ["used", "total", "percent"])
+        monkeypatch.setattr(psutil, "sensors_battery", lambda: FakeBatt(84.0, True))
+        monkeypatch.setattr(psutil, "cpu_percent", lambda interval=None: 12.5)
+        monkeypatch.setattr(
+            psutil,
+            "virtual_memory",
+            lambda: FakeVM(8 * (1024**3), 16 * (1024**3), 50.0),
+        )
+        batt_ans = asyncio.run(reflex.try_execute("what's my battery"))
+        hw_ans = asyncio.run(reflex.try_execute("cpu and ram usage"))
+        assert batt_ans == "Battery is at 84% (charging), Sir."
+        assert (
+            hw_ans is not None
+            and "CPU is at 12.5%" in hw_ans
+            and "8.0/16.0 GB" in hw_ans
+        )
+
+        t_miss = py_time.perf_counter()
+        assert asyncio.run(reflex.try_execute("explain dependency injection")) is None
+        assert (py_time.perf_counter() - t_miss) * 1000.0 < 5.0
+
+        # 5. Live App: /api/runtime eco_unlimited_mode, lean persona, prefer_local_simple, /api/telemetry token_stats
+        cfg = JarvisConfig(
+            default_browser="chrome",
+            llm_provider="groq",
+            groq_api_key="gsk_fake_test",
+        )
+        app = create_jarvis_app(
+            custom_config=cfg,
+            custom_store=store,
+            enable_hardware_loops=False,
+        )
+        orch = app.state.orchestrator
+        assert len(LEAN_CONVERSATIONAL_PERSONA) < len(JARVIS_PERSONA)
+        lean_prompt = orch._build_system_prompt("tell me a joke", lean=True)
+        full_prompt = orch._build_system_prompt("tell me a joke", lean=False)
+        assert LEAN_CONVERSATIONAL_PERSONA in lean_prompt
+        assert JARVIS_PERSONA not in lean_prompt
+        assert len(lean_prompt) < len(full_prompt)
+        assert "no desktop tools are attached" in lean_prompt
+
+        stream_kwargs: list[dict[str, Any]] = []
+
+        async def _fake_stream_text(
+            *,
+            system_prompt: str,
+            conversation: list[dict[str, Any]],
+            prefer_local_simple: bool = False,
+        ):
+            stream_kwargs.append(
+                {
+                    "system_prompt": system_prompt,
+                    "prefer_local_simple": prefer_local_simple,
+                }
+            )
+            yield "All systems nominal, Sir."
+
+        monkeypatch.setattr(orch.llm, "stream_text", _fake_stream_text)
+        monkeypatch.setenv("ECO_UNLIMITED_MODE", "false")
+
+        with TestClient(app) as client:
+            rt = client.post("/api/runtime", json={"eco_unlimited_mode": True}).json()
+            assert rt["eco_unlimited_mode"] is True
+            assert os.environ.get("ECO_UNLIMITED_MODE") == "true"
+            assert client.get("/api/state").json()["eco_unlimited_mode"] is True
+
+            rx = client.post(
+                "/api/chat/sync",
+                json={"text": "15% of 2400", "channel": "hud", "speak_reply": False},
+            ).json()
+            assert rx["reply"] == "360, Sir."
+
+            conv = client.post(
+                "/api/chat/sync",
+                json={
+                    "text": "Explain what a mutex is in one sentence",
+                    "channel": "hud",
+                    "speak_reply": False,
+                },
+            ).json()
+            assert "nominal" in conv["reply"]
+            assert stream_kwargs and stream_kwargs[-1]["prefer_local_simple"] is True
+            assert "no desktop tools are attached" in stream_kwargs[-1]["system_prompt"]
+
+            tel = client.get("/api/telemetry").json()
+            assert tel["eco_unlimited_mode"] is True
+            assert tel["token_stats"]["local_tokens_saved"] >= 1000
+            assert tel["token_stats"]["saved_by_source"]["reflex"] >= 450
+            assert tel["token_stats"]["saved_by_source"]["token_diet"] >= 550
+    finally:
+        store.close()
+
+    # 6. Stark HUD FUI: GOLD default + BLUE switcher, #voiceWaveform, #btnEcoMode, #telTokens, triggerWake, 0 WebGL
+    root = Path(__file__).resolve().parents[2]
+    index_html = (root / "hud" / "index.html").read_text(encoding="utf-8")
+    renderer_js = (root / "hud" / "renderer.js").read_text(encoding="utf-8")
+    styles_css = (root / "hud" / "styles.css").read_text(encoding="utf-8")
+    main_js = (root / "hud" / "main.js").read_text(encoding="utf-8")
+    stark_orb_js = (root / "hud" / "stark_orb.js").read_text(encoding="utf-8")
+
+    for html_name in ("index.html", "askbar.html", "lasso.html", "halo.html"):
+        html_txt = (root / "hud" / html_name).read_text(encoding="utf-8")
+        assert '<html lang="en" data-theme="friday">' in html_txt
+
+    for req_id in ("coreModeBar", "voiceWaveform", "btnEcoMode", "telTokens"):
+        assert f'id="{req_id}"' in index_html
+    wf_block = re.search(r'id="voiceWaveform"[^>]*>(.*?)</div>', index_html, re.S)
+    assert (
+        wf_block is not None
+        and len(re.findall(r"<span></span>", wf_block.group(1))) == 18
+    )
+    assert (
+        'data-core-pick="jarvis"' in index_html
+        and 'data-core-pick="dial"' in index_html
+    )
+    assert 'readRootEnvKey("HUD_THEME") || "friday"' in main_js
+    assert "hud:theme-sync" in main_js
+    assert "starkCore.triggerWake()" in renderer_js
+    assert "updateTokenTelemetryUi" in renderer_js
+    assert '.hud-shell[data-state="idle"] .hud-holo-sheen::before' in styles_css
+    assert ".fui-corner" in styles_css and ".voice-waveform" in styles_css
+    assert "triggerWake" in stark_orb_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    orb_smoke = (
+        "const fs = require('fs'), vm = require('vm');\n"
+        "const code = fs.readFileSync(process.argv[1], 'utf8');\n"
+        "const ctx = { window: {}, document: { hidden: false, addEventListener: () => {} }, "
+        "performance: { now: () => 100 }, requestAnimationFrame: () => 1, cancelAnimationFrame: () => {}, Math };\n"
+        "vm.runInNewContext(code, ctx);\n"
+        "const makeGrad = () => ({ addColorStop: () => {} });\n"
+        "const fakeCtx = {\n"
+        "  save:()=>{}, restore:()=>{}, clearRect:()=>{}, beginPath:()=>{}, arc:()=>{}, moveTo:()=>{}, lineTo:()=>{},\n"
+        "  quadraticCurveTo:()=>{}, closePath:()=>{}, stroke:()=>{}, fill:()=>{}, fillText:()=>{}, translate:()=>{},\n"
+        "  rotate:()=>{}, scale:()=>{}, setLineDash:()=>{}, createRadialGradient:makeGrad, createLinearGradient:makeGrad\n"
+        "};\n"
+        "const canvas = { width: 280, height: 280, style: {}, getContext: (t) => (t === '2d' ? fakeCtx : null) };\n"
+        "const core = ctx.window.JarvisStarkFx.createStarkCore(canvas);\n"
+        "core.triggerWake();\n"
+        "for (const m of ['jarvis', 'dial', 'reactor']) {\n"
+        "  for (const st of ['idle', 'listening', 'thinking', 'speaking', 'takeover']) {\n"
+        "    core.render({ width: 280, height: 280, dpr: 1, tick: 0.4, state: st, audioLevel: 0.35, "
+        "palette: { primary: [255, 176, 32], secondary: [255, 107, 26] }, coreMode: m, compact: false });\n"
+        "  }\n"
+        "}\n"
+        "core.pause(); core.resume();\n"
+        "const el = { textContent: '' };\n"
+        "ctx.window.JarvisStarkFx.decipherText(el, 'OK');\n"
+        "if (el.textContent !== 'OK') throw new Error('decipherText failed');\n"
+        "console.log('STARK_ORB_OK');\n"
+    )
+    orb_proc = subprocess.run(
+        [node_bin, "-e", orb_smoke, str(root / "hud" / "stark_orb.js")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert "STARK_ORB_OK" in orb_proc.stdout

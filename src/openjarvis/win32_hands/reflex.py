@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import ctypes
 import difflib
 import math
+import operator
 import re
 import time
 from ctypes import wintypes
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote_plus
 
+import psutil
 from freefall.instant import (
     is_browser as freefall_is_browser,
 )
@@ -89,6 +93,29 @@ _SYS_STATUS_RE = re.compile(
     r"^(?:give\s+me\s+a\s+quick\s+windows\s+system\s+health\s+report|system\s+status|pc\s+status|pc\s+health|system\s+health|battery\s+status|status\s+check)[.!?]*$",
     re.I,
 )
+_QUICK_HW_RE = re.compile(
+    r"^(?:(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?|check\s+(?:my\s+|the\s+)?|show\s+(?:my\s+|the\s+)?|how\s+much\s+)?(?:battery(?:\s+(?:level|percentage|percent|life|remaining))?|cpu(?:\s+and\s+(?:ram|memory))?\s+usage|(?:ram|memory)\s+usage|(?:system|hardware|pc)\s+stats)|cpu\s+and\s+(?:ram|memory))[.!?]*$",
+    re.I,
+)
+_TIME_DATE_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:current\s+)?|tell\s+me\s+(?:the\s+)?|current\s+)?(?:time(?:\s+is\s+it)?|today'?s?\s+date|the\s+date|date\s+today|day(?:\s+of\s+the\s+week)?(?:\s+is\s+it|\s+is\s+today)?|date\s+and\s+time|time\s+and\s+date)|what\s+time\s+is\s+it|what\s+day\s+is\s+it(?:\s+today)?|what\s+day\s+is\s+today)(?:\s+(?:right\s+now|now|today|currently|please))?[.!?]*$",
+    re.I,
+)
+_MATH_INLINE_PCT_OF_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d+(?:\.\d+)?)", re.I
+)
+_MATH_PCT_OF_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(.+?)\s*$", re.I
+)
+_MATH_PREFIX_RE = re.compile(
+    r"^(?:please\s+)?(?:calculate|compute|evaluate|solve|what(?:'s|\s+is))\s+(.+?)[?.\s]*$",
+    re.I,
+)
+_MATH_FAST_HINT_RE = re.compile(
+    r"^(?:(?:calculate|compute|evaluate|solve|what(?:'s|\s+is))\s+.+|.*\d+(?:\.\d+)?\s*(?:%|percent)\s+of\s+.+|[\d\s().,]*(?:\*\*|//|[+*%]|\s[/-]\s)[\d\s().,+\-*/%]*)$",
+    re.I,
+)
+_THOUSANDS_COMMA_RE = re.compile(r"(?<=\d),(?=\d{3}\b)")
 _LIST_TASKS_TIMERS_RE = re.compile(
     r"^list\s+my\s+(?:pending\s+)?(?:to-?dos|tasks)\s+and\s+(?:active\s+)?timers[.!?]*$",
     re.I,
@@ -288,6 +315,148 @@ def _unit_multiplier(unit: str) -> int:
     return 1
 
 
+_AST_BIN_OPS: dict[type[ast.operator], Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_AST_UNARY_OPS: dict[type[ast.unaryop], Any] = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_MAX_MATH_NODES = 48
+_MAX_MATH_EXPONENT = 100.0
+_MAX_MATH_ABS = 1e15
+
+
+def _safe_eval_math_expr(expr: str) -> int | float | None:
+    """Safely evaluate basic arithmetic & percentage expressions using Python AST only."""
+    raw = (expr or "").strip()
+    if not raw or len(raw) > 160:
+        return None
+    cleaned = raw.rstrip("?. ").strip()
+    m_pref = _MATH_PREFIX_RE.match(cleaned)
+    if m_pref:
+        cleaned = m_pref.group(1).strip()
+    if not cleaned:
+        return None
+    cleaned = _THOUSANDS_COMMA_RE.sub("", cleaned)
+    cleaned = _MATH_INLINE_PCT_OF_RE.sub(r"((\1 / 100.0) * \2)", cleaned)
+    m_pct = _MATH_PCT_OF_RE.match(cleaned)
+    if m_pct:
+        cleaned = f"(({m_pct.group(1)} / 100.0) * ({m_pct.group(2)}))"
+
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+    except SyntaxError:
+        return None
+
+    node_count = 0
+    for _ in ast.walk(tree):
+        node_count += 1
+        if node_count > _MAX_MATH_NODES:
+            return None
+
+    def _eval(node: ast.AST) -> int | float:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            val = node.value
+            if (
+                not isinstance(val, (int, float))
+                or isinstance(val, bool)
+                or not math.isfinite(val)
+                or abs(val) > _MAX_MATH_ABS
+            ):
+                raise ValueError("Unsupported constant")
+            return val
+        if isinstance(node, ast.UnaryOp):
+            op = _AST_UNARY_OPS.get(type(node.op))
+            if op is None:
+                raise ValueError("Unsupported unary op")
+            res = op(_eval(node.operand))
+            if not math.isfinite(res) or abs(res) > _MAX_MATH_ABS:
+                raise ValueError("Result out of bounds")
+            return res
+        if isinstance(node, ast.BinOp):
+            op = _AST_BIN_OPS.get(type(node.op))
+            if op is None:
+                raise ValueError("Unsupported binary op")
+            left = _eval(node.left)
+            right = _eval(node.right)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > _MAX_MATH_EXPONENT:
+                    raise ValueError("Exponent exceeds safety cap")
+                if abs(left) > 1_000_000 and abs(right) > 10:
+                    raise ValueError("Base/exponent exceeds safety cap")
+                if left < 0 and isinstance(right, float) and not right.is_integer():
+                    raise ValueError("Complex power not supported")
+            res = op(left, right)
+            if (
+                not isinstance(res, (int, float))
+                or isinstance(res, bool)
+                or not math.isfinite(res)
+                or abs(res) > _MAX_MATH_ABS
+            ):
+                raise ValueError("Result out of bounds")
+            return res
+        raise ValueError(f"Disallowed AST node: {type(node).__name__}")
+
+    try:
+        result = _eval(tree)
+    except (
+        ValueError,
+        TypeError,
+        ZeroDivisionError,
+        OverflowError,
+        MemoryError,
+    ):
+        return None
+    if isinstance(result, float):
+        rounded = round(result, 10)
+        if rounded.is_integer():
+            return int(rounded)
+        return rounded
+    return result
+
+
+def _format_math_value(val: int | float) -> str:
+    if isinstance(val, int):
+        return str(val)
+    return f"{val:.6f}".rstrip("0").rstrip(".")
+
+
+def _quick_psutil_status(battery_only: bool = False) -> str | None:
+    try:
+        batt = psutil.sensors_battery()
+    except Exception:
+        batt = None
+    if battery_only:
+        if batt is None:
+            return "No battery detected on this system, Sir."
+        pct = round(batt.percent)
+        state = "charging" if batt.power_plugged else "on battery"
+        return f"Battery is at {pct}% ({state}), Sir."
+    try:
+        cpu = round(psutil.cpu_percent(interval=None), 1)
+        vm = psutil.virtual_memory()
+        used_gb = round(vm.used / (1024**3), 1)
+        total_gb = round(vm.total / (1024**3), 1)
+        ram_pct = round(vm.percent, 1)
+        batt_str = (
+            f", battery at {round(batt.percent)}% ({'charging' if batt.power_plugged else 'unplugged'})"
+            if batt is not None
+            else ""
+        )
+        return f"CPU is at {cpu}%, RAM at {used_gb}/{total_gb} GB ({ram_pct}%){batt_str}, Sir."
+    except Exception:
+        return None
+
+
 class LocalReflexEngine:
     """Zero-token deterministic fast-path for unambiguous single-step desktop commands."""
 
@@ -345,10 +514,35 @@ class LocalReflexEngine:
             return None
         q = _normalize_single_open_typo(raw_q)
         q_low = q.lower()
-        if any(
-            sep in q_low for sep in (" and ", " then ", ", ", ";")
-        ) and not _LIST_TASKS_TIMERS_RE.match(q):
+        if any(sep in q_low for sep in (" and ", " then ", ", ", ";")) and not (
+            _LIST_TASKS_TIMERS_RE.match(q)
+            or _QUICK_HW_RE.match(q)
+            or _TIME_DATE_RE.match(q)
+        ):
             return None
+
+        # 0) Instant 0-token Time / Date / Day-of-Week reflex (<0.5ms)
+        if _TIME_DATE_RE.match(q):
+            now = datetime.now().astimezone()
+            wants_time = "time" in q_low
+            wants_date = "date" in q_low or "day" in q_low or "today" in q_low
+            time_str = now.strftime("%I:%M %p").lstrip("0")
+            date_str = now.strftime("%A, %B %d, %Y").replace(" 0", " ")
+            if wants_time and wants_date:
+                self.last_tool_name = "instant_time"
+                return f"It's {time_str} on {date_str}, Sir."
+            if wants_time:
+                self.last_tool_name = "instant_time"
+                return f"It's {time_str}, Sir."
+            self.last_tool_name = "instant_date"
+            return f"Today is {date_str}, Sir."
+
+        # 0b) Instant 0-token AST Math & Percentage reflex (<1ms, zero eval())
+        if _MATH_FAST_HINT_RE.match(q):
+            math_val = _safe_eval_math_expr(q)
+            if math_val is not None:
+                self.last_tool_name = "instant_math"
+                return f"{_format_math_value(math_val)}, Sir."
 
         # 1) Combined HUD chip: "List my pending to-dos and active timers."
         if _LIST_TASKS_TIMERS_RE.match(q):
@@ -369,20 +563,37 @@ class LocalReflexEngine:
             )
             return f"{todo_part}, and {timer_part}, Sir."
 
-        # 2) PC / System Health Status
+        # 2) PC / System Health & Quick Hardware Status (non-blocking psutil)
+        if _QUICK_HW_RE.match(q):
+            batt_only = (
+                "battery" in q_low
+                and "cpu" not in q_low
+                and "ram" not in q_low
+                and "memory" not in q_low
+            )
+            hw_reply = _quick_psutil_status(battery_only=batt_only)
+            if hw_reply:
+                self.last_tool_name = "get_system_status"
+                return hw_reply
+
         if _SYS_STATUS_RE.match(q):
-            _, out = await self._call("get_system_status", {})
-            if "cpu_percent" in out:
-                batt = out.get("battery")
-                batt_str = (
-                    f", battery at {batt['percent']}% ({'charging' if batt['plugged_in'] else 'unplugged'})"
-                    if batt
-                    else ""
-                )
-                return (
-                    f"CPU is at {out['cpu_percent']}%, RAM at {out['ram_used_gb']}/{out['ram_total_gb']} GB "
-                    f"({out['ram_percent']}%){batt_str}, Sir."
-                )
+            if self.registry.get("get_system_status"):
+                _, out = await self._call("get_system_status", {})
+                if "cpu_percent" in out:
+                    batt = out.get("battery")
+                    batt_str = (
+                        f", battery at {batt['percent']}% ({'charging' if batt['plugged_in'] else 'unplugged'})"
+                        if batt
+                        else ""
+                    )
+                    return (
+                        f"CPU is at {out['cpu_percent']}%, RAM at {out['ram_used_gb']}/{out['ram_total_gb']} GB "
+                        f"({out['ram_percent']}%){batt_str}, Sir."
+                    )
+            hw_reply = _quick_psutil_status(battery_only=("battery" in q_low))
+            if hw_reply:
+                self.last_tool_name = "get_system_status"
+                return hw_reply
 
         # 3) Master Volume
         m_vol = _VOL_SET_RE.match(q)

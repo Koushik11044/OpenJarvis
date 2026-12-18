@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 import os
@@ -41,6 +42,17 @@ class LLMResponse:
     tool_calls: list[ToolCallRequest] = field(default_factory=list)
 
 
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg:
+            return True
+    return False
+
+
 class LLMRouter:
     """Compatibility LLMRouter facade delegating directly to OpenJarvis DualGearEngine."""
 
@@ -51,6 +63,7 @@ class LLMRouter:
         self._guard = DesktopSecurityGuard()
         self._engine = engine
         self._env_fingerprint: tuple[str, ...] | None = None
+        self._pending_local_saved: list[tuple[int, str]] = []
         self.last_model_used: str = ""
         self.last_latency_ms: float = 0.0
 
@@ -122,7 +135,37 @@ class LLMRouter:
         elif self._env_fingerprint is None or fp != self._env_fingerprint:
             self._engine.reload_from_env()
             self._env_fingerprint = fp
+        if self._pending_local_saved and hasattr(
+            self._engine, "record_local_tokens_saved"
+        ):
+            for tok_amt, tok_src in self._pending_local_saved:
+                self._engine.record_local_tokens_saved(tok_amt, source=tok_src)
+            self._pending_local_saved.clear()
         return self._engine
+
+    def record_local_tokens_saved(self, tokens: int, source: str = "reflex") -> None:
+        """Forward local/reflex saved token counts to the underlying engine."""
+        amt = max(0, int(tokens))
+        if amt <= 0:
+            return
+        eng = self._engine
+        if eng is not None and hasattr(eng, "record_local_tokens_saved"):
+            eng.record_local_tokens_saved(amt, source=source)
+        else:
+            self._pending_local_saved.append((amt, source))
+
+    def get_token_stats(self) -> dict[str, Any]:
+        """Return live in-memory token telemetry from the underlying engine."""
+        eng = self._engine
+        if eng is not None and hasattr(eng, "get_token_stats"):
+            return dict(eng.get_token_stats())
+        pending_total = sum(amt for amt, _ in self._pending_local_saved)
+        return {
+            "cloud_tokens_used": 0,
+            "local_tokens_saved": pending_total,
+            "provider_requests": {},
+            "active_cooldowns": {},
+        }
 
     @staticmethod
     def _gemini_candidates(configured_model: str) -> list[str]:
@@ -260,6 +303,7 @@ class LLMRouter:
         system_prompt: str,
         conversation: list[dict[str, Any]],
         tools: list[ToolDef],
+        prefer_local_simple: bool = False,
     ) -> LLMResponse:
         has_cloud = bool(
             self.config.gemini_api_key
@@ -318,6 +362,10 @@ class LLMRouter:
             if openai_tools:
                 kw["tools"] = openai_tools
                 kw["tool_choice"] = "auto"
+            if prefer_local_simple and _accepts_kwarg(
+                eng.generate, "prefer_local_simple"
+            ):
+                kw["prefer_local_simple"] = True
 
             raw = await asyncio.wait_for(
                 asyncio.to_thread(
@@ -395,6 +443,7 @@ class LLMRouter:
         *,
         system_prompt: str,
         conversation: list[dict[str, Any]],
+        prefer_local_simple: bool = False,
     ) -> AsyncIterator[str]:
         eng = self._sync_env_and_engine()
         messages = self._to_openjarvis_messages(system_prompt, conversation)
@@ -411,14 +460,21 @@ class LLMRouter:
             and self.config.llm_provider not in ("ollama", "local")
         ):
             fb = await self.complete(
-                system_prompt=system_prompt, conversation=conversation, tools=[]
+                system_prompt=system_prompt,
+                conversation=conversation,
+                tools=[],
+                prefer_local_simple=prefer_local_simple,
             )
             if fb.text:
                 yield fb.text
             return
 
+        stream_kw: dict[str, Any] = {}
+        if prefer_local_simple and _accepts_kwarg(eng.stream, "prefer_local_simple"):
+            stream_kw["prefer_local_simple"] = True
+
         async for token in eng.stream(
-            messages, model="", temperature=0.25, max_tokens=1600
+            messages, model="", temperature=0.25, max_tokens=1600, **stream_kw
         ):
             if token:
                 yield token
