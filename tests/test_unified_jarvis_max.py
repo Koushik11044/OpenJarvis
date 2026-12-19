@@ -4058,6 +4058,37 @@ def test_mark_xii_router_cooldown_freefall_chrome_and_hud_health(
     assert type_res["extension_connected"] is False
     assert type_res["via"] == "freefall_win32_focus_paste"
 
+    # click_element & chrome_confirm_click route directly through Freefall Win32 (_act_in_app_sync)
+    import openjarvis.win32_hands.app_hands as app_hands_mod
+
+    seen_clicks: list[list[dict[str, Any]]] = []
+
+    def _fake_act_in_app(*, steps: list[dict[str, Any]], **_kw: Any) -> dict[str, Any]:
+        seen_clicks.append(steps)
+        return {"ok": True, "clicked": steps[0].get("text")}
+
+    monkeypatch.setattr(app_hands_mod, "_act_in_app_sync", _fake_act_in_app)
+    click_res = asyncio.run(
+        chrome_tool.handler(
+            action="click_element", tab_query="active", text_or_target="Sign in"
+        )
+    )
+    assert click_res["ok"] is True
+    assert click_res["extension_connected"] is False
+    assert click_res["via"] == "freefall_win32_click"
+    assert seen_clicks[-1] == [{"do": "click_text", "text": "Sign in"}]
+
+    confirm_tool = reg.get("chrome_confirm_click")
+    assert confirm_tool is not None
+    confirm_res = asyncio.run(
+        confirm_tool.handler(
+            target="Pay now", summary="Confirm payment", tab_query="active"
+        )
+    )
+    assert confirm_res["ok"] is True
+    assert confirm_res["via"] == "freefall_win32_click"
+    assert seen_clicks[-1] == [{"do": "click_text", "text": "Pay now"}]
+
     # 3. DesktopSecurityGuard.scrub_outbound_text integrates freefall.redact
     guard = DesktopSecurityGuard()
     assert guard._ff_redact_mod is not None
