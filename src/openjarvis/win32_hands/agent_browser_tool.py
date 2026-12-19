@@ -11,13 +11,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from openjarvis.win32_hands.browser import resolve_browser_exe
-from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.config import JarvisConfig, find_stack_binary
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
-_NATIVE_AB_EXE = Path(
-    r"E:\jarvis-stack\npm-global\node_modules\agent-browser\bin\agent-browser-win32-x64.exe"
+_NATIVE_AB_REL = (
+    r"npm-global\node_modules\agent-browser\bin\agent-browser-win32-x64.exe"
 )
-_CMD_AB_BIN = Path(r"E:\jarvis-stack\npm-global\agent-browser.cmd")
+_CMD_AB_REL = r"npm-global\agent-browser.cmd"
 
 _RISKY_CLICK_RE = re.compile(
     r"\b(?:buy|pay|checkout|place\s+order|confirm\s+payment|purchase|delete\s+account|send\s+money|transfer|submit\s+order)\b",
@@ -28,9 +28,10 @@ _MAX_OUTPUT_CHARS = 4500
 
 
 def find_agent_browser_binary() -> str | None:
-    """Locate native `agent-browser` executable on `E:\\jarvis-stack\\` or `PATH`."""
-    if _NATIVE_AB_EXE.exists():
-        return str(_NATIVE_AB_EXE)
+    """Locate `agent-browser` via JARVIS_STACK_DIR -> local-stack -> E:\\jarvis-stack -> PATH."""
+    found_stack = find_stack_binary(_NATIVE_AB_REL, _CMD_AB_REL)
+    if found_stack:
+        return found_stack
     found = shutil.which("agent-browser")
     if found:
         fpath = Path(found)
@@ -45,8 +46,6 @@ def find_agent_browser_binary() -> str | None:
             if sibling_native.exists():
                 return str(sibling_native)
         return found
-    if _CMD_AB_BIN.exists():
-        return str(_CMD_AB_BIN)
     return None
 
 
@@ -156,7 +155,7 @@ def register_agent_browser_tools(registry: ToolRegistry, config: JarvisConfig) -
         if not ab_bin:
             return {
                 "ok": False,
-                "error": "agent-browser binary not found on E:\\jarvis-stack or PATH.",
+                "error": "agent-browser binary not found in JARVIS_STACK_DIR, local-stack, E:\\jarvis-stack, or PATH.",
             }
 
         cmd: list[str] = [ab_bin, "--session", "jarvis"]

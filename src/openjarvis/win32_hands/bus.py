@@ -75,7 +75,9 @@ class EventBus:
             self._clients.discard(ws)
         logger.info("HUD client disconnected (%d active)", len(self._clients))
 
-    def subscribe(self, callback_or_event_type: Any, core_callback: Any | None = None) -> None:
+    def subscribe(
+        self, callback_or_event_type: Any, core_callback: Any | None = None
+    ) -> None:
         if core_callback is not None:
             self._ensure_core_bus().subscribe(callback_or_event_type, core_callback)
             return

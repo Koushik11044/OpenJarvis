@@ -430,7 +430,9 @@ def register_powertoys_os_tools(
             "required": ["port"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"Terminate process(es) listening on localhost TCP port {a.get('port')}",
+        summary_fn=lambda a: (
+            f"Terminate process(es) listening on localhost TCP port {a.get('port')}"
+        ),
     )
     def kill_dev_port(port: int) -> dict[str, Any]:
         procs = find_processes_on_port(port)

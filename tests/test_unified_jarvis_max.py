@@ -332,7 +332,7 @@ def test_google_schema_sanitization_and_cross_provider_failover(
                 content="Headlines result text",
             ),
         ],
-        model="gemini-3.1-flash-lite",
+        model="gemini-3.5-flash-lite",
         temperature=0.25,
         max_tokens=256,
     )
@@ -1334,7 +1334,6 @@ async def test_wave3_brain_mcp_pruner_and_sandbox(
 def test_wave4_hands_cli_extractors_and_mcp_config(tmp_path: Path) -> None:
     """Verify Wave 4: rg codebase search, markitdown/trafilatura extractors, Windows MCP resolution & mcp_servers.json."""
     import json
-    from pathlib import Path as _Path
 
     from openjarvis.win32_hands.config import MCP_CONFIG_PATH
     from openjarvis.win32_hands.dev_workflow import register_dev_tools
@@ -1354,7 +1353,9 @@ def test_wave4_hands_cli_extractors_and_mcp_config(tmp_path: Path) -> None:
         query="wave4_unique_symbol", folder=str(tmp_path)
     )
     assert sc_out["ok"] is True and sc_out["count"] == 1
-    if _Path(r"E:\jarvis-stack\bin\rg.exe").exists():
+    from openjarvis.win32_hands.config import find_stack_binary
+
+    if find_stack_binary(r"bin\rg.exe"):
         assert sc_out.get("engine") == "ripgrep"
 
     # 2. extract_document_text handles HTML via MarkItDown cleanly
@@ -1390,7 +1391,6 @@ async def test_wave5_voice_hybrid_rag_and_ntfy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify Wave 5: sherpa-onnx lazy CPU voice, sqlite-vec+model2vec RRF hybrid RAG, ntfy secret scrubbing & pruner."""
-    from pathlib import Path as _Path
 
     from openjarvis.core.tool_pruner import all_pruner_bucket_tool_names
     from openjarvis.memory.unified_desktop_store import (
@@ -1414,8 +1414,11 @@ async def test_wave5_voice_hybrid_rag_and_ntfy(
 
     avail = sherpa_runtime.is_sherpa_available()
     if avail.get("moonshine_stt"):
-        sample_wav = _Path(
-            r"E:\jarvis-stack\models\voice\sherpa-onnx-moonshine-tiny-en-int8\test_wavs\0.wav"
+        sample_wav = (
+            sherpa_runtime.get_voice_models_dir()
+            / "sherpa-onnx-moonshine-tiny-en-int8"
+            / "test_wavs"
+            / "0.wav"
         )
         if sample_wav.exists():
             txt = sherpa_runtime.transcribe_wav_sherpa(sample_wav.read_bytes())
@@ -3104,11 +3107,7 @@ def test_mark_xi_brain_router_telemetry_ambient_chrome_and_takeover_events(
     monkeypatch.delenv("FREE_LLM_BASE_URL", raising=False)
     bridge = LiteLLMRouterBridge()
     router_obj = bridge._ensure_router()
-    r_list = (
-        router_obj.get_model_list()
-        if hasattr(router_obj, "get_model_list")
-        else router_obj.model_list
-    )
+    r_list = router_obj.model_list
     groq_primary = next(m for m in r_list if m["model_name"] == "groq-primary")
     groq_backup = next(m for m in r_list if m["model_name"] == "groq-backup")
     gemini_entry = next(m for m in r_list if m["model_name"] == "gemini-tier")
@@ -4714,3 +4713,62 @@ def test_mark_xiii_local_gpu_switcher_and_503_loading_recovery(
     missing = js_ids - set(html_ids)
     assert not missing, f"Missing DOM IDs in hud/index.html: {missing}"
     assert "webgl" not in (main_js + preload_js + renderer_js).lower()
+
+
+def test_desktop_guard_blocks_obfuscated_shell_and_portable_stack_order(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    """Verify Freefall v0.3.0 obfuscated shell deny rules and portable stack binary lookup order."""
+    from openjarvis.security.desktop_guard import DesktopSecurityGuard
+    from openjarvis.win32_hands import config as cfg_mod
+
+    blocked_commands = [
+        r"cmd /c d^e^l C:\important.txt",
+        'powershell -NoProfile -Command "Re`move-Item C:\\foo -Recurse"',
+        r"%COMSPEC% /c r^d /s /q C:\data",
+        "& ('Remove'+'-Item') C:\\foo",
+        'cmd /c d"e"l C:\\a.txt',
+        r"cmd /c d%x%el C:\a.txt",
+        "powershell -w hidden -enc ZQBjAGgAbwAgAGgAaQA=",
+        "\u200bdel C:\\secret.txt",
+        r"rm \-rf /",
+        r"s\udo ls",
+    ]
+    for cmd in blocked_commands:
+        assert DesktopSecurityGuard.check_terminal_command(cmd), (
+            f"Expected obfuscated command to be blocked: {cmd!r}"
+        )
+
+    for safe_cmd in ("echo hello world", "git status", "Get-ChildItem"):
+        assert not DesktopSecurityGuard.check_terminal_command(safe_cmd), (
+            f"Unexpectedly blocked benign command: {safe_cmd!r}"
+        )
+
+    stack_override = tmp_path / "env_stack"
+    override_bin = stack_override / "bin" / "demo_tool.exe"
+    override_bin.parent.mkdir(parents=True)
+    override_bin.write_bytes(b"env")
+
+    fake_root = tmp_path / "repo_root"
+    local_bin = fake_root / "local-stack" / "bin" / "demo_tool.exe"
+    local_bin.parent.mkdir(parents=True)
+    local_bin.write_bytes(b"local")
+
+    monkeypatch.setattr(cfg_mod, "ROOT_DIR", fake_root)
+    monkeypatch.setenv("JARVIS_STACK_DIR", str(stack_override))
+    assert cfg_mod.find_stack_binary(
+        r"bin\demo_tool.exe", which_name="demo_tool"
+    ) == str(override_bin)
+
+    monkeypatch.delenv("JARVIS_STACK_DIR", raising=False)
+    assert cfg_mod.find_stack_binary(
+        r"bin\demo_tool.exe", which_name="demo_tool"
+    ) == str(local_bin)
+
+    monkeypatch.setattr(cfg_mod, "ROOT_DIR", tmp_path / "empty_root")
+    assert (
+        cfg_mod.find_stack_binary(
+            r"bin\missing_tool_xyz.exe", which_name="missing_tool_xyz"
+        )
+        is None
+    )

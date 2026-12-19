@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +12,7 @@ from typing import Any
 
 from openjarvis.security.subprocess_sandbox import build_safe_env
 from openjarvis.win32_hands.bus import EventBus
-from openjarvis.win32_hands.config import JarvisConfig
+from openjarvis.win32_hands.config import JarvisConfig, find_stack_binary
 from openjarvis.win32_hands.llm_compat import LLMRouter
 from openjarvis.win32_hands.memory_store import MemoryStore
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
@@ -23,16 +22,11 @@ logger = logging.getLogger("jarvis.v7_workflows")
 
 def _find_opencode_binary() -> str | None:
     """Locate the external `opencode` coding-agent binary without failing if absent."""
-    hit = shutil.which("opencode")
-    if hit:
-        return hit
-    for cand in (
-        Path(r"E:\jarvis-stack\npm-global\opencode.cmd"),
-        Path(r"E:\jarvis-stack\npm-global\opencode"),
-    ):
-        if cand.exists():
-            return str(cand)
-    return None
+    return find_stack_binary(
+        r"npm-global\opencode.cmd",
+        r"npm-global\opencode",
+        which_name="opencode",
+    )
 
 
 def mirror_markdown_to_obsidian(

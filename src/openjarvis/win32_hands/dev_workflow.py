@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from openjarvis.win32_hands.cli_compressor import run_compressed_cli
+from openjarvis.win32_hands.config import find_stack_binary
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 _SKIP_CODE_DIRS = {
@@ -128,11 +129,7 @@ def register_dev_tools(registry: ToolRegistry) -> None:
         if not root.exists():
             return {"ok": False, "error": f"Folder not found: {root}"}
 
-        rg_bin = shutil.which("rg") or (
-            r"E:\jarvis-stack\bin\rg.exe"
-            if Path(r"E:\jarvis-stack\bin\rg.exe").exists()
-            else None
-        )
+        rg_bin = find_stack_binary(r"bin\rg.exe", which_name="rg")
         if rg_bin:
             rg_cmd = [
                 rg_bin,

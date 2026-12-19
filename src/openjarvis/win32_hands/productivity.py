@@ -345,7 +345,9 @@ def register_productivity_tools(
             "required": ["summary", "start_iso", "end_iso"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"Create Google Calendar event '{a.get('summary')}' at {a.get('start_iso')}",
+        summary_fn=lambda a: (
+            f"Create Google Calendar event '{a.get('summary')}' at {a.get('start_iso')}"
+        ),
     )
     def create_calendar_event(
         summary: str, start_iso: str, end_iso: str, description: str = ""
@@ -455,7 +457,9 @@ def register_productivity_tools(
             "required": ["to", "subject", "body"],
         },
         tier=PermissionTier.CONFIRM,
-        summary_fn=lambda a: f"Send Gmail to {a.get('to')} — Subject: '{a.get('subject')}'",
+        summary_fn=lambda a: (
+            f"Send Gmail to {a.get('to')} — Subject: '{a.get('subject')}'"
+        ),
     )
     def send_email(to: str, subject: str, body: str) -> dict[str, Any]:
         creds = get_google_credentials(interactive=True)

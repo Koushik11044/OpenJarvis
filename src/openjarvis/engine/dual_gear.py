@@ -1348,6 +1348,7 @@ class DualGearEngine(InferenceEngine):
                                                 usage=ch.usage,
                                             )
                                         elif ch.tool_calls or ch.finish_reason:
+                                            emitted = True
                                             yield StreamChunk(
                                                 content="",
                                                 tool_calls=ch.tool_calls,

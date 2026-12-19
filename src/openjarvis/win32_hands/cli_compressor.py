@@ -3,23 +3,17 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-_STACK_RTK_PATH = Path(r"E:\jarvis-stack\bin\rtk.exe")
+from openjarvis.win32_hands.config import find_stack_binary
 
 
 def find_rtk_binary() -> str | None:
-    """Locate `rtk.exe` on PATH or inside `E:\\jarvis-stack\\bin`."""
-    found = shutil.which("rtk")
-    if found:
-        return found
-    if _STACK_RTK_PATH.exists():
-        return str(_STACK_RTK_PATH)
-    return None
+    """Locate `rtk.exe` via JARVIS_STACK_DIR -> local-stack -> E:\\jarvis-stack -> PATH."""
+    return find_stack_binary(r"bin\rtk.exe", which_name="rtk")
 
 
 def run_compressed_cli(

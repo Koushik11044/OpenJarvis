@@ -13,6 +13,7 @@ from typing import Any
 import psutil
 import pyperclip
 
+from openjarvis.win32_hands.config import find_stack_binary
 from openjarvis.win32_hands.permissions import PermissionTier, ToolRegistry
 
 # Virtual-Key codes for Windows media & volume keys
@@ -26,14 +27,10 @@ _VK_MEDIA: dict[str, int] = {
     "volume_up": 0xAF,
 }
 
-_STACK_FD_PATH = Path(r"E:\jarvis-stack\bin\fd.exe")
-
 
 def _find_fd_binary() -> str | None:
-    """Locate `fd.exe` on `E:\\jarvis-stack\\bin` or `PATH`."""
-    if _STACK_FD_PATH.exists():
-        return str(_STACK_FD_PATH)
-    return shutil.which("fd")
+    """Locate `fd.exe` via JARVIS_STACK_DIR -> local-stack -> E:\\jarvis-stack -> PATH."""
+    return find_stack_binary(r"bin\fd.exe", which_name="fd")
 
 
 def _build_local_file_entry(fpath: Path) -> dict[str, Any] | None:

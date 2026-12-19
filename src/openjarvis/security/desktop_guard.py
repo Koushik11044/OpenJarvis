@@ -74,6 +74,13 @@ _CLOUD_KEY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_FALLBACK_DENY_RE = re.compile(
+    r"(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|\bdiskpart\b|\bvssadmin\s+delete\b|"
+    r"\bformat(?:\.com|\.exe)?\s+[a-z]:|\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n;&|]*\s-e(?:c|n(?:c\w*)?)?\s)",
+    re.I,
+)
+
+
 class DesktopSecurityGuard:
     """Scans outbound cloud prompts and untrusted DOM/email tool outputs."""
 
@@ -122,11 +129,19 @@ class DesktopSecurityGuard:
         if not text:
             return False
         try:
-            from freefall.safety.gate import DENY_TEXT, windows_deny
+            from freefall.safety.gate import (
+                DENY_TEXT,
+                normalize_for_deny,
+                windows_deny,
+            )
 
-            return bool(windows_deny(text) or DENY_TEXT.search(text))
+            return bool(
+                windows_deny(text)
+                or DENY_TEXT.search(text)
+                or DENY_TEXT.search(normalize_for_deny(text))
+            )
         except Exception:
-            return False
+            return bool(_FALLBACK_DENY_RE.search(text))
 
     def guard_untrusted_tool_output(
         self, tool_name: str, raw_text: str

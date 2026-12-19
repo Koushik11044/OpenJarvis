@@ -503,6 +503,38 @@ class JarvisConfig(BaseModel):
         return True
 
 
+def jarvis_stack_dirs() -> tuple[Path, ...]:
+    """Return candidate stack root directories in portable lookup order."""
+    candidates: list[Path] = []
+    env_stack = os.getenv("JARVIS_STACK_DIR", "").strip()
+    if env_stack:
+        candidates.append(Path(env_stack))
+    candidates.append(ROOT_DIR / "local-stack")
+    candidates.append(Path(r"E:\jarvis-stack"))
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        key = str(path).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return tuple(unique)
+
+
+def find_stack_binary(*rel_paths: str, which_name: str | None = None) -> str | None:
+    """Locate a binary via JARVIS_STACK_DIR -> <repo_root>/local-stack -> E:\\jarvis-stack -> PATH."""
+    import shutil
+
+    for root in jarvis_stack_dirs():
+        for rel in rel_paths:
+            cand = root / rel
+            if cand.exists():
+                return str(cand)
+    if which_name:
+        return shutil.which(which_name)
+    return None
+
+
 def load_config() -> JarvisConfig:
     cfg = JarvisConfig()
     cfg.ensure_dirs()
