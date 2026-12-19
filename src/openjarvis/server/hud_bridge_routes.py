@@ -130,6 +130,26 @@ def _read_telemetry_slow_stats(store: Any, trace_store: Any) -> dict[str, Any]:
     }
 
 
+def _local_llm_dirs() -> list[Path]:
+    raw_dirs: list[Path] = []
+    models_dir = os.environ.get("JARVIS_MODELS_DIR", "").strip()
+    if models_dir:
+        raw_dirs.append(Path(models_dir) / "llm")
+    stack_dir = os.environ.get("JARVIS_STACK_DIR", "").strip()
+    if stack_dir:
+        raw_dirs.append(Path(stack_dir) / "models" / "llm")
+    raw_dirs.append(ROOT_DIR / "local-stack" / "models" / "llm")
+    raw_dirs.append(Path(r"E:\jarvis-stack\models\llm"))
+    seen: set[str] = set()
+    unique: list[Path] = []
+    for d in raw_dirs:
+        key = str(d).lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
 def _collect_doctor_io_checks() -> tuple[dict[str, bool], list[str], list[str], bool]:
     voice_caps: dict[str, bool] = {}
     try:
@@ -139,21 +159,33 @@ def _collect_doctor_io_checks() -> tuple[dict[str, bool], list[str], list[str], 
     except Exception:
         voice_caps = {}
 
-    gguf_dir = Path(r"E:\jarvis-stack\models\llm")
-    ggufs = [p.name for p in gguf_dir.glob("*.gguf")] if gguf_dir.is_dir() else []
+    gguf_names: list[str] = []
+    seen_ggufs: set[str] = set()
+    for gguf_dir in _local_llm_dirs():
+        if not gguf_dir.is_dir():
+            continue
+        for p in sorted(gguf_dir.glob("*.gguf")):
+            if p.name.lower() not in seen_ggufs:
+                seen_ggufs.add(p.name.lower())
+                gguf_names.append(p.name)
+
+    drives: list[str] = []
+    for drv in (Path(__file__).anchor, "C:\\"):
+        if drv and drv.upper() not in {d.upper() for d in drives}:
+            drives.append(drv)
 
     disk_parts: list[str] = []
     disk_ok = True
-    for drv in ("C:\\", "E:\\"):
+    for drv in drives:
         if Path(drv).exists():
             try:
                 free_gb = round(shutil.disk_usage(drv).free / (1024**3), 1)
-                if drv.startswith("C") and free_gb < 5.0:
+                if drv.upper().startswith("C") and free_gb < 5.0:
                     disk_ok = False
                 disk_parts.append(f"{drv[:2]} {free_gb} GB free")
             except Exception:
                 pass
-    return voice_caps, ggufs, disk_parts, disk_ok
+    return voice_caps, gguf_names, disk_parts, disk_ok
 
 
 def _is_allowed_ws_origin(ws: WebSocket, *, extension_only: bool = False) -> bool:
@@ -1530,10 +1562,10 @@ def create_hud_bridge_router() -> APIRouter:
         active_gguf = os.environ.get("LOCAL_LLM_GGUF_PATH", "").strip()
 
         def _scan_models() -> list[dict[str, Any]]:
-            search_dirs: list[Path] = [Path(r"E:\jarvis-stack\models\llm")]
+            search_dirs: list[Path] = _local_llm_dirs()
             if active_gguf:
                 p = Path(active_gguf).parent
-                if p not in search_dirs:
+                if str(p).lower() not in {str(d).lower() for d in search_dirs}:
                     search_dirs.append(p)
             models: list[dict[str, Any]] = []
             seen_paths: set[str] = set()
@@ -1638,7 +1670,7 @@ def create_hud_bridge_router() -> APIRouter:
         checks.append(
             {
                 "id": "local_llm",
-                "label": "Local GGUF Weights (E:\\)",
+                "label": "Local GGUF Weights",
                 "status": "ok" if ggufs else "warn",
                 "detail": f"{len(ggufs)} GGUF models ready"
                 if ggufs

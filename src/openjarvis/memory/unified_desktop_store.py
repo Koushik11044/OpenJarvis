@@ -3,16 +3,33 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from openjarvis._rust_bridge import RUST_AVAILABLE
-from openjarvis.win32_hands.config import DATA_DIR
+from openjarvis.win32_hands.config import DATA_DIR, ROOT_DIR
 from openjarvis.win32_hands.memory_store import MemoryStore
 
 logger = logging.getLogger("jarvis.unified_memory")
 
-_DEFAULT_EMBED_DIR = Path(r"E:\jarvis-stack\models\embeddings\potion-base-8M")
+
+def _resolve_default_embed_dir() -> Path:
+    candidates: list[Path] = []
+    models_dir = os.environ.get("JARVIS_MODELS_DIR", "").strip()
+    if models_dir:
+        candidates.append(Path(models_dir) / "embeddings" / "potion-base-8M")
+    candidates.append(
+        ROOT_DIR / "local-stack" / "models" / "embeddings" / "potion-base-8M"
+    )
+    candidates.append(Path(r"E:\jarvis-stack\models\embeddings\potion-base-8M"))
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
+
+
+_DEFAULT_EMBED_DIR = _resolve_default_embed_dir()
 
 
 def reciprocal_rank_fusion(
@@ -134,11 +151,8 @@ class UnifiedDesktopStore(MemoryStore):
             return None
         self._embedder_checked = True
         try:
-            import os
-
-            model_dir = Path(
-                os.environ.get("JARVIS_EMBEDDING_MODEL", str(_DEFAULT_EMBED_DIR))
-            )
+            explicit = os.environ.get("JARVIS_EMBEDDING_MODEL", "").strip()
+            model_dir = Path(explicit) if explicit else _resolve_default_embed_dir()
             if not (model_dir / "model.safetensors").exists():
                 return None
             from model2vec import StaticModel

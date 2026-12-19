@@ -4534,7 +4534,7 @@ def test_mark_xiii_token_diet_reflex_key_pool_eco_and_stark_hud(
     assert '<option value="hybrid">' in index_html
     assert ".quick-primary" in styles_css and 'class="quick-primary"' in index_html
     assert 'id="quickMore"' in index_html and 'id="btnMoreShortcuts"' in index_html
-    for tab_id in ("essentials", "voice", "advanced"):
+    for tab_id in ("general", "voice"):
         assert f'data-settings-tab="{tab_id}"' in index_html
         assert f'data-settings-pane="{tab_id}"' in index_html
     assert ".settings-tabs" in styles_css and ".settings-pane" in styles_css

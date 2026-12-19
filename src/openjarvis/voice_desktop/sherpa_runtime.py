@@ -30,10 +30,33 @@ _VAD_RETRY_AT = 0.0
 _VAD_RESIDUAL = np.zeros(0, dtype=np.float32)
 
 
+def _repo_root() -> Path:
+    env_root = os.environ.get("JARVIS_ROOT_DIR", "").strip()
+    if env_root:
+        return Path(env_root).resolve()
+    here = Path(__file__).resolve()
+    for anc in here.parents:
+        if (anc / "local-stack").is_dir() or (
+            (anc / "hud").is_dir() and (anc / "OpenJarvis").is_dir()
+        ):
+            return anc
+    return here.parents[4]
+
+
 def get_voice_models_dir() -> Path:
-    return Path(
-        os.environ.get("JARVIS_VOICE_MODELS_DIR", r"E:\jarvis-stack\models\voice")
-    )
+    explicit = os.environ.get("JARVIS_VOICE_MODELS_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    candidates: list[Path] = []
+    models_dir = os.environ.get("JARVIS_MODELS_DIR", "").strip()
+    if models_dir:
+        candidates.append(Path(models_dir) / "voice")
+    candidates.append(_repo_root() / "local-stack" / "models" / "voice")
+    candidates.append(Path(r"E:\jarvis-stack\models\voice"))
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return candidates[0]
 
 
 def get_kokoro_models_dir() -> Path:
